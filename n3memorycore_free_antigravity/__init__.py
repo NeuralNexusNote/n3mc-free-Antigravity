@@ -1,3 +1,3 @@
-"""N3MemoryCore (Free Edition): persistent hybrid-search memory for Antigravity."""
+"""N3MemoryCore Free for Antigravity — Persistent hybrid-search memory store."""
 
-__version__ = "1.9.2"
+__version__ = "1.9.4"

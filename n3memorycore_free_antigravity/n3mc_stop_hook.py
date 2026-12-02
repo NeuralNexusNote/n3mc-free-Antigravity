@@ -1,12 +1,10 @@
-"""Stop hook entry: write audit.log, then `--save-antigravity-turn` and `--stop` synchronously."""
+"""Stop フックエントリ: 除外チェック後に audit.log を追記し、`--save-antigravity-turn` と `--stop --hook-input` を実行する。"""
 import os as _os
 import sys as _sys
 
 if __name__ == "__main__":
-    # Safe import path. Started as `python -m <package>.<module>`, Python has put the current folder
-    # first on sys.path, so a file there named like a module imported below would run inside this
-    # program. Drop that entry, unless this package itself lives in the current folder (a source
-    # checkout run in place). Nothing else may be imported before this block.
+    # 安全なインポートパス: `python -m <package>.<module>` 実行時にカレントディレクトリが
+    # sys.path[0] に載るのを防ぐ（ただしこのパッケージ自体があるチェックアウト実行時は除く）。
     try:
         _cwd = _os.path.normcase(_os.path.abspath(_os.getcwd()))
         _pkg_parent = _os.path.normcase(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
@@ -19,62 +17,81 @@ import sys
 
 for _stream_name in ("stdin", "stdout", "stderr"):
     _s = getattr(sys, _stream_name, None)
-    if _s is not None and hasattr(_s, 'reconfigure'):
+    if _s is not None and hasattr(_s, "reconfigure"):
         try:
-            _s.reconfigure(encoding='utf-8')
+            _s.reconfigure(encoding="utf-8")
         except Exception:
             pass
 
 import json
+import os
 import subprocess
 from datetime import datetime, timezone
 
+from . import exclusion
 from .paths import AUDIT_LOG, python_cmd
 
+HOOK_NAME = "Stop"
+RAW_MAX = 4096
 
-def write_audit(hook, raw_text):
-    """Step 0: append {ts, hook, raw, payload} to audit.log (truncated to 4096 chars). Never raises."""
+
+def _excluded(raw):
+    """資格情報を含む応答、または保存拒否されたターンの応答は audit.log に残さない。"""
     try:
-        try:
-            payload = json.loads(raw_text)
-        except Exception:  # noqa: BLE001
-            payload = {"raw": raw_text}
-        rec = {"ts": datetime.now(timezone.utc).isoformat(), "hook": hook,
-               "raw": raw_text[:4096], "payload": payload}
-        _os.makedirs(_os.path.dirname(AUDIT_LOG), exist_ok=True)
-        with open(AUDIT_LOG, "a", encoding="utf-8", errors="replace") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        payload = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    sid = exclusion.event_session_id(payload)
+    return (
+        exclusion.is_marked(sid, exclusion.read_turn_id(sid))
+        or exclusion.payload_has_secrets(payload)
+    )
+
+
+def _write_audit(raw):
+    """Step 0: いかなる処理よりも先に audit.log へ追記する。"""
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = {"raw": raw}
+    record = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        "hook": HOOK_NAME,
+        "raw": raw[:RAW_MAX],
+        "payload": payload,
+    }
+    try:
+        os.makedirs(os.path.dirname(AUDIT_LOG), exist_ok=True)
+        with open(AUDIT_LOG, "a", encoding="utf-8") as f:
+            # 単独サロゲートでも UTF-8 書き込みエラーにならないよう ensure_ascii=True
+            f.write(json.dumps(record, ensure_ascii=True) + "\n")
     except Exception as e:  # noqa: BLE001
-        print(f"N3MC: could not write audit.log ({type(e).__name__}: {e})", file=sys.stderr)
+        print(f"N3MC: audit.log could not be written ({type(e).__name__}: {e})", file=sys.stderr)
 
 
-def _read_stdin():
+def _run(flag, raw=None):
+    args = flag.split() if isinstance(flag, str) else list(flag)
     try:
-        return sys.stdin.buffer.read().decode("utf-8", errors="replace")
-    except Exception:  # noqa: BLE001
-        try:
-            return sys.stdin.read()
-        except Exception:  # noqa: BLE001
-            return ""
+        proc = subprocess.run(
+            [*python_cmd(), "-m", "n3memorycore_free_antigravity.n3memory", *args],
+            input=(raw.encode("utf-8", errors="surrogatepass") if raw is not None else b""),
+            check=False,
+        )
+        return proc.returncode
+    except Exception as e:  # noqa: BLE001
+        print(f"N3MC: {flag} could not be run ({type(e).__name__}: {e})", file=sys.stderr)
+        return 1
 
 
 def main():
-    raw = _read_stdin()
-    write_audit("Stop", raw)
-    status = 1
-    try:
-        sys.stdout.flush()
-        proc = subprocess.run([*python_cmd(), "-m", "n3memorycore_free_antigravity.n3memory", "--save-antigravity-turn"],
-                              input=raw.encode("utf-8", errors="replace"))
-        status = proc.returncode
-    except Exception as e:  # noqa: BLE001
-        print(f"N3MC: save-antigravity-turn failed ({type(e).__name__}: {e})", file=sys.stderr)
-    try:
-        subprocess.run([*python_cmd(), "-m", "n3memorycore_free_antigravity.n3memory", "--stop", "--hook-input"],
-                       input=raw.encode("utf-8", errors="replace"))
-    except Exception as e:  # noqa: BLE001
-        print(f"N3MC: --stop failed ({type(e).__name__}: {e})", file=sys.stderr)
-    return status
+    raw = sys.stdin.read()
+    if not _excluded(raw):
+        _write_audit(raw)
+    rc = _run("--save-antigravity-turn", raw)
+    _run("--stop --hook-input", raw)
+    return rc
 
 
 if __name__ == "__main__":
