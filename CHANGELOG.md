@@ -1,33 +1,255 @@
 # Changelog
 
 All notable changes to N3MemoryCore Free for Antigravity are documented here.
-This edition ports and optimizes the main N3MemoryCore Free v1.9.1 specification for Google Antigravity, providing fully automatic cross-session memory integration.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.9.2] - 2026-11-25
-
-First release on PyPI (`pip install n3memorycore-free-antigravity`). The code
-is the same as 1.9.1; the specification is still v1.9.1.
-
-### Docs
-- README (EN/JP) follows the layout of the main Free README: generation from
-  the specification is the primary way to install, `pip` is the bonus way, and
-  the disclaimer is in the opening box.
-- README (EN/JP): `pip install n3memorycore-free-antigravity` is the simplest
-  way to install the package; installing from a clone stays as the second way.
-
-### Added
-- `.github/workflows/pypi-publish.yml`: publishing a GitHub Release builds the
-  package and publishes it to PyPI (Trusted Publishing).
-
-## [1.9.1] - 2026-11-23
+## [1.9.4] - 2026-12-02
 
 ### Added (Antigravity Edition)
-- **Native Antigravity Hook Support**: Integrated with Antigravity hooks (`PreInvocation` and `Stop`) via `~/.gemini/config/hooks.json` with 120-second timeout.
-- **Transcript Parsing & Multi-Step Turn Tracking**: Fully preserves conversational context from `transcript.jsonl` / `transcript_full.jsonl` with exact dedup, turn key fingerprinting, and tool-loop re-invocation suppression.
-- **Connection Mode to Main Server**: Seamlessly shares memories with main Claude Code N3MC resident servers (port 18520) while supporting read-only querying and strict offline isolation.
-- **Dual Package Isolation**: Co-exists peacefully with main `n3memorycore-free` under separate namespace `n3memorycore-free-antigravity`, separate port 18527, and distinct data directory `~/.n3mc-free-antigravity`.
+- **Ported v1.9.4 to Antigravity**: Cross-encoder CPU reranking, evidence gate, pair deduplication,
+  shared `exclusion.py` (save refusal & credential filtering), `ensure_ascii=True` audit logging,
+  line-based code fence pairing, clock-based 60s server wait, `shell_path` quoting, WAL sidecar hold,
+  and SQLite online backup — combined with native Antigravity `PreInvocation`/`Stop` hooks
+  (`~/.gemini/config/hooks.json`), turn-key deduplication, `transcript.jsonl`/`transcript_full.jsonl`
+  parsing, connection mode to main N3MC servers, Claude Code payload dual compatibility, and full
+  package isolation (`n3memorycore-free-antigravity`, port `18527`, `~/.n3mc-free-antigravity`).
+- **Model naming updated**: Specification and workflow guides updated for Antigravity (Neon / Carbon).
+
+### Added
+- **Cross-encoder rerank on the CPU (specification §5, step 5b).** After the existing ranking has chosen and
+  ordered the Top-match candidates, a small cross-encoder (`hotchpotch/japanese-reranker-xsmall-v2`, about
+  150 MB) reads the question and each of the first `rerank_candidates` (20) rows and reorders them by
+  `rerank_alpha` (0.6) * cross-encoder score + (1 - alpha) * filter_score / top filter_score. Only the order
+  changes; the shown scores do not. Versions of the same content are put back newest-first afterwards. The
+  model loads once when the server starts; if it cannot load, or fails on a query, the order stays as it was.
+  Settings: `rerank_enabled`, `rerank_model`, `rerank_alpha`, `rerank_candidates`, `rerank_query_chars`.
+- **No Top matches for a fact question that no stored record answers (specification §5, step 6b).** For a
+  short question that asks for a fact (when, who, where, how much, ...), when no row reaches
+  `evidence_min_rerank` (0.1; `evidence_min_rerank_latin` 0.02 for a question without kana or kanji) by the
+  rerank model, the rows are shown only as weak matches with a note that they do not answer the question, and
+  `/search` returns `"no_evidence": true`. Setting: `evidence_gate_enabled`.
+- **The same chunk is not injected twice** (`pair_dedupe_enabled`): a chunk shown under Top matches appears in
+  the Q-A exchange as `_(shown above as [n])_`.
+- The review prompts of the recommended workflow (Phase 3) add a second prompt that asks to reduce answers
+  presented from records that are only related.
+
+### Fixed
+- **The previous reply is recovered from the transcript also when it contains a
+  raw U+2028, U+2029 or U+0085.** The transcript was split into lines with
+  `str.splitlines()`, which also cuts at these characters, so such a reply was
+  not found when the Stop hook had not saved it. Lines are now split at LF only
+  (CRLF accepted).
+- The specification adds rules that prevent faults found in sibling editions:
+  - The full-text search text leaves out the role prefix and `[code omitted]`;
+    existing rows are rebuilt once.
+  - The resident server's working folder is the data folder.
+  - `CLAUDE.md` with a BOM or a non-UTF-8 encoding; `--init` with a non-string
+    `command` or an unreadable `settings.json`.
+  - `code_version` covers every `.py` file; out-of-range times; the order in
+    which the Stop hook reads `turn_id`; `last_shown` of notices; the prompt is
+    saved even when the search fails.
+- **`audit.log` keeps the line for an input with a lone surrogate.** Both hook
+  entry points wrote the record with `ensure_ascii=False`, so a prompt or reply
+  holding a lone surrogate (for example from a `"\ud83d"` JSON escape) made the
+  write fail with `UnicodeEncodeError` and the line was lost. The record is now
+  written with `ensure_ascii=True` (specification "audit.log `raw`").
+- **Code fences are paired by line.** A fence was closed by the next `` ``` ``
+  found anywhere, so a `` ``` `` in a sentence replaced the prose after it with
+  `[code omitted]` and kept the code, and a `` ``` `` inside code dropped the prose
+  between two blocks. An opening fence is now a line of 3 or more backticks
+  (up to 3 spaces before it) with an optional info string, and the closing
+  fence is a line of only backticks, at least as many as the opening one;
+  an unclosed fence is left as it is (specification "Fence definition").
+- **The wait for a starting server is measured by the clock.** It was counted
+  as 120 checks of `/health`, and each check can wait up to 5 seconds for a
+  process that accepts the connection but does not answer, so a hung server
+  could hold a hook for up to 11 minutes; Claude Code stops the hook at 120
+  seconds and the prompt was not saved. Both waits now end after 60 seconds,
+  and each check gets at most the time left (specification "Starting the
+  server" step 7).
+- **A hook path with `'`, `&` or another shell character is quoted.** Only a
+  path with a space was quoted, so a scripts folder such as
+  `C:/Users/O'Brien/...` gave a command that bash could not parse, and every
+  hook failed. `shell_path` now quotes such a path and escapes `\`, `"`, `$`
+  and `` ` ``; a plain path stays bare (specification `shell_path`).
+- **The backup procedure no longer misses the newest records.** The README and
+  the specification said to copy `n3memory.db`; while N3MC runs, the newest
+  records can still be only in `n3memory.db-wal`, so the copy missed them and
+  opened without an error. Backups are now made with SQLite's online backup
+  (one `python -c` command that also copies `config.json`), and restoring
+  deletes the old `-wal` / `-shm` files first.
+- **`--init` no longer registers the hooks when the DB cannot be opened.** It
+  printed the error, registered the hooks and said that saving would start;
+  it now leaves `settings.json` untouched and exits with status 1.
+- **A failed `/repair` write is reported.** A batch that could not be written
+  (for example a vector of the wrong dimension) was rolled back, but `/repair`
+  answered `{"status": "ok", "count": 0}` and `--repair` exited with 0. It now
+  answers HTTP 500 with the reason and `--repair` exits with 1; the hook still
+  goes on with the search and the save.
+- **`--reembed` stops when this folder's server cannot be stopped.** It went on
+  re-embedding while the old server could keep saving vectors of the old model;
+  it now changes nothing and exits with status 1 (a server another command had
+  already stopped is not a failure).
+- **Notices written at the same time are all kept.** Two hooks that wrote
+  notices together kept only one of them; reading and writing `notices.json`
+  now holds a lock file.
+- **Session ids that clean to the same file name get their own `turn_id` file.**
+  `chat.alpha` and `chat_alpha` (or two ids with the same first 64 characters)
+  shared one file, so a reply could be paired with the other session's
+  question; such ids now get a hash of the whole id in the name. A plain UUID
+  keeps its file name.
+- **A stale server another hook just stopped no longer gives a false
+  `stale_server` notice.** Right after `config.json` or the package changed, two
+  hooks could both find the old server; the second one's `/shutdown` was
+  refused because the server had already ended, so it reported a server it
+  could not stop and searched a server that was gone. `/health` is now asked
+  once more: no answer is "no server", a healthy answer is used (specification
+  "Server check and replacement").
+- **An exception in the server check no longer loses the prompt.** The hooks
+  now treat it as "no server" (one stderr line) and save directly; the PID-file
+  reservation treats any `OSError` (on Windows, a `PermissionError` for a file
+  being deleted) like an existing file.
+- **`--search` and `--buffer` take a value that starts with `-`.** `--search
+  "--force"` ended with `expected one argument`; such a value is now passed as
+  the option's value unless it is one of the options.
+- Search (code only, not in the spec): a question of 1 or 2 terms (`Lincoln`,
+  `Lemon Squeezy`) could never meet `kw_only_min_terms` 3, so a record that
+  holds those words was only a weak match; such a question now needs all of
+  its terms. The terms are counted without the role prefix and
+  `[code omitted]`, as in the full-text index.
+- The specification no longer says that chunks dropped by the per-`turn_id`
+  cap of 2 always appear in `pairs`: they appear only when their exchange is
+  selected for `pairs` and fits within `pair_max_chars`; otherwise the
+  exchange is read with `--show-turn` (no code change).
+- **Opening the DB keeps its `-wal` / `-shm` as the specification says.** The
+  hold of each sidecar is a hard link, or a copy made under a temporary name
+  and renamed; a hold made at the same moment by another opening is left
+  unchanged. Before, an existing hold was deleted and made again, so two
+  openings at once could overwrite the live `-shm` and the DB was set aside as
+  corrupt. The copy reads the sidecar through an ordinary `open()`, not
+  `shutil.copy2`: on Windows, while `copy2` runs, another connection cannot
+  open the live `-shm` for writing and its save failed with
+  `attempt to write a readonly database`.
+- **A save refusal sent as an array of text parts no longer reaches
+  `audit.log`.** The `n3mc-hook` entry point and `--hook-submit` now take the
+  user's text with the same functions (`exclusion.py`: the multimodal array,
+  its JSON string, leading `<system-reminder>` blocks), so both decide the same
+  way.
+- **The reply of a refused turn no longer reaches `audit.log` through the next
+  prompt.** When the previous reply carried in `last_assistant_message` is
+  dropped, the entry point writes the audit line without it (`raw` and
+  `payload`).
+- **A credential elsewhere in the event drops the turn.** A credential in, for
+  example, `metadata` stopped the audit line but the prompt was still searched
+  and saved, and so was the reply. A credential only in
+  `last_assistant_message` still drops only that reply.
+- **A refused turn stays excluded when its marker cannot be written.** The
+  turn_id of an excluded turn starts with `skip-` and the turn_id file is
+  written through a temporary file and `os.replace`; when the turn_id file
+  cannot be written, the previous turn_id is marked instead. A failed write is
+  logged without any text, and a notice says so when nothing could be
+  recorded. Before, a failed marker let the Stop hook save the reply.
+- **A WAL that could not be set aside is no longer lost.** When a sidecar of a
+  corrupt DB cannot be moved next to its backup, the held sidecar is kept, no
+  new DB is opened under the same name, and the notice
+  `db_quarantine_incomplete` gives the paths; the next opening finishes the
+  move to the same backup (`n3memory.db.quarantine-pending`). Before, the
+  holds were deleted and `db_corrupt` said the DB was set aside.
+
+### Changed
+- A row that collapses identical content now takes every value except its ranking values from the newest
+  record (before, only id, timestamp, turn_id, agent_name, session_id and rowid were moved).
+- **Search improvements on by default (code only, not in the spec).** The
+  code was generated again from the specification, which dropped the search
+  settings of 1.9.1; they are back, with one more:
+  - `vector_min_cos` 0.82 (spec 0.85)
+  - `fts_stopwords` (true): English function words (`the`, `is`, `of`, ...)
+    are not keyword terms
+  - `kw_only_min_terms` (3): a record found only by the keywords needs 3
+    question terms to be a Top match
+  - `top_matches_max` (5): at most 5 Top matches
+  - `cross_lang_min_cos` (0.80): the closest record in the other script
+    (Japanese / English) can be a Top match
+  - new: `semantic_rescue_min_cos` (0.80) and `semantic_rescue_margin` (0.02):
+    the closest exchange is a Top match below `vector_min_cos` when it is at
+    least 0.80 and ahead of every other exchange by 0.02
+  - new: `top_matches_session_max` (2): at most 2 Top matches from the current
+    session, whose records are already in Claude's context; the other slots go
+    to other sessions, and slots they leave free go back to the current session
+    (a search without a session is not capped)
+
+  A `config.json` written before keeps its own `vector_min_cos`; missing keys
+  are added with their defaults. `vector_min_cos` 0.85, `fts_stopwords` false
+  and 0 for the other settings restore the spec's search. On the project's
+  test set (65 questions): right record first 32 → 39 of 50, within the first
+  3: 38 → 45, cross-language within the first 3: 0 → 7 of 10, unanswerable
+  questions with an unrelated record: 9 → 2 of 15. Code generated from the
+  specification does not have these settings.
+- **Weak matches of the same story come first (specification §5, step 7).**
+  New setting `weak_related_bonus` (0.025; `0` turns it off). When the weak
+  matches fill up to `min_results`, words that two or more distinct exchanges
+  among the first three results share (and the question does not contain)
+  lift the weak candidates holding them: `weak_related_bonus` × the sum of
+  their two highest IDFs, counted over the results and the weak candidates of
+  the same search only (no extra SQL, no model call). Top matches and their
+  order do not change. This helps a fact told over several exchanges
+  (multi-session conversations such as LoCoMo).
+- The specification version now matches the package version: the
+  specification is `N3MemoryCore_v1.9.4_Free_EN.md` / `_JP.md`, and code
+  generated from it reports version 1.9.4.
+
+### Docs
+- The note at the end of the specification no longer says that the RAG score
+  is unlikely to exceed 7: recent changes can score higher. It now asks for
+  improvements whatever the score.
+- The steps for a Python that Claude Code cannot see yet also say to quit
+  Claude from the "^" at the right end of the taskbar.
+- README: the ready-made PostgreSQL edition (`n3mc-pro-pg-team`) is described
+  as an edition for a team in one organization.
+
+## [1.9.3] - 2026-11-25
+
+### Fixed
+- **The first message of a desktop-app side chat is saved.** The app sends it
+  with a `<system-reminder>…</system-reminder>` block in front of the user's
+  text, and the UserPromptSubmit hook skipped the whole input as a system
+  input. The hook now removes the leading `<system-reminder>` blocks; when the
+  rest is user text, it is saved and searched with a new `turn_id`. Inputs of
+  blocks only, inputs whose rest is another system input, and inputs without a
+  closing tag are still skipped. The transcript walk for the previous reply
+  treats such a line as a real prompt (specification "Skip system inputs").
+
+### Docs
+- Generation from the specification is the primary way to install: the README
+  starts with the setup steps (make an empty folder, put the specification in
+  it, open the folder in Claude Code, ask it to implement N3MemoryCore); `pip`
+  is the second way.
+- Restart guidance: the completion report starts with a restart heading and
+  explains how to quit Claude completely; after the restart, send "I
+  restarted" in the same session.
+- The disclaimer is right after the setup steps; the search-tuning sections
+  moved out of the README (the settings are described in the specification).
+- The specification says which memory N3MC provides (the conversation history
+  layer) and no longer carries development history.
+- The specification file name stays v1.9.1; code generated from it reports
+  version 1.9.1.
+
+## [1.9.2] - 2026-11-23
+
+Documentation-only release: the code is the same as 1.9.1. It refreshes the
+README shown on PyPI.
+
+### Docs
+- README (EN/JP): the "Free or Lite?" table describes Lite v2.0.0 (hooks in
+  Claude Code, MCP for other applications); the note that Lite v2.0.0 was not
+  released yet is removed.
+- The embedding model is about 1.1 GB (was "about 470 MB" in the
+  specification).
+- The specification stays v1.9.1; code generated from it reports version
+  1.9.1.
+
+## [1.9.1] - 2026-11-22
 
 ### Fixed (2026-11-22)
 - **The check for unindexed records no longer slows every prompt** (spec §5.2,

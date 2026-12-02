@@ -1,19 +1,21 @@
-# N3MemoryCore Free for Antigravity (n3mc-free-Antigravity) v1.9.1
+# N3MemoryCore Free for Antigravity (n3mc-free-Antigravity) v1.9.4
 
 **Give Antigravity a memory that does not fade — free, on your own PC.**
 
 Antigravity forgets what you were working on when you close the conversation.
 N3MemoryCore saves every message and reply in a file on your own PC, and brings
 the related ones back the next time you talk about the same thing. You do not
-have to say "remember this", and Antigravity does not have to call a search
-tool: the hooks do both on every turn.
-Of the AI's memory, N3MC covers the **conversation history** layer (what was said, when, and in which conversation). It does not cover the rules that are always loaded, such as rule files, or connections to external tools.
+have to say "remember this", and Claude does not have to call a search tool:
+the hooks do both on every turn.
+Of the AI's memory, N3MC covers the **conversation history** layer (what was said, when, and in which conversation). It does not cover the rules that are always loaded, such as CLAUDE.md, or connections to external tools.
 
 1. In File Explorer, create an empty folder
-2. Put the specification `N3MemoryCore_v1.9.1_Free_EN.md` into it (put nothing else in it)
-3. Open Antigravity in that folder
-4. Send: "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.1_Free_EN.md`."
-5. When it is done, restart Antigravity (see [Restart Antigravity](#4-restart-antigravity))
+2. Put the specification `N3MemoryCore_v1.9.4_Free_EN.md` into it (put nothing else in it)
+3. Open Antigravity in that folder (in a terminal, change to that folder and run `agy`)
+4. Send: "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.4_Free_EN.md`."
+5. When it is done, restart Antigravity (closing the window may not be enough; see [Restart Antigravity](#4-restart-antigravity))
+
+After the restart, open the same session and send "I restarted". Antigravity checks that memory works and tells you what to do next.
 
 Memory works from the next session. The first run
 downloads the search model (about 1.1 GB) once. Details: [Setup](#setup).
@@ -27,7 +29,7 @@ To install from PyPI instead (bonus), see [Method B: Install the package (bonus)
 
 > **⚠️ How long memories are kept, and data size**
 >
-> - **Memories are not deleted.** This edition has no feature that deletes old records.
+> - **Memories are not deleted.** Free has no feature that deletes old records.
 > - **More data makes it slower.** The more records there are, the longer a search takes.
 
 > A NeuralNexusNote™ product
@@ -43,32 +45,32 @@ User's message
     ▼
 ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
 │  1. Auto-save │────▶│ 2. Semantic   │────▶│ 3. Context    │
-│  Save message │     │    search     │     │    injection   │
-│  and reply    │     │  Find related │     │  Feed to       │
-│  to DB        │     │  memories     │     │  Antigravity   │
+│  Save last    │     │    search     │     │    injection   │
+│  response     │     │  Find related │     │  Feed to       │
+│  to DB        │     │  memories     │     │  Claude        │
 └──────────────┘     └──────────────┘     └──────────────┘
                                                  │
                                                  ▼
-                                          Antigravity responds
+                                          Claude responds
                                           with full context
 ```
 
-Powered by Antigravity's hook system (`PreInvocation` and `Stop`). Everything happens automatically — no user action required.
+Powered by Antigravity's hook system. Everything happens automatically — no user action required.
 
-- **What is saved** — every message you send and every reply of Antigravity, as written. A fenced code block is saved as `[code omitted]`: N3MC remembers what was said and decided, and the code is in your project's files.
-- **What is recalled** — with every message, the hook searches the memory and adds the related records to Antigravity's context, before Antigravity reads your message.
+- **What is saved** — every message you send and every reply of Claude, as written. A fenced code block is saved as `[code omitted]`: N3MC remembers what was said and decided, and the code is in your project's files. Input that Antigravity itself injects (task notifications, agent messages, system reminders) is not saved.
+- **What is recalled** — with every message, the hook searches the memory and adds the related records to Claude's context, before Claude reads your message.
 
 ### Three scenes
 
 > **Monday** — You and Antigravity decide to use PostgreSQL for the website, and say why.
 >
-> **Wednesday** — In a new conversation you ask which database you chose. Monday's decision and its reason arrive in Antigravity's context together with your question. You do not explain it again.
+> **Wednesday** — In a new session you ask which database you chose. Monday's decision and its reason arrive in Claude's context together with your question. You do not explain it again.
 >
-> **Friday** — You are working in another folder. When the subject comes up, Monday's decision is recalled there too: this edition keeps one memory for all your project folders.
+> **Friday** — You are working in another folder. When the subject comes up, Monday's decision is recalled there too: Free keeps one memory for all your project folders.
 
-### What Antigravity receives
+### What Claude receives
 
-This is the block the hook added for the Wednesday question. It was captured from a real run of the hooks (a temporary data folder; the second conversation was started in a different folder from the first).
+This is the block the hook added for the Wednesday question. It was captured from a real run of the hooks (a temporary data folder; the second session was started in a different folder from the first).
 
 ```text
 # Recalled Memory Context
@@ -78,81 +80,77 @@ Search query: Which database did we decide to use for the website, and why?
 
 _If several versions of the same content appear, the one with the newest `saved` time is the current one._
 
-## [1] score=0.5283 saved=2026-11-23 16:32 (UTC+0900) antigravity
+## [1] score=0.5283 saved=2026-11-22 15:58 (UTC+0900) claude-code
 [user] Let's use PostgreSQL for the website's database. Several people will edit at the same time, and SQLite locks the whole file on every write.
 
 ## Possibly related (weak matches — may be unrelated)
 
-## [2] score=0.3340 saved=2026-11-23 16:32 (UTC+0900) antigravity
-[assistant] Agreed, PostgreSQL it is. The reason, for the record: several editors at the same time, and SQLite allows one writer at a time. Next step: write the schema for the articles table.
+## [2] score=0.3339 saved=2026-11-22 15:58 (UTC+0900) claude-code
+[claude] Agreed, PostgreSQL it is. The reason, for the record: several editors at the same time, and SQLite allows one writer at a time. Next step: write the schema for the articles table.
 
 ## Previous matching Q-A exchanges (supplementary context)
 
-### turn_id: b2a9a033-af73-4cc3-b910-ae8c1a025df5 saved=2026-11-23 16:32 (UTC+0900)
+### turn_id: 9df50a6f-8a92-4401-b096-9e3daec22566 saved=2026-11-22 15:58 (UTC+0900)
 [user] Let's use PostgreSQL for the website's database. Several people will edit at the same time, and SQLite locks the whole file on every write.
-[assistant] Agreed, PostgreSQL it is. The reason, for the record: several editors at the same time, and SQLite allows one writer at a time. Next step: write the schema for the articles table.
+[claude] Agreed, PostgreSQL it is. The reason, for the record: several editors at the same time, and SQLite allows one writer at a time. Next step: write the schema for the articles table.
 ```
 
-`Top matches` are the records that passed the relevance floors. `Possibly related` are the closest of the records that did not (see [Weak matches](#weak-matches-min_results)). The last part shows the whole exchange a top match belongs to.
+`Top matches` are the records that passed the relevance floors. `Possibly related` are the closest of the records that did not. The last part shows the whole exchange a top match belongs to.
+
+### Relationship with Claude's built-in auto-memory
+
+Antigravity has a built-in auto-memory system (`~/.claude/projects/.../memory/`). N3MemoryCore **complements it rather than competing with it**.
+
+| | Claude auto-memory | N3MemoryCore RAG |
+|---|---|---|
+| **Strengths** | Reliable, loads every session, great for fixed facts | Conversation context, detailed history |
+| **Weaknesses** | Cannot capture conversation flow or context | Depends on search quality; not guaranteed to surface |
+| **Best for** | User profile, folder paths, stable settings | Conversation threads, past decisions, reasoning |
+
+**Recommended usage:**
+- **Fixed information needed every session** (folder paths, user preferences) → save to auto-memory
+- **Conversation context and history** (discussion threads, past decisions) → N3MemoryCore accumulates automatically
 
 ## About this project
 
 🛡️ AI-Native Development Policy
 This project prioritizes Instructions over Static Code. Please read our [Development Philosophy](./PHILOSOPHY.md) to understand why you should let AI generate your execution environment.
 
-This edition was made by rewriting the specification of [N3MC Free](https://github.com/NeuralNexusNote/n3mc-free) v1.9.1 (for Claude Code) for Antigravity, and generating the code from that specification. Saving and searching work as in the main Free; what differs is how the hooks are wired and the names.
+> I know Java and C#, but Python is completely new to me.
+> The code Claude Code generated — I built it without fully understanding it.
+>
+> But I tested it, refined the specification, rebuilt it,
+> and shipped both Japanese and English versions — Free and Pro.
+>
+> Because if I could do it, so can you.
+>
+> The first draft of the specification was written by Copilot.
+> Claude Code turned it into working code. Gemini reviewed it.
+> Iterated across three AIs — that process is N3MemoryCore.
 
-**Two ways to set it up**: drop the specification into Antigravity and let it build the system (primary), or install the package with `pip install n3memorycore-free-antigravity` and run `n3mc-free-antigravity --init` (bonus). Either way, no manual hook editing. (See [Setup](#setup) below.)
+**Two ways to install**: give the specification to Antigravity and let it build the system (primary), or `pip install` the reference build and run `n3mc-free-antigravity --init` (bonus). Either way, no manual hook editing. (See [Setup](#setup) below.)
 
-## How this edition relates to the main Free
+## Free or Lite? Which one to use
 
-N3MC Free has one edition per application. **For Antigravity, use this one.**
+There are two free N3MemoryCore builds. **If this is your first time, start with Free (this repository).**
 
-| | **This edition** | **[N3MC Free](https://github.com/NeuralNexusNote/n3mc-free)** (main) |
+| | **N3MC Free** (this repository) | **[N3MC MCP Lite](https://github.com/NeuralNexusNote/n3mcmcp-lite)** |
 |---|---|---|
-| Works with | Antigravity | Claude Code |
-| Package | `n3memorycore-free-antigravity` | `n3memorycore-free` |
-| Command | `n3mc-free-antigravity` | `n3mc` |
-| Data folder | `~/.n3mc-free-antigravity` | `~/.n3mc` |
-| Server port (default) | `18527` | `18520` |
-| Where the hooks are registered | `~/.gemini/config/hooks.json` | `~/.claude/settings.json` |
-| Rules file | `.agents/rules/n3mc-behavior.md` | `.claude/rules/n3mc-behavior.md` |
-| Variable that moves the data | `N3MC_FREE_ANTIGRAVITY_HOME` | `N3MC_HOME` |
+| Works with | Antigravity only | Antigravity (hooks), and the Claude desktop app and other MCP clients (MCP) |
+| What gets saved | Every message and reply, automatically (hooks) | In Antigravity, every message and reply (hooks); in other applications, what the AI decides to save (`save_memory`) |
+| How long it is kept | No expiry | 7 days, then deleted automatically |
+| What you need | Python 3.10+ | Python 3.10+ and Docker (Redis Stack) |
+| Setup | `pip install n3memorycore-free-antigravity`, then `n3mc-free-antigravity --init` | Start Redis Stack, then `pip install n3memorycore-mcp-lite` and `n3mc-lite --init` (or the Antigravity plugin); other applications register the MCP entry |
+| Good for | Beginners; long-term memory for Antigravity | Users who can run Docker; short-lived working memory for a project, shared with the Claude desktop app |
 
-- **Both can be installed on one PC.** The names, the data folders and the ports all differ, so they do not collide.
-- **As installed, the memories are separate.** This edition saves to its own database (`~/.n3mc-free-antigravity/.memory/n3memory.db`) and does not see the main Free's records.
+- **Choose Free** if you use Antigravity and want it to remember your conversations without extra software.
+- **Choose Lite** if you also use the Claude desktop app or another MCP client (Cursor, …), or you want memory that forgets by itself after a short project, and you are comfortable starting Docker.
 
-### Sharing one memory with Claude Code (connection mode)
+**Free is not the right tool if:**
 
-Connect this edition to the main Free's resident server, and Antigravity and Claude Code use one database. Add these two settings to `~/.n3mc-free-antigravity/config.json`:
-
-```json
-"connect_server_port": 18520,
-"connect_server_root": "C:/Users/<your user name>/.n3mc"
-```
-
-`connect_server_root` is the absolute path of the other side's data folder. This edition connects only when it matches the data folder the other server reports.
-
-- **While connected** — saves and searches go to the other server. This edition's own database is not used. Antigravity's records carry `antigravity` as the agent that wrote them.
-- **When the other server is not running** — this edition does not start it. A search shows "memory search unavailable", and your messages do not reach the database: they are kept only in `audit.log`. A `⚠️ N3MC notice` line in the recalled block tells you so.
-- **Earlier records** — records saved in this edition's own database before you connected are not moved to the other database. This edition has no command that moves records.
-- **Commands** — `--list`, `--show-turn` and `--recall-thread` read the other database read-only. Run `--repair` on the other side.
-
-Remove the two settings to go back to standalone.
-
-### If you used an earlier Antigravity edition
-
-The earlier Antigravity edition used the same names as the main Free (Python package `n3memorycore`, command `n3mc`, data folder `~/.n3mc`). This edition has its own names, so it has to be installed again.
-
-- Run `pip install n3memorycore-free-antigravity` (or `pip install -e .` in this repository), then `n3mc-free-antigravity --init`.
-- `--init` replaces the old entry (`n3memorycore`) in `~/.gemini/config/hooks.json` with the new one. If the old entry holds other commands, it is kept, and `--init` prints a line about it.
-- Earlier records in `~/.n3mc` stay where they are. This edition sees them only in [connection mode](#sharing-one-memory-with-claude-code-connection-mode).
-
-**This edition is not the right tool if:**
-
-- you use an application other than Antigravity — for Claude Code, use the main [N3MC Free](https://github.com/NeuralNexusNote/n3mc-free);
-- you want old records removed for you, or want to delete single records — this edition has no delete command;
-- you want the same memory on two PCs — this edition keeps one file on one PC and does not synchronize it.
+- you use an application other than Antigravity — Free works through Antigravity's hooks only (see Lite above);
+- you want old records removed for you, or want to delete single records — Free has no delete command (see [Free vs Pro](#free-vs-pro));
+- you want the same memory on two PCs — Free keeps one file on one PC and does not synchronize it.
 
 ---
 
@@ -162,10 +160,11 @@ The earlier Antigravity edition used the same names as the main Free (Python pac
 |---|---|---|
 | Stop explaining the same thing again | saves every message and reply, and recalls the related ones on every turn | Antigravity hooks (`PreInvocation`, `Stop`). No tool call, no manual step |
 | Find things in your own words | finds a past conversation even when the exact words differ | Vector search with `intfloat/multilingual-e5-base` (Japanese, English, Chinese, Korean and ~100 other languages) plus keyword search |
-| Pick up tomorrow where you left off | keeps the memory across conversations and across project folders | One database for every folder; the conversation you are in is ranked first |
-| Keep your data at home | stores the memory in a file on your own PC, not in any cloud service | SQLite. Only the memories recalled for a turn are sent to the model, together with your message ([details](#your-memory-stays-on-your-pc)) |
-| Keep the injected context short | does the search with local embeddings and injects only the related records | The recalled block is capped (`top_matches_max`, `min_results`) |
-| Share one memory with Claude Code | connects to the main Free's resident server and keeps who wrote each record | [Connection mode](#sharing-one-memory-with-claude-code-connection-mode). `agent_name` is `antigravity` |
+| Pick up tomorrow where you left off | keeps the memory across sessions and across project folders | One database for every folder; the conversation you are in is ranked first |
+| Keep your data at home | stores the memory in a file on your own PC, not in any cloud service | SQLite. Only the memories recalled for a turn are sent to Claude, together with your message ([details](#your-memory-stays-on-your-pc)) |
+| Spend fewer tokens | does the search with local embeddings (zero Claude tokens) and injects only the related records | The recalled block is capped (`top_matches_max`, `min_results`) |
+| Let several agents share one memory | keeps who wrote each record | `agent_name`, `local_id`. Ranking each agent's own memories first is a Pro feature |
+| Move up later | builds a database that Pro can take over | Databases built from the same specification are compatible; Pro reads Free's with `n3mc-pro --migrate-from-free` |
 
 To use another embedding model, set it in `config.json` and run `n3mc-free-antigravity --reembed`; the model must produce 768-dimension vectors.
 
@@ -174,39 +173,61 @@ To use another embedding model, set it in `config.json` and run `n3mc-free-antig
 An AI that remembers you is convenient, but it is natural to ask where those memories are kept. N3MemoryCore keeps them in one place you control: a folder on your own PC.
 
 - **One local file** — Every memory is stored in a single SQLite file, `~/.n3mc-free-antigravity/.memory/n3memory.db`. There is no N3MC account and no N3MC cloud service. To move it, set `N3MC_FREE_ANTIGRAVITY_HOME` (see [Optional: change where data lives](#optional-change-where-data-lives)).
-- **The raw input is kept next to it** — `~/.n3mc-free-antigravity/.memory/audit.log` holds the input of every hook call. It is rotated at 50 MB, and `n3mc-free-antigravity --list` does not show it. Treat it as private data, like the database.
+- **The raw input is kept next to it** — `~/.n3mc-free-antigravity/.memory/audit.log` holds the raw text of every hook call (your messages and Claude's replies, code blocks included). It is rotated at 50 MB, and `n3mc-free-antigravity --list` does not show it. Treat it as private data, like the database.
 - **Search runs on your PC** — The embedding model and the search run locally. N3MC's server listens only on `127.0.0.1` and rejects requests for any other host name, so other machines on your network cannot reach it.
 - **No telemetry** — N3MC sends no usage data anywhere. The code is open, so you can check this yourself.
-- **You can see and remove everything** — `n3mc-free-antigravity --list` shows what is stored. Deleting `~/.n3mc-free-antigravity/` removes all of it (see [Uninstall](#uninstall)). Backing up is copying two files (see [Backup and restore](#backup-and-restore)).
+- **You can see and remove everything** — `n3mc-free-antigravity --list` shows what is stored. Deleting `~/.n3mc-free-antigravity/` removes all of it (see [Uninstall](#uninstall)). Backing up is one command that saves two files (see [Backup and restore](#backup-and-restore)).
 
 What does go over the network:
 
 - **The embedding model download** — On the first search, `intfloat/multilingual-e5-base` (about 1.1 GB) is downloaded from Hugging Face. After that, the Hugging Face library may still check for model updates when the model loads; set `HF_HUB_OFFLINE=1` to stop this once the model is downloaded.
-- **What the model reads** — The memories recalled for a turn are added to that turn's context, so they are sent to the provider of the model Antigravity uses, together with your message, as everything you type into Antigravity is. N3MC does not upload your memory database anywhere, but the parts the model uses in a turn are part of that conversation.
+- **What Claude reads** — The memories recalled for a turn are added to that turn's prompt, so they are sent to Anthropic together with your message, as everything you type into Antigravity is. N3MC does not upload your memory database anywhere, but the parts Claude uses in a turn are part of that conversation.
+
+## Free vs Pro
+
+| | Free | Pro |
+|---|---|---|
+| Core features (save, search, automatic recall) | ✅ | ✅ |
+| Exact duplicates skipped; the newest version of the same content listed first | ✅ | ✅ |
+| The conversation you are in ranked first (`b_session`) | ✅ | ✅ |
+| The current project's memories recalled first | - | ✅ |
+| Search that stays fast as the memory grows | - | ✅ Above 20,000 records an in-memory index narrows the candidates |
+| The previous session's thread at session start | - | ✅ |
+| Your own agent's / install's memories ranked first (`b_local`) | - | ✅ |
+| Delete individual records | - | ✅ |
+| Retention period (`--gc`) | - | ✅ Off by default; you run it yourself |
+| Export / import | - | ✅ Data migration & sharing |
+| Entity index | - | ✅ |
+
+Nothing is deleted or replaced automatically in either edition.
+
+**Start with Free.** You can upgrade to Pro later using the Upgrade specification.
 
 ## Specification Files
 
 | File | Description |
 |---|---|
-| `N3MemoryCore_v1.9.1_Free_JP.md` | Free edition, rewritten for Antigravity (Japanese) |
-| `N3MemoryCore_v1.9.1_Free_EN.md` | Free edition, rewritten for Antigravity (English) |
+| `N3MemoryCore_v1.9.4_Free_JP.md` | Free edition (Japanese) |
+| `N3MemoryCore_v1.9.4_Free_EN.md` | Free edition (English) |
 
-The file names are the same as the main Free's specification files; the content is for Antigravity.
+> 💡 **A note on annotations in the specification**
+> Throughout the specification file (Markdown), you'll find annotations describing the design intent behind each instruction — written to give you precise control over AI behavior. Before having Claude generate the code, take a moment to read through them. They contain more than just code: the logic behind how to work with AI effectively.
 
 ## Setup
 
-There are two ways to set it up. Method A, generating the code from the specification, is the primary one; Method B, installing the package, is a bonus. (The specification calls Method A "Path B — AI-Native Setup" and Method B "Path A — Quick Start with `pip`".)
+There are two ways to set it up. Method A, generating the code from the specification, is the primary one; Method B, installing the package, is a bonus. (The names are the same as in the specification.)
 
 ### Method A: Generate from the spec (primary, recommended)
 
 Let Antigravity generate the code from the specification:
 
-1. **Make a folder**: in File Explorer, create one empty folder (for example `C:\Users\<you>\n3mc-free-antigravity`). The code is generated in this folder and stays in use after setup; do not delete or move it later.
-2. **Put the specification in it**: copy the specification `N3MemoryCore_v1.9.1_Free_EN.md` from the table above into that folder (put nothing else in it).
-3. **Open Antigravity in that folder**
-4. **Ask**: send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.1_Free_EN.md`."
+1. **Make a folder**: in File Explorer, create one empty folder (for example `C:\Users\<you>\n3mc-free-Antigravity`). The code is generated in this folder and stays in use after setup; do not delete or move it later.
+2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.9.4_Free_EN.md` into that folder (put nothing else in it).
+3. **Open Antigravity in that folder**: open Antigravity and open the folder from step 1 as your workspace. (In a terminal, change to that folder and run `agy`.)
+4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.4_Free_EN.md`."
 
 Antigravity shows the folder and asks you once to confirm it; then it writes the code, configures the hooks, and sets everything up. It stops instead if the folder holds other files, so that a project of yours is not overwritten.
+Setup takes roughly 15–30 minutes (varies by environment and model).
 Memory kicks in from the next session. The generated code stays in that folder: deleting or moving it later stops the memory.
 
 ---
@@ -241,40 +262,41 @@ Requirements: Python 3.10+. The first server start will download the embedding m
 n3mc-free-antigravity --init
 ```
 
-This command does what is needed to wire N3MC into Antigravity:
+This single command does **everything** needed to wire N3MC into Antigravity:
 
 - Creates `~/.n3mc-free-antigravity/` (data lives here — DB, config, audit log, PID file).
 - Writes `~/.n3mc-free-antigravity/config.json` with auto-generated `owner_id` / `local_id`.
-- Registers the `PreInvocation` and `Stop` hooks in `~/.gemini/config/hooks.json` under the name `n3memorycore-free-antigravity`, pointing to the installed `n3mc-free-antigravity-hook` / `n3mc-free-antigravity-stop-hook`, each with a 120-second time limit. This file is a per-user setting, so the hooks fire in Antigravity opened on any folder.
-- Leaves hooks of other programs alone.
+- Registers the `PreInvocation` and `Stop` hooks in **your user-global** `~/.gemini/config/hooks.json`, pointing to the absolute paths of the installed `n3mc-free-antigravity-hook` / `n3mc-free-antigravity-stop-hook` entry-point scripts, each with a 120-second time limit. The "user-global" location is essential — it means hooks fire from **any** project directory, not just this repo.
+- Leaves hooks of other programs and plugins alone (if an older `"n3memorycore"` top-level key holds only legacy Antigravity hook commands, it replaces it cleanly).
 - Backs up `hooks.json` (`hooks.json.bak-n3mc-<date-time>`) before changing it. If the file is not valid JSON, it changes nothing and tells you.
-- Writes the rules file `.agents/rules/n3mc-behavior.md` into the folder where you ran the command (not when that folder is your home folder).
 
-The command is idempotent: re-running it is safe and won't create duplicates.
+The command is idempotent: re-running it is safe and won't create duplicates. If you registered the hooks with an earlier version, run it once more: it adds the time limit to the existing entries.
 
 #### 3. Verify the hook registration
 
 Run this one-liner — it should print `OK`:
 
 ```bash
-python -c "import json,os; d=json.load(open(os.path.expanduser('~/.gemini/config/hooks.json'), encoding='utf-8')); e=d.get('n3memorycore-free-antigravity',{}); assert any('n3mc-free-antigravity-hook' in c.get('command','').lower() or 'n3memorycore_free_antigravity.n3mc_hook' in c.get('command','').lower() for c in e.get('PreInvocation',[])), 'PreInvocation hook missing'; assert any('n3mc-free-antigravity-stop-hook' in c.get('command','').lower() or 'n3memorycore_free_antigravity.n3mc_stop_hook' in c.get('command','').lower() for c in e.get('Stop',[])), 'Stop hook missing'; print('OK')"
+python -c "import json,os; s=json.load(open(os.path.expanduser('~/.gemini/config/hooks.json'), encoding='utf-8')); h=s.get('n3memorycore-free-antigravity',{}); assert any('n3memorycore_free_antigravity.n3mc_hook' in c.get('command','').lower() or 'n3mc-free-antigravity-hook' in c.get('command','').lower() for c in h.get('PreInvocation',[])), 'PreInvocation hook missing'; assert any('n3memorycore_free_antigravity.n3mc_stop_hook' in c.get('command','').lower() or 'n3mc-free-antigravity-stop-hook' in c.get('command','').lower() for c in h.get('Stop',[])), 'Stop hook missing'; print('OK')"
 ```
 
-If you see an `AssertionError`, re-run `n3mc-free-antigravity --init`.
+If you see `OK`, the hooks are registered correctly. If you see an `AssertionError`, re-run `n3mc-free-antigravity --init`.
 
 #### 4. Restart Antigravity
 
-Quit Antigravity completely and start it again. An Antigravity that was open before `n3mc-free-antigravity --init` does not pick up the new hooks.
+Close **every** running Antigravity session (terminal CLI windows, IDE extensions like VS Code's "Antigravity" panel, etc.) and start a fresh one. Hooks are read at session startup; sessions started before `n3mc-free-antigravity --init` will not pick up the new hooks.
+
+Closing the window is not always enough if background processes remain. If unsure, sign out of Windows once and sign in again (Start menu → your account icon at the bottom left → **Sign out**), or restart the PC.
 
 #### 5. Confirm it's working
 
-In a new conversation, send any message. After Antigravity responds, run:
+In a fresh Antigravity session, send any message. After Antigravity responds, run:
 
 ```bash
 n3mc-free-antigravity --list
 ```
 
-You should see at least two records — one that starts with `[user]` (your message) and one that starts with `[assistant]` (Antigravity's response). If the list is empty, jump to **Troubleshooting** below.
+You should see at least two records — one with a `[user]` prefix (your message) and one with an `[assistant]` prefix (Antigravity's response). If the list is empty, jump to **Troubleshooting** below.
 
 #### Optional: change where data lives
 
@@ -288,77 +310,45 @@ Set `N3MC_FREE_ANTIGRAVITY_HOME=/path/to/dir` to keep the data somewhere else. N
 Your Python `Scripts/` (Windows) or `bin/` (Linux) directory is not on `PATH`. Either add it to `PATH`, or invoke as `python -m n3memorycore_free_antigravity.n3memory --init` instead.
 
 **`--list` shows zero records after a real conversation**
-Antigravity was open **before** you ran `n3mc-free-antigravity --init`. Quit it completely and start it again.
+You opened the Antigravity session **before** running `n3mc-free-antigravity --init`. Close it completely and open a new session — hooks are loaded at session start.
 
 **Hooks register, but nothing saves**
 Check the audit log:
 ```bash
 cat ~/.n3mc-free-antigravity/.memory/audit.log | tail -3
 ```
-Each message should add JSON lines. If the file is empty, the hooks aren't firing — confirm Step 3's verification command prints `OK`.
+Each user prompt should produce one JSON line. If the file is empty, the hooks aren't firing — confirm Step 3's verification command prints `OK`, and confirm `~/.gemini/config/hooks.json` (user-global, not project-local) was the file modified.
 
 **`n3mc-free-antigravity --search` returns nothing the first time, but works after**
 The `intfloat/multilingual-e5-base` model is downloading (about 1.1 GB) on the first call. Wait for the download to finish, then retry.
-
-**The recalled block says "memory search unavailable"**
-You are in [connection mode](#sharing-one-memory-with-claude-code-connection-mode) and the other server is not running. Start Claude Code and send a message: that starts the main Free's server.
 
 ### What to expect after setup
 
 Once setup is complete, everything works automatically from the next session:
 - Past conversations relevant to your current message are retrieved and injected automatically
-- Antigravity responds with full context ("Regarding what we discussed last time...")
+- Claude responds with full context ("Regarding what we discussed last time...")
 - Saving and searching happen in the background — no action needed on your part
-- The Stop hook writes a small rules file, `.agents/rules/n3mc-behavior.md`, into each project folder you work in. It tells Antigravity how to read the recalled block; a file you edited by hand is not replaced
+- The Stop hook writes a small rules file, `.agents/rules/n3mc-behavior.md`, into each project folder you work in. It tells Claude how to read the recalled block; a file you edited by hand is not replaced
 
-### Tuning recall (vector_min_cos)
+### Search settings
 
-N3MC finds records whose meaning is close to your question with vector search.
-`vector_min_cos` is the threshold for "how close is close enough to be a
-candidate" (default 0.82; the specification's value is 0.85).
+How memories are recalled can be tuned in `~/.n3mc-free-antigravity/config.json`. The main settings and what they do are described in the specification.
 
-| If you | What happens |
-|---|---|
-| lower it (e.g. 0.80–0.83) | Records are found even when the wording differs, and short questions recall more. Less related records also come in, and the injected context gets longer |
-| raise it (e.g. 0.88) | Fewer loosely related records and shorter injected context. Related records are also dropped more easily |
+This code also turns on search settings that are **not in the specification**. They cut unrelated records and help questions asked in another language than the record. Code you generate from the specification does not have them.
 
-A sensible range is 0.80–0.88. Set it in `~/.n3mc-free-antigravity/config.json`,
-e.g. `"vector_min_cos": 0.83`. It takes effect from the next question (the
-server restarts automatically). If the file has a typo and cannot be read, it is
-left untouched and N3MC runs with defaults until you fix it; a notice about this
-appears at the top of the recalled context. Write numbers without quotes.
+| Setting | Default | Effect |
+|---|---|---|
+| `vector_min_cos` | 0.82 (spec 0.85) | Lowest cosine for a vector match |
+| `fts_stopwords` | true | English function words (`the`, `is`, `of`, ...) are not keyword terms |
+| `kw_only_min_terms` | 3 | A record found only by the keywords needs this many question terms (all of them when the question has fewer) |
+| `top_matches_max` | 5 | At most this many Top matches |
+| `top_matches_session_max` | 2 | At most this many Top matches from the current session (already in Claude's context) while other sessions have matches; slots left free go back to the current session |
+| `cross_lang_min_cos` | 0.80 | The closest record in the other language can be a Top match |
+| `semantic_rescue_min_cos` / `semantic_rescue_margin` | 0.80 / 0.02 | The closest exchange can be a Top match when it is clearly ahead of the others |
 
-### Search settings on by default
+To get the specification's search, write `vector_min_cos` 0.85, `fts_stopwords` false and 0 for the other settings. A `config.json` written by an older version keeps its own `vector_min_cos`.
 
-Four more settings keep unrelated records out of the recalled context. They are
-the same as in the main Free and are on by default. They run on the CPU and
-need no other model.
-
-| Setting | Default | What it does | To turn it off |
-|---|---|---|---|
-| `fts_stopwords` | `true` | English function words (`the`, `is`, `of`, `who`, ...) are not used as keywords, so a question made of common words no longer matches almost every record | `false` |
-| `kw_only_min_terms` | `3` | A record found by its keywords only (not close enough in meaning) goes under Top matches only when it contains 3 different words of the question. Otherwise it can still appear as a weak match | `0` |
-| `top_matches_max` | `5` | At most 5 records under Top matches, so the recalled context stays short | `0` (then up to `search_result_limit`) |
-| `cross_lang_min_cos` | `0.80` | A Japanese question can find an English record and the other way round: the closest record written in the other script counts as a match from this similarity on | `0` |
-
-These settings are not in the specification (`N3MemoryCore_v1.9.1_Free_*.md`),
-so code generated again from it does not have them. For the specification's
-search exactly, write `"vector_min_cos": 0.85, "fts_stopwords": false,
-"kw_only_min_terms": 0, "top_matches_max": 0, "cross_lang_min_cos": 0` in
-`~/.n3mc-free-antigravity/config.json`.
-
-### Weak matches (min_results)
-
-When fewer than 3 records pass the relevance floors, N3MC adds the closest
-of the records it dropped, up to 3 in total, under a separate heading
-`## Possibly related (weak matches — may be unrelated)`. Antigravity is told to
-use them only when they are actually relevant. This keeps a question from
-getting no memory at all, at the cost of up to 3 extra, mostly unrelated chunks
-per turn. Set `"min_results": 0` in `~/.n3mc-free-antigravity/config.json` to
-turn it off, or another number to change the count.
-
-Old records are never hidden by their age: age only lowers their rank below
-newer records of the same relevance.
+The specification includes the CPU cross-encoder rerank (`rerank_enabled`), the judgement that keeps rows out of Top matches for a fact question no stored record answers (`evidence_gate_enabled`), and the setting that does not inject the same text twice (`pair_dedupe_enabled`). The rerank model is a download of about 150 MB the first time the server starts.
 
 ### Backup and restore
 
@@ -369,19 +359,33 @@ from `~/.n3mc-free-antigravity/`:
 
 Keep these 2 files together: `config.json` holds the IDs that are stamped on the records in the database.
 
+**Do not copy `n3memory.db` as a file while N3MC may be running.** The database uses a write-ahead log (WAL): the newest records can still be only in `n3memory.db-wal`, so a copy of `n3memory.db` alone misses them, and the copy opens without an error, so nothing shows that they are missing. Take the backup with SQLite's online backup instead. In an empty folder made for the backup, run (Antigravity and the memory server may keep running; with `N3MC_FREE_ANTIGRAVITY_HOME` set, that folder is read):
+
+```bash
+python -c "import os,shutil,sqlite3; h=os.environ.get('N3MC_FREE_ANTIGRAVITY_HOME') or os.path.expanduser('~/.n3mc-free-antigravity'); s=sqlite3.connect(os.path.join(h,'.memory','n3memory.db')); d=sqlite3.connect('n3memory.db'); s.backup(d); d.close(); s.close(); shutil.copy2(os.path.join(h,'config.json'),'config.json')"
+```
+
+It writes a consistent `n3memory.db` and a copy of the matching `config.json` into that folder.
+
+To restore:
+
+1. Stop the memory server (end the process whose command line contains `n3memorycore_free_antigravity.n3memory --run-server`; its PID is in `.memory/n3mc.pid`) and close Antigravity.
+2. Delete `n3memory.db-wal` and `n3memory.db-shm` in `~/.n3mc-free-antigravity/.memory/` if they are there (they belong to the database being replaced).
+3. Copy the backed-up `n3memory.db` into `~/.n3mc-free-antigravity/.memory/` and `config.json` into `~/.n3mc-free-antigravity/`.
+
 ### Uninstall
 
 If you set up via Method A, ask Antigravity: "Please delete N3MemoryCore." — it also removes the hook configuration.
 
 To do it yourself:
 
-1. Remove the `n3memorycore-free-antigravity` entry from `~/.gemini/config/hooks.json`, and restart Antigravity.
+1. Remove the `"n3memorycore-free-antigravity"` entry (`n3mc-free-antigravity-hook`, `n3mc-free-antigravity-stop-hook`) from `~/.gemini/config/hooks.json`, and restart Antigravity.
 2. Stop the memory server, which keeps running in the background: end the process whose command line contains `n3memorycore_free_antigravity.n3memory --run-server` (its PID is in `~/.n3mc-free-antigravity/.memory/n3mc.pid`), or restart the PC.
 3. Remove the package and the data:
 
 ```bash
 pip uninstall n3memorycore-free-antigravity
-rm -rf ~/.n3mc-free-antigravity/                     # delete data (irreversible)
+rm -rf ~/.n3mc-free-antigravity/                                      # delete data (irreversible)
 ```
 
 4. `.agents/rules/n3mc-behavior.md` in your project folders, and the `hooks.json.bak-n3mc-*` backups next to `hooks.json`, can be deleted by hand.
@@ -393,11 +397,11 @@ N3MemoryCore uses 6 ID fields to identify the origin and context of each record:
 | ID | Stored in | Generated | Granularity | Purpose |
 |---|---|---|---|---|
 | `id` (PK) | DB record | Per record (UUIDv7, time-ordered) | **One record** | Unique identifier for each memory |
-| `owner_id` | `config.json` | First startup (UUIDv4) | **Owner / data folder** | Identifies whose data this is |
-| `local_id` | `config.json` / API | First startup (UUIDv4), or per request | **Install** | One install has one `local_id`; it is the same in every session. Stored on every record (in Free it is not used in ranking) |
-| `session_id` | Supplied by Antigravity (`conversationId` in the hook input) | Per conversation | **One conversation** | Groups the memories of one conversation. Drives the `b_session` ranking bias (match=1.0, mismatch=0.6) so the ongoing exchange ranks above unrelated past conversations |
+| `owner_id` | `config.json` | First startup (UUIDv4) | **Owner / data folder** | Identifies whose data this is — for shared/multi-user scenarios and import provenance |
+| `local_id` | `config.json` / API | First startup (UUIDv4), or per request | **Install** | One Antigravity install has one `local_id`; it is the same in every session. Stored on every record (in Free it is not used in ranking; `b_local` is a Pro feature) |
+| `session_id` | Supplied by Antigravity (hook input), else made per process | Per conversation | **One conversation** | Groups the memories of one conversation. In Free, drives the `b_session` ranking bias (match=1.0, mismatch=0.6) so the ongoing exchange ranks above unrelated past sessions |
 | `turn_id` | DB record | When your message is saved (UUIDv4) | **One exchange** | Ties one user message to the reply that answers it; `--show-turn` and `--recall-thread` take it |
-| `agent_name` | DB record | Per save (free-form string) | **Display label** | Human-readable label of the writer (`"antigravity"` for the hooks). `--buffer --agent-id <name>` sets this field |
+| `agent_name` | DB record | Per save (free-form string) | **Display label** | Human-readable label of the writer (`"antigravity"` for Antigravity hooks; `"claude-code"` for Claude Code compatibility input). `--buffer --agent-id <name>` sets this field |
 
 ```
 owner_id  (the data folder ~/.n3mc-free-antigravity and its owner)
@@ -411,15 +415,27 @@ agent_name  (a display label, outside the hierarchy: "antigravity" for the hooks
 
 ## Requirements
 
-- **Antigravity** (required; its hook system is used)
+- **Antigravity** (required)
 - **Python 3.10+**
 - **OS**: Windows 11 and Ubuntu (tested). macOS is not supported.
 
 > To check if Python is installed, run `python --version` in your terminal.
+> If missing, Antigravity will guide you during setup.
 
 ## Extensibility
 
-N3MemoryCore is built from a specification, so extending it is as simple as asking Antigravity: load the specification into Antigravity and say what you want to add. When you customize it, tell Antigravity where the specification is and ask it to update the specification too.
+N3MemoryCore is built from a specification, so extending it is as simple as asking Antigravity.
+
+- **MCP server** — Expose N3MC as an MCP server so other AI tools can access the memory
+- **PostgreSQL migration** — Move from SQLite to PostgreSQL + pgvector (a ready-made edition for a team in one organization is N3MC Pro on PostgreSQL, `n3mc-pro-pg-team`)
+- **Custom search logic** — Tune bias coefficients and ranking formulas
+- **Alternative embedding models** — Swap in a different model to suit your use case
+- **Keyword-search tokenizer** — The default keyword index (FTS5 `trigram`, plus a 2-character index for Japanese, Chinese and Korean) was chosen because it works both for languages written without spaces and for languages like English (the PyPI package is used in every country). Adapt the final tokenizer to your own language and environment (e.g. `porter unicode61` to fold English word forms, or a morphological analyzer for higher Japanese precision). Antigravity can do it for you, including the start-up check that otherwise rebuilds the index as `trigram`, and rebuilding the existing DB's FTS index
+- **Custom ID fields** — Add fields like `project_id` or `tag` to organize memories your way
+- **PDF import** — Extract text from PDF files and store them as searchable memories
+- **Hashtag support** — Claude auto-tags memories with `#hashtags` for filtered search (e.g. `--search "#AWS"`) — works with existing FTS, no DB changes needed
+
+Just load the specification into Antigravity and say what you want to add.
 
 ---
 

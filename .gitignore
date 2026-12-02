@@ -16,6 +16,7 @@ htmlcov/
 
 # The rules file the Stop hook writes into each project folder
 .agents/
+.claude/
 
 # Backups and local data
 *.bak
