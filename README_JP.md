@@ -1,4 +1,4 @@
-# N3MemoryCore Free for Antigravity (n3mc-free-Antigravity) v1.9.4
+# N3MemoryCore Free for Antigravity (n3mc-free-Antigravity) v1.9.5
 
 **Antigravity に、消えない記憶を。無料で、あなたの PC の中に。**
 
@@ -10,9 +10,9 @@ N3MemoryCore は、発言と返答をすべて、あなたの PC のファイル
 AI の記憶のうち、N3MC は**会話履歴**の層（いつ、どの会話で、何を話したかの記憶）を受け持ちます。CLAUDE.md などのいつも読み込む決まりや、外部ツールとの連携は受け持ちません。
 
 1. エクスプローラーで、空のフォルダを作る
-2. そのフォルダに指示書 `N3MemoryCore_v1.9.4_Free_JP.md` を入れる(指示書のほかに何も入れない)
+2. そのフォルダに指示書 `N3MemoryCore_v1.9.5_Free_JP.md` を入れる(指示書のほかに何も入れない)
 3. そのフォルダで Antigravity を開く(ターミナルでは、そのフォルダに移って `agy` を起動する)
-4. 「この指示書 `N3MemoryCore_v1.9.4_Free_JP.md` に従って N3MemoryCore を実装してください」と送る
+4. 「この指示書 `N3MemoryCore_v1.9.5_Free_JP.md` に従って N3MemoryCore を実装してください」と送る
 5. 終わったら、Antigravity を再起動する（ウィンドウを閉じるだけでは足りないことがあります。[Antigravity を再起動する](#4-antigravity-を再起動する) を見てください）
 
 再起動のあとは、同じセッションを開いて「再起動しました」と送ってください。記憶が働いているかを Antigravity が確かめ、次にすることを案内します。
@@ -79,10 +79,10 @@ Search query: サイトのデータベースは、何にすると決めました
 
 _If several versions of the same content appear, the one with the newest `saved` time is the current one._
 
-## [1] score=0.5472 saved=2026-11-22 15:59 (UTC+0900) claude-code
+## [1] score=0.5472 saved=2026-11-22 15:59 (UTC+0900) antigravity
 [user] サイトのデータベースは PostgreSQL にしましょう。複数の人が同時に編集する予定で、SQLite は書き込みのたびにファイル全体をロックするからです。
 
-## [2] score=0.4779 saved=2026-11-22 15:59 (UTC+0900) claude-code
+## [2] score=0.4779 saved=2026-11-22 15:59 (UTC+0900) antigravity
 [claude] 承知しました。データベースは PostgreSQL にします。理由は、同時に編集する人がいることと、SQLite は書き込みが 1 つずつになることです。次は、記事のテーブルの定義を書きます。
 
 ## Previous matching Q-A exchanges (supplementary context)
@@ -204,8 +204,8 @@ AI が覚えていてくれるのは便利ですが、その記憶がどこに�
 
 | ファイル | 内容 |
 |---|---|
-| `N3MemoryCore_v1.9.4_Free_JP.md` | Free版（日本語） |
-| `N3MemoryCore_v1.9.4_Free_EN.md` | Free版（英語） |
+| `N3MemoryCore_v1.9.5_Free_JP.md` | Free版（日本語） |
+| `N3MemoryCore_v1.9.5_Free_EN.md` | Free版（英語） |
 
 > 💡 **指示書内の「注釈」について**
 > 指示書（Markdown）内の各所に、AIの挙動を厳格に制御するための「設計意図」を注釈として記しています。コードを生成する前に、ぜひ一度この注釈に目を通してください。そこには、単なるコード以上の「AIを使いこなすための論理」が詰まっています。
@@ -219,9 +219,9 @@ AI が覚えていてくれるのは便利ですが、その記憶がどこに�
 指示書から、Antigravity にコードを生成させます：
 
 1. **フォルダを作る**:エクスプローラーで、空のフォルダを 1 つ作ります(例:`C:\Users\<あなたの名前>\n3mc-free-Antigravity`)。コードはこのフォルダに作られ、セットアップのあとも使い続けます。あとで消したり動かしたりしないでください。
-2. **指示書を入れる**:ダウンロードした指示書 `N3MemoryCore_v1.9.4_Free_JP.md` を、そのフォルダに入れます(このフォルダには、指示書のほかに何も入れません)。
+2. **指示書を入れる**:ダウンロードした指示書 `N3MemoryCore_v1.9.5_Free_JP.md` を、そのフォルダに入れます(このフォルダには、指示書のほかに何も入れません)。
 3. **そのフォルダで Antigravity を開く**:Antigravity を開き、1 で作ったフォルダをワークスペースとして開きます。(ターミナルで使うときは、そのフォルダに移って `agy` を起動します。)
-4. **頼む**:プロンプト欄に「この指示書 `N3MemoryCore_v1.9.4_Free_JP.md` に従って N3MemoryCore を実装してください」と書いて送ります。
+4. **頼む**:プロンプト欄に「この指示書 `N3MemoryCore_v1.9.5_Free_JP.md` に従って N3MemoryCore を実装してください」と書いて送ります。
 
 Antigravity は、フォルダを表示して 1 回だけ確認を求めます。そのあと、コードの記述、フックの設定、初期設定のすべてを行います。フォルダにほかのファイルがあるときは、あなたのプロジェクトを上書きしないように、作業を止めます。
 セットアップには約15〜30分かかります（環境やモデルにより異なります）。
@@ -345,7 +345,7 @@ cat ~/.n3mc-free-antigravity/.memory/audit.log | tail -3
 
 指示書どおりの検索にするには、`vector_min_cos` を 0.85、`fts_stopwords` を false、ほかの設定を 0 にします。前の版が書いた `config.json` では、`vector_min_cos` は書いてある値のままです。
 
-CPU で動く小さなクロスエンコーダーによる並べ直し(`rerank_enabled`)、答えになる記録のない事実の質問で行を Top matches に出さない判定(`evidence_gate_enabled`)、同じ文を 2 回差し込まない設定(`pair_dedupe_enabled`)は、指示書にあります。並べ直しのモデルは、サーバーの初回起動時に約 150 MB をダウンロードします。
+同じ文を 2 回差し込まない設定(`pair_dedupe_enabled`)は、指示書にあります。
 
 ### バックアップと復元
 

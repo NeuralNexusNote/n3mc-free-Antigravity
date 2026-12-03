@@ -19,7 +19,7 @@ class TestNamespaceIsolation:
         pyproject = pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml"
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         assert data["project"]["name"] == "n3memorycore-free-antigravity"
-        assert data["project"]["version"] == "1.9.4"
+        assert data["project"]["version"] == "1.9.5"
         scripts = data["project"]["scripts"]
         assert "n3mc-free-antigravity" in scripts
         assert "n3mc-free-antigravity-hook" in scripts
