@@ -2097,6 +2097,25 @@ def _record_exclusion(session_id, prev_turn):
     return bool(wrote or marked_prev)
 
 
+def _mark_current_turn_excluded(session_id, turn_id, hook_name="PreInvocation") -> bool:
+    """進行中ターン（すでに turn_id が割り当て済みのターン）の応答除外マーカーを記録する。"""
+    if exclusion.is_marked(session_id, turn_id):
+        return True
+    marked = exclusion.mark(session_id, turn_id)
+    if not marked:
+        _audit({
+            "ts": _now_ts(),
+            "hook": hook_name,
+            "stage": "exclusion_write_failed",
+            "turn_id_written": False,
+            "marker_written": False,
+            "previous_turn_marked": False,
+        })
+        _err("N3MC: the exclusion of this turn could not be fully written to the data folder.")
+        _notify("exclusion_write_failed", exclusion.NOT_RECORDED_NOTICE)
+    return marked
+
+
 # ---------------------------------------------------------------------------
 # Antigravity hook protocol: detection, transcript, turn key, output wrapping
 # ---------------------------------------------------------------------------
@@ -2133,6 +2152,34 @@ def _turn_pending_file(session_id):
     if session_id:
         return _mem(f"turn_pending_{_safe_session_suffix(session_id)}.txt")
     return _mem("turn_pending.txt")
+
+
+def _read_turn_pending(session_id):
+    """未完了ターンの情報を読み込む。旧形式（UUID 文字列のみ）も安全に扱う。"""
+    raw = _read_small_file(_turn_pending_file(session_id))
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj.get("turn_id"):
+                return {
+                    "turn_id": str(obj["turn_id"]),
+                    "turn_key": obj.get("turn_key"),
+                    "prev_turn_id": obj.get("prev_turn_id"),
+                }
+        except ValueError:
+            return None
+    # 旧形式（UUID 文字列のみ）: 別発言への流用を防ぐため turn_key は None として扱う
+    return {"turn_id": raw, "turn_key": None, "prev_turn_id": None}
+
+
+def _write_turn_pending(session_id, turn_id, turn_key, prev_turn_id) -> bool:
+    data = json.dumps(
+        {"turn_id": turn_id, "turn_key": turn_key, "prev_turn_id": prev_turn_id},
+        ensure_ascii=False,
+    )
+    return _write_small_file(_turn_pending_file(session_id), data)
 
 
 def _read_small_file(path):
@@ -2300,6 +2347,25 @@ def _turn_key_hash(key: str):
     return key.rsplit(":", 1)[-1]
 
 
+def _has_turn_position(key: str) -> bool:
+    return bool(key) and (key.startswith("step:") or key.startswith("init:"))
+
+
+def _is_reinvocation(cur_key: str, prev_key, inv_num: int) -> bool:
+    """呼び直し判定:
+    1. 位置情報付きキー（step: / init:）同士が完全一致 → 同一ターンの呼び直し（利用量上限再開の inv_num=0 も含む）
+    2. inv_num >= 1 かつ発言ハッシュが一致 → ツールループの呼び直し（hash: キーでも有効）
+    3. 位置情報なしの hash: キーで inv_num == 0 → 新規ターンとして扱う
+    """
+    if not prev_key:
+        return False
+    if _has_turn_position(cur_key) and _has_turn_position(prev_key) and cur_key == prev_key:
+        return True
+    if inv_num >= 1 and _turn_key_hash(cur_key) == _turn_key_hash(prev_key):
+        return True
+    return False
+
+
 def _wrap_antigravity_inject(markdown_text: str) -> str:
     return json.dumps(
         {
@@ -2348,19 +2414,28 @@ def _cmd_hook_submit_antigravity(payload: dict) -> int:
     cur_key = _compute_turn_key(payload, text, last_step)
     prev_key = _read_small_file(_turn_key_file(session_id))
     inv_num = _safe_int(payload.get("invocationNum"), 0)
-    if prev_key is not None and (
-        cur_key == prev_key
-        or (inv_num >= 1 and _turn_key_hash(cur_key) == _turn_key_hash(prev_key))
-    ):
+    if _is_reinvocation(cur_key, prev_key, inv_num):
+        if exclusion.current_event_excluded(payload, text):
+            cur_turn = _read_turn_id(session_id)
+            marked = _mark_current_turn_excluded(session_id, cur_turn, hook_name="PreInvocation")
+            _err("N3MC: turn excluded from memory.")
+            if not marked:
+                notices = [exclusion.EXCLUDED_NOTICE, exclusion.NOT_RECORDED_NOTICE]
+                sys.stdout.write(_wrap_antigravity_inject(render_placeholder(NO_RESULTS, notices)))
+                return 0
         sys.stdout.write("{}\n")
         return 0
 
-    prev_turn = _read_turn_id(session_id)
+    pending_file = _turn_pending_file(session_id)
+    pending = _read_turn_pending(session_id)
+    is_retry = bool(pending and pending.get("turn_key") and pending["turn_key"] == cur_key)
+    prev_turn = pending.get("prev_turn_id") if is_retry else _read_turn_id(session_id)
+
     if exclusion.current_event_excluded(payload, text):
         notices = [exclusion.EXCLUDED_NOTICE]
         if _record_exclusion(session_id, prev_turn):
             _write_small_file(_turn_key_file(session_id), cur_key)
-            _remove_file_quiet(_turn_pending_file(session_id))
+            _remove_file_quiet(pending_file)
         else:
             notices.append(exclusion.NOT_RECORDED_NOTICE)
         _err("N3MC: turn excluded from memory.")
@@ -2429,10 +2504,9 @@ def _cmd_hook_submit_antigravity(payload: dict) -> int:
     except Exception as e:  # noqa: BLE001
         _err(f"N3MC: the search result could not be written ({type(e).__name__})")
 
-    # 新規ターン UUID（リトライ時は turn_pending を再利用）
-    pending_file = _turn_pending_file(session_id)
-    new_turn = _read_small_file(pending_file) or str(uuid.uuid4())
-    _write_small_file(pending_file, new_turn)
+    # 新規ターン UUID（同一発言のリトライ時のみ turn_pending の turn_id を再利用）
+    new_turn = pending["turn_id"] if is_retry else str(uuid.uuid4())
+    _write_turn_pending(session_id, new_turn, cur_key, prev_turn)
     _write_turn_id(session_id, new_turn)
 
     failed = 0
@@ -2522,6 +2596,9 @@ def cmd_save_antigravity_turn() -> int:
     session_id = exclusion.event_session_id(payload)
     turn_id = _read_turn_id(session_id)
 
+    payload_secret = exclusion.payload_has_secrets(payload)
+    already_marked = exclusion.is_marked(session_id, turn_id)
+
     msg = payload.get("last_assistant_message")
     if msg is not None:
         text = sanitize_surrogates(_strip_images(msg))
@@ -2532,17 +2609,21 @@ def cmd_save_antigravity_turn() -> int:
     else:
         text = ""
 
-    if not text or not text.strip():
-        if is_ag:
-            sys.stdout.write('{"decision": "stop"}\n')
-        return 0
-
-    if exclusion.is_marked(session_id, turn_id) or exclusion.payload_has_secrets(payload) or exclusion.has_secrets(text):
+    if already_marked or payload_secret or exclusion.has_secrets(text):
+        marked_ok = True
+        if not already_marked:
+            marked_ok = _mark_current_turn_excluded(session_id, turn_id, hook_name="Stop")
         _err("N3MC: turn excluded from memory.")
         if is_ag:
             sys.stdout.write('{"decision": "stop"}\n')
         else:
-            sys.stdout.write(json.dumps({"systemMessage": exclusion.EXCLUDED_NOTICE}, ensure_ascii=False) + "\n")
+            notice_text = exclusion.EXCLUDED_NOTICE if marked_ok else f"{exclusion.EXCLUDED_NOTICE} {exclusion.NOT_RECORDED_NOTICE}"
+            sys.stdout.write(json.dumps({"systemMessage": notice_text}, ensure_ascii=False) + "\n")
+        return 0
+
+    if not text or not text.strip():
+        if is_ag:
+            sys.stdout.write('{"decision": "stop"}\n')
         return 0
 
     turn_id = turn_id or str(uuid.uuid4())
