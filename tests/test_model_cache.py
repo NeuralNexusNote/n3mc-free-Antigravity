@@ -52,29 +52,3 @@ def test_incomplete_cache_raises_original_error(monkeypatch):
     load = _real_load()
     with pytest.raises(OSError, match="offline"):
         load(MODEL_NAME)
-
-
-def test_reranker_snapshot_used_when_name_load_fails(monkeypatch):
-    calls = []
-
-    def ce(name, max_length=512, device="cpu"):
-        calls.append((name, max_length, device))
-        if name == processor.DEFAULT_RERANK_MODEL:
-            raise OSError("offline hub check")
-        return ("reranker", name)
-
-    def snap(name, local_files_only=False):
-        assert local_files_only is True
-        return "/cache/rerank-snap"
-
-    st = types.ModuleType("sentence_transformers")
-    st.CrossEncoder = ce
-    hub = types.ModuleType("huggingface_hub")
-    hub.snapshot_download = snap
-    monkeypatch.setitem(sys.modules, "sentence_transformers", st)
-    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
-    assert processor._load_reranker(processor.DEFAULT_RERANK_MODEL) == ("reranker", "/cache/rerank-snap")
-    assert calls == [
-        (processor.DEFAULT_RERANK_MODEL, 512, "cpu"),
-        ("/cache/rerank-snap", 512, "cpu"),
-    ]

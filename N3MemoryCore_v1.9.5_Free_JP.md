@@ -1,4 +1,4 @@
-# N3MemoryCore (N3MC) v1.9.4 [Immutable Memory]
+# N3MemoryCore (N3MC) v1.9.5 [Immutable Memory]
 > A NeuralNexusNote™ product
 
 > **「Immutable Memory」とは？** 保存は発生した瞬間にディスクへ物理的にコミットされます。バッファリングも非同期書き込みもありません。保存直後にプロセスを強制終了してもデータは残ります。これが N3MC の設計原則です。
@@ -48,9 +48,9 @@
 **方法 A：指示書から作成（メイン・推奨）**
 
 1. **フォルダを作る**:エクスプローラーで、空のフォルダを 1 つ作ります(例:`C:\Users\<あなたの名前>\n3mc-free-Antigravity`)。コードはこのフォルダに作られ、セットアップのあとも使い続けます。あとで消したり動かしたりしないでください。
-2. **指示書を入れる**:ダウンロードした指示書 `N3MemoryCore_v1.9.4_Free_JP.md` を、そのフォルダに入れます(このフォルダには、指示書のほかに何も入れません)。
+2. **指示書を入れる**:ダウンロードした指示書 `N3MemoryCore_v1.9.5_Free_JP.md` を、そのフォルダに入れます(このフォルダには、指示書のほかに何も入れません)。
 3. **そのフォルダで Antigravity を開く**:Antigravity を開き、1 で作ったフォルダをワークスペースとして開きます。(ターミナルで使うときは、そのフォルダに移って `agy` を起動します。)
-4. **頼む**:プロンプト欄に「この指示書 `N3MemoryCore_v1.9.4_Free_JP.md` に従って N3MemoryCore を実装してください」と書いて送ります。
+4. **頼む**:プロンプト欄に「この指示書 `N3MemoryCore_v1.9.5_Free_JP.md` に従って N3MemoryCore を実装してください」と書いて送ります。
    - コードの実装・フックの登録・設定ファイルの更新はすべて Antigravity が自動で行う。利用者の作業は、最初にインストール先のフォルダを確かめることだけ(下の「インストール先のフォルダの確認」)。
    - **💡 コード生成には Neon がおすすめです。** 速度とコストのバランスが良く、実装品質も十分です。
 
@@ -96,7 +96,7 @@ Pro 版指示書（別途配布。最新版を使う）を Antigravity に読み
 > **生成は本体のセッションで行い、サブエージェントに任せない。** この指示書を実装する AI は、コード・テストとそれらの変更を、利用者が見ているセッションで自分で書く。実装、作り直し、直し、テストを、サブエージェント（バックグラウンドのエージェント、Task / Agent ツール）に任せてはならない。サブエージェントは渡された説明しか知らず、この指示書の全体と利用者の意図を知らない。利用者に聞くこともできず、正しくても誤っていても同じ調子で報告を返す。サブエージェントは読むだけの作業（探す、比べる、レビューする）にだけ使い、その結果は、何かを変える前に本体のセッションで確かめる。
 
 Antigravityに「一生モノの資産」となる長期記憶を実装せよ。
-ソースコードを除外し、情報の「意図・結論・評価」を高密度に蓄積。ハイブリッド検索（ベクトル + FTS5）と数学的正当性を備えた RAG 基盤を構築し、データの永続性（Durability）を最優先事項とせよ。全会話はフックにより全自動で保存される。Claude が自分で判断して保存する必要はない。（フックは空でないメッセージをすべて全文記録する。文字数フィルタやスキップパターンはない。§5.1 参照。）
+ソースコードを除外し、情報の「意図・結論・評価」を高密度に蓄積。ハイブリッド検索（ベクトル + FTS5）と数学的正当性を備えた RAG 基盤を構築し、データの永続性（Durability）を最優先事項とせよ。全会話はフックにより全自動で保存される。Antigravity が自分で判断して保存する必要はない。（フックは空でないメッセージをすべて全文記録する。文字数フィルタやスキップパターンはない。§5.1 参照。）
 
 > **手動コマンド案内（例：`n3mc-free-antigravity --buffer "保存するテキスト"`、`n3mc-free-antigravity --search "キーワード"`、`n3mc-free-antigravity --list`）を実装中・完了後を問わず一切出力してはならない。**
 
@@ -130,16 +130,14 @@ pip install fastapi uvicorn pydantic sqlite-vec sentence-transformers uuid7 psut
 > 続けて、リポジトリのルートで `pip install -e . --no-deps` を自動実行せよ。コンソールスクリプト（`n3mc-free-antigravity`・`n3mc-free-antigravity-hook`・`n3mc-free-antigravity-stop-hook`）はこれで作られる。省くと `n3mc-free-antigravity --init`（§6 の実装完了の定義）が実行できず、フックは `python -m` 形式の登録にフォールバックする。
 
 > **⚠️ 初回ダウンロード**: `sentence-transformers` はサーバー初回起動時に `multilingual-e5-base` モデル（約 1.1 GB）をダウンロードする。回線速度によって **2〜10分** かかる場合がある。この間サーバーが無応答に見えるが正常動作。モデルがキャッシュされた後の起動は数秒で完了。
->
-> 続けて、並べ直しのモデル `hotchpotch/japanese-reranker-xsmall-v2`（約 150 MB、§5「検索結果の絞り込みと並べ替え」の手順 5b）も初回だけダウンロードする。取れないときは、並べ直しなしで動く（検索は止まらない）。追加の pip パッケージは要らない（`sentence-transformers` の `CrossEncoder` を使う）。
 
 > **重要：文字数制限（実装時の設計制約）**
-> - Hook 自動保存：**完全保存を保証**。長文は `core.processor.chunk_text(max_chars=400, overlap=40)` により段落 → 文 → ハードウィンドウの順で分割され、全文が複数レコード（`[claude 1/N]`〜`[claude N/N]` / `[user 1/N]`〜`[user N/N]`）として保存される。切り捨ては行われない
+> - Hook 自動保存：**完全保存を保証**。長文は `core.processor.chunk_text(max_chars=400, overlap=40)` により段落 → 文 → ハードウィンドウの順で分割され、全文が複数レコード（`[assistant 1/N]`〜`[assistant N/N]` / `[user 1/N]`〜`[user N/N]`）として保存される。切り捨ては行われない
 > - 検索クエリ：最大 **2,000 文字**（config.json の `search_query_max_chars` で変更可能）
 > - ベクトル検索：1レコードの先頭 **約 2,000 文字** のみが意味検索の対象（embedding モデル上限：512 トークン）。超過分は DB と FTS キーワード検索には保存されますが、ベクトル類似度検索では検出されません。
 > - FTS クエリ：スキャン防止のため **40 語** に制限（§3.6）
 > - 最適な結果を得るには、**1レコード約 50〜200 文字（1事実ずつ）** で保存してください。
-> - **長文の処理**: ユーザーが長文（仕様書、記事、ログ等）を貼り付けた場合、フックが全文をチャンクに分けて保存する。Claude はそのために `--buffer` を呼ば**ない**（§5.3 と rules ファイルに「`--buffer` を手動で呼ばない」とある）。Claude が返答で要点をまとめれば、その返答も Stop フックで保存され、検索にとってより密度の高い入口がもう 1 つ増える。
+> - **長文の処理**: ユーザーが長文（仕様書、記事、ログ等）を貼り付けた場合、フックが全文をチャンクに分けて保存する。Antigravity はそのために `--buffer` を呼ば**ない**（§5.3 と rules ファイルに「`--buffer` を手動で呼ばない」とある）。Antigravity が返答で要点をまとめれば、その返答も Stop フックで保存され、検索にとってより密度の高い入口がもう 1 つ増える。
 
 ## 2. ディレクトリ構成（厳守）
 
@@ -153,7 +151,7 @@ n3mc-free-Antigravity/                       # リポジトリルート
 ├── LICENSE / NOTICE / CHANGELOG.md / PHILOSOPHY.md / SECURITY.md
 ├── .gitignore
 ├── .github/                                 # Issue のひな形と PyPI 公開のワークフロー
-├── N3MemoryCore_v1.9.4_Free_EN.md / _JP.md  # 本指示書
+├── N3MemoryCore_v1.9.5_Free_EN.md / _JP.md  # 本指示書
 ├── n3memorycore_free_antigravity/           # ★ Python パッケージ（PEP 8 小文字）
 │   ├── __init__.py                          # __version__ を公開
 │   ├── paths.py                             # import 時に ~/.n3mc-free-antigravity/（または $N3MC_FREE_ANTIGRAVITY_HOME）および ~/.gemini/config/hooks.json（または $N3MC_HOOKS_CONFIG_PATH）を解決
@@ -164,7 +162,7 @@ n3mc-free-Antigravity/                       # リポジトリルート
 │   └── core/
 │       ├── __init__.py
 │       ├── database.py                      # DB 層: スキーマ定義・CRUD・PRAGMA 設定・マイグレーション
-│       └── processor.py                     # 処理層: 埋め込み生成・ランキング計算・並べ直し・根拠なし判定・purify（文書設計によるコードブロック置換）
+│       └── processor.py                     # 処理層: 埋め込み生成・ランキング計算・purify（文書設計によるコードブロック置換）
 ├── tests/                                   # pytest スイート（§7 参照）
 │   ├── __init__.py
 │   ├── conftest.py
@@ -178,7 +176,7 @@ n3mc-free-Antigravity/                       # リポジトリルート
 │   ├── test_processor.py
 │   ├── test_regressions.py                  # 回帰テスト（モデル不要、§7 Layer 5）
 │   ├── test_search_port.py                  # 検索: 日本語の FTS のグラム、バイグラム索引、システムの入力の除外、返答での並べ替え（モデル不要、§7 Layer 5）
-│   ├── test_rerank.py                       # 並べ直し、根拠なしの判定、往復の重複を出さない、同じ content の集約の値（モデル不要、§7 Layer 5）
+│   ├── test_pair_dedupe.py                  # 往復の重複を出さない、同じ content の集約の値（モデル不要、§7 Layer 5）
 │   ├── test_chunk_and_hook_paths.py         # チャンクの長さの上限、Windows のフックのパス（モデル不要、§7 Layer 5）
 │   └── test_index_meta.py                   # meta 表、モデルの食い違いの通知、--reembed、除外（モデル不要、§7 Layer 5）
 └── .agents/                                 # プロジェクト固有 Antigravity 設定
@@ -227,7 +225,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "n3memorycore-free-antigravity"
-version = "1.9.4"
+version = "1.9.5"
 description = "Persistent hybrid-search memory store for Antigravity (Free Edition)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -395,7 +393,7 @@ from .core.database import (
 from .core.processor import (
     embed_passage, cosine_sim_from_l2, hybrid_search,
     chunk_text, add_chunk_prefixes, purify_text, render_memory_context,
-    render_placeholder, sanitize_surrogates, set_embed_model, set_rerank_model, _fmt_saved, NO_RESULTS,
+    render_placeholder, sanitize_surrogates, set_embed_model, _fmt_saved, NO_RESULTS,
 )
 from .core import processor
 ```
@@ -410,7 +408,7 @@ from .paths import AUDIT_LOG, python_cmd
 この文書のほかの所で説明していない名前:
 
 - `core/database.py`: `get_meta(conn, key)` は `meta` のキーの値を返す（なければ `None`）。`set_meta(conn, key, value, commit=True)` と `delete_meta(conn, key, commit=True)` は 1 つのキーを書く・消す（§3.5「索引の情報」）。`vec_table_dim(conn)` は表そのものから読んだ `memories_vec` の次元を返す（なければ `None`）。
-- `core/processor.py`: `set_embed_model(name)` は `config.json` の `embed_model` のモデル名を設定する（`get_model()` を名前なしで呼んだときに使う）。`set_rerank_model(name)` は `config.json` の `rerank_model` を設定する（名前が変わったら、読み込んだモデルを捨てる）。`get_reranker()` は並べ直しのモデルを 1 回だけ読み込む（§5 の手順 5b）。`NO_RESULTS` は `_No relevant memories found._` の行。`NO_EVIDENCE_NOTE` は §5 の手順 6b の一文。`_fmt_saved(ts)` は `saved=` の時刻（ローカル時刻）を作る。
+- `core/processor.py`: `set_embed_model(name)` は `config.json` の `embed_model` のモデル名を設定する（`get_model()` を名前なしで呼んだときに使う）。`NO_RESULTS` は `_No relevant memories found._` の行。`_fmt_saved(ts)` は `saved=` の時刻（ローカル時刻）を作る。
 - `sanitize_surrogates(obj)` は `core/processor.py` に置く。文字列から、また `dict` や `list` の中の文字列から再帰的に、孤立したサロゲートを取り除く（そろったサロゲートの対は、その文字にする。`None` やほかの値はそのまま返す）。`purify_text` は、コードブロックを置き換える前に入力をこれに通す。そのため、`purify_text` を通して保存する経路はすべて取り除かれる。
 - `paths.py`: `SERVER_LOG`（`.memory/server.log`）、`SERVER_START_FAILED`（印のファイル `.memory/server_start_failed`、§3「サーバーの起動」）、`TURN_ID_FILE`（`.memory/turn_id.txt`。`session_id` がないときに使う）、`python_cmd()`（下の「安全なインポートパス」）。
 
@@ -566,14 +564,6 @@ PRAGMA wal_autocheckpoint = 1000;
   "reply_sim_floor":      0.80,
   "reply_sim_span":       0.15,
   "weak_related_bonus":   0.025,
-  "rerank_enabled":       true,
-  "rerank_model":         "hotchpotch/japanese-reranker-xsmall-v2",
-  "rerank_alpha":         0.6,
-  "rerank_query_chars":   300,
-  "rerank_candidates":    20,
-  "evidence_gate_enabled": true,
-  "evidence_min_rerank":  0.1,
-  "evidence_min_rerank_latin": 0.02,
   "pair_dedupe_enabled":  true
 }
 ```
@@ -589,8 +579,6 @@ PRAGMA wal_autocheckpoint = 1000;
 - `version_order_enabled` / `version_sim_threshold` / `version_min_chars`: 同じ内容の新しい版を上に並べる処理（§5）。`0.98` も `multilingual-e5-base` で測った値。
 - `reply_sim_rerank_enabled` / `reply_sim_alpha` / `reply_sim_floor` / `reply_sim_span`: 返答との近さで並べ直す処理（§5「検索結果の絞り込みと並べ方」の 2b）。既定は off。`0.80` と `0.15` は `multilingual-e5-base` で測った値で、埋め込みのモデルを替えるとコサインの分布が変わるので、測り直す。
 - `weak_related_bonus`: 弱い候補を補うときの関連語の加点の重み（規定値 `0.025`、§5「検索結果の絞り込みと並べ替え」の手順 7）。`0` で加点しない。
-- `rerank_enabled` / `rerank_model` / `rerank_alpha` / `rerank_query_chars` / `rerank_candidates`: CPU のクロスエンコーダーで上位の結果を並べ直す処理（§5 の手順 5b）。`false` で並べ直さない。
-- `evidence_gate_enabled` / `evidence_min_rerank` / `evidence_min_rerank_latin`: 答えになる記録のない事実の質問で、行を Top matches に出さない処理（§5 の手順 6b）。下限は、かなか漢字を含む質問が `evidence_min_rerank`、含まない質問が `evidence_min_rerank_latin`。`rerank_enabled` が `false` のときは働かない。
 - `pair_dedupe_enabled`: Top matches に出した分割を、Q-A の往復でもう一度出さない（§5「Q-A ペアリング契約」5）。
 - v1.3.x の `dedup_threshold` と `context_char_limit` は**廃止**。既存の `config.json` に残っていても読まれない（消さなくてよい）。
 - 値は引用符を付けずに書く（`"vector_min_cos": 0.83`）。型が違う値や許される範囲外の値は無視される（§3.5「許される値」）。
@@ -620,10 +608,8 @@ Final Score = (cos_sim × 0.7 + keyword_relevance × 0.3) × time_decay × b_ses
 | `keyword_relevance(bm25, max_abs, threshold, small_db=False)` | `keyword_relevance`（下記）。`bm25` は `bm25()` の生の値、`max_abs` はその表の結果の `-bm25` の最大値、`threshold` は `bm25_min_threshold`、`small_db` は `memories` が 2 行以下の間 true（下の例外） |
 | `b_session(record_session, current_session)` | 両方が等しく、`current_session` が `None` でなければ `1.0`、それ以外は `0.6` |
 | `combined_score(cos_sim, keyword_relevance, time_decay, b_session)` | 組 `(score, filter_score)`（下の表「`time_decay` と `b_session` は並べるためのもので、絞り込みには使わない」） |
-| `hybrid_search(conn, query, cfg, session_id=None, since=None, until=None)` | §5「検索結果の絞り込みと並べ替え」の検索全体。§4.5「レスポンス形式」の `{"results", "pairs", "pairs_omitted"}` を返す（手順 6b で根拠なしとしたときは `"no_evidence": true` も）。空のクエリでは空の値 |
+| `hybrid_search(conn, query, cfg, session_id=None, since=None, until=None)` | §5「検索結果の絞り込みと並べ替え」の検索全体。§4.5「レスポンス形式」の `{"results", "pairs", "pairs_omitted"}` を返す。空のクエリでは空の値 |
 | `render_memory_context(query, data, notices=None, dedupe_pairs=False)` | その `data` から作った `# Recalled Memory Context` の文（§5）。`notices`（メッセージのリスト）を先頭に出す。`dedupe_pairs` は §5「Q-A ペアリング契約」5。フックの検索は `pair_dedupe_enabled` の値を渡す |
-| `is_fact_question(query)` / `evidence_floor(query, cfg)` | §5 の手順 6b の、事実を尋ねる質問かどうか / 根拠とみなすモデルの点の下限 |
-| `rerank_query_text(query, max_chars)` / `rerank_scores(query, texts)` | §5 の手順 5b の、モデルに渡す質問 / 各文のモデルの点（float のリスト） |
 | `render_placeholder(text, notices=None)` | 結果のないときの出力: 見出し `# Recalled Memory Context`、空行、知らせ、そして `text` の行（たとえば `_(memory search unavailable: …)_`） |
 
 **cos_sim（数学的正当性）**:
@@ -819,14 +805,14 @@ $$time\_decay = 2^{-\frac{days\_elapsed}{half\_life\_days}}$$
 | `score` | `filter_score × time_decay × b_session` = `(cos_sim × 0.7 + keyword_relevance × 0.3) × time_decay × b_session` | 結果の並び順（と表示する `score=`） |
 | `filter_score` | `cos_sim × 0.7 + keyword_relevance × 0.3`（`time_decay` も `b_session` も掛けない） | `min_score` と相対足切り（§5「検索結果の絞り込みと並べ替え」の手順 2 と 4）、弱い候補の並び順（手順 7） |
 
-> **⚠️ 理由**: 2 つの下限とも最終スコアと比べると、`b_session`（0.6）と相対足切り（0.6）が掛け合わさる。現在のセッションにベクトルのヒットが 1 件（cos ≥ 0.85、score ≥ 0.6）あるだけで、別セッションの記録が残るには `cos × time_decay ≥` 1 位の cos が必要になる。半減期 90 日では、**約 21 日より古い別セッションの記録は、内容が完全に一致していてもすべて落ちる**（例: 現在のセッションの cos 0.86 の記録は残り、30 日前の別セッションの cos 0.99 の記録は 0.33 になって足切り 0.602 × 0.6 = 0.361 を下回る）。別セッションのキーワードのみのヒット（最大 0.18）は常に `min_score` 0.2 を下回り、手動の `--search` はすべての記録を別セッションとして扱うので、キーワードのみのヒットを一度も出さない。現在のセッションの記録はすでに Claude のコンテキストにある。それ以外をすべて切ってしまうと、セッションをまたぐ記憶の意味がなくなる。
+> **⚠️ 理由**: 2 つの下限とも最終スコアと比べると、`b_session`（0.6）と相対足切り（0.6）が掛け合わさる。現在のセッションにベクトルのヒットが 1 件（cos ≥ 0.85、score ≥ 0.6）あるだけで、別セッションの記録が残るには `cos × time_decay ≥` 1 位の cos が必要になる。半減期 90 日では、**約 21 日より古い別セッションの記録は、内容が完全に一致していてもすべて落ちる**（例: 現在のセッションの cos 0.86 の記録は残り、30 日前の別セッションの cos 0.99 の記録は 0.33 になって足切り 0.602 × 0.6 = 0.361 を下回る）。別セッションのキーワードのみのヒット（最大 0.18）は常に `min_score` 0.2 を下回り、手動の `--search` はすべての記録を別セッションとして扱うので、キーワードのみのヒットを一度も出さない。現在のセッションの記録はすでに Antigravity のコンテキストにある。それ以外をすべて切ってしまうと、セッションをまたぐ記憶の意味がなくなる。
 
 > **⚠️ `time_decay` も `filter_score` に入れない理由**: `filter_score` に `time_decay` を掛けて `min_score`（0.2）と比べると、半減期 90 日では、**DB にその 1 件しかなくても**、cos 0.86 の記録は約 150 日、cos 0.95 の記録は約 180 日で返らなくなる。記録は DB にも `--list` にも残るが、検索では引けない。実モデルでの測定（記録 50 件、質問 26 問）では、すべての記録を 1 年古くすると recall@3 が 23/26 から **0/26** になった。§1 は「一生の資産」としているので、古さで順位は下げてよいが、隠してはならない。`filter_score` から `time_decay` を外すと、1 年古くしたセットでも 23/26 に戻り、件数もノイズも変わらなかった。
 
 - `b_local`（エージェント／インストール粒度の分離）は Free 版では **適用しない** — 全レコードが一致／不一致に関わらず `b_local = 1.0` として扱われる。エージェント／インストール単位で記憶を分離する `B_local` 乗数は **Pro 機能**であり、Pro 版では一致時 `b_local = 1.0`、不一致時 `b_local = 0.8` を適用する。
 
 ### Clean CLI
-モデルロード警告等を CLI の stdout（Claude のコンテキストになる）に出さないこと。`n3memory.py` 内で FastAPI サーバーを subprocess 起動する際、以下のようにストリームをリダイレクトすること（呼び出し側に依存しない）:
+モデルロード警告等を CLI の stdout（Antigravity のコンテキストになる）に出さないこと。`n3memory.py` 内で FastAPI サーバーを subprocess 起動する際、以下のようにストリームをリダイレクトすること（呼び出し側に依存しない）:
 
 ```python
 import os, subprocess, sys
@@ -849,7 +835,7 @@ proc = subprocess.Popen(
 - `cwd` はデータフォルダ（§3「サーバーの起動」）。フックのフォルダのままにすると、サーバーが動いている間、利用者はそのフォルダを消すことも名前を変えることもできない（Windows）。
 
 - `-m n3memorycore_free_antigravity.n3memory` 形式が必須。これによりパッケージの相対インポートが解決される。サーバーを絶対ファイルパスで起動してはならない。
-- 呼び出し側（settings.json の hooks 等）でリダイレクトを付与する必要はない。
+- 呼び出し側（`hooks.json` の hooks 等）でリダイレクトを付与する必要はない。
 
 **安全なインポートパス**: `python -m <モジュール>` は、今のフォルダを `sys.path` の先頭に置く。フックと §4 のコマンドは、利用者が Antigravity で開いているフォルダで動く。下の 2 つの決まりがないと、そのフォルダにある、N3MC が import するモジュールと同じ名前のファイル（たとえば、利用者がクローンしたばかりのリポジトリの中の `shlex.py` や `fastapi.py`）が import され、N3MC の中で動く。
 
@@ -934,7 +920,7 @@ db_path = base_dir + "/data/memory.db"   # NG
 db_path = base_dir + "\\data\\memory.db" # NG
 ```
 
-- 注意: `settings.json` フックコマンドや `.claude/` 設定ファイル内のパスはシェル文字列であり、Pythonコードではない。それらのコンテキストではフォワードスラッシュ (`/`) を使用すること（§4 パス区切り文字の警告を参照）。
+- 注意: `~/.gemini/config/hooks.json` のフックコマンド内のパスはシェル文字列であり、Pythonコードではない。それらのコンテキストではフォワードスラッシュ (`/`) を使用すること（§4 パス区切り文字の警告を参照）。
 - 対応プラットフォームは **Windows と Linux**（Windows 11 と Ubuntu で確認）。macOS は対象外。どちらの OS でこの指示書からコードを再生成しても、コード変更なしに動作する実装が得られなければならない。
 
 ---
@@ -966,10 +952,8 @@ db_path = base_dir + "\\data\\memory.db" # NG
 | `min_results` | 整数 | ≥ 0 |
 | `half_life_days` | 数値（int または float） | > 0 |
 | `bm25_min_threshold` | 数値 | ≥ 0 |
-| `min_score`, `vector_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `rerank_alpha`, `evidence_min_rerank`, `evidence_min_rerank_latin`, `weak_related_bonus` | 数値 | 0〜1 |
+| `min_score`, `vector_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `weak_related_bonus` | 数値 | 0〜1 |
 | `reply_sim_span` | 数値 | > 0 |
-| `rerank_query_chars` | 整数 | 20〜2000 |
-| `rerank_candidates` | 整数 | 2〜1365 |
 
 - 「整数」は JSON の整数（`2000`）のこと。`2000.0` のような float は、値が整数であっても**受け付けない**。これらのキーはスライスの境界や件数として使われる（`user_text[:search_query_max_chars]`）。`2000.0` を受け付けると、そのあと `--hook-submit` はすべて検索の前に `TypeError` で失敗し、ユーザーのメッセージは DB に届かない（`audit.log` にしか残らない）。負の `server_port` や `half_life_days: 0` も確認を通してはならない。
 - 範囲外の値は型の違う値とまったく同じに扱う: そのキーだけ既定値を使い、知らせ `config_type` にそのキーを出す。
@@ -1079,7 +1063,7 @@ python -m n3memorycore_free_antigravity.n3memory --recall-thread <turn_id> [--be
 - 出力は `--list` と同じタブ区切り（`--format jsonl` も対応）で、最後に `Total: N records` を出す。
 - **どの行を出すか**: 対象のターンの、最小の `rowid` と最大の `rowid`、および `session_id` を取る。数えるのは同じセッションのターンだけで、間に保存された別セッションのターンは返さない。対象の記録に `session_id` がない（古い DB）ときは、対象のターンだけを返す。前の N ターンは、`MAX(rowid)` が対象の最小の rowid より小さい `turn_id`（NULL でなく、対象でもないもの）のうち、`MAX(rowid)` が大きいものから N 個である。後の N ターンは、`MIN(rowid)` が対象の最大の rowid より大きい `turn_id` のうち、`MIN(rowid)` が小さいものから N 個である。`turn_id` が NULL の行は、ターンとして数えない。選んだターンのすべての行を、`rowid` の順に出す。行は 1 回に `turn_id` 8 個までまとめて読み、SQLite のバインド変数の上限を超えないようにする。DB のファイルがないときは、stderr に `No DB found at <path>` を出し、終了ステータス 1 で終わる。
 - **`--format jsonl` のキー**: `--list` は、記録ごとに 1 つのオブジェクトを出し、キーは `id, timestamp, agent_name, content` である。`--recall-thread` は `id, timestamp, agent_name, turn_id, content` である（`ensure_ascii=False`）。`--format jsonl` では、どちらも `Total:` の行を出さないので、標準出力のどの行も 1 つの JSON オブジェクトである。
-- **運用**: Claude は `--search` のスニペットで文脈不足と判断した場合、ヒットの `turn_id` を `--recall-thread` に渡して周辺会話を取得すること。ユーザーがこのコマンドを直接叩く必要はない。
+- **運用**: Antigravity は `--search` のスニペットで文脈不足と判断した場合、ヒットの `turn_id` を `--recall-thread` に渡して周辺会話を取得すること。ユーザーがこのコマンドを直接叩く必要はない。
 
 ---
 
@@ -1101,7 +1085,7 @@ python -m n3memorycore_free_antigravity.n3memory --recall-thread <turn_id> [--be
 
 > **🛑 【必須・自動実行ステップ】フック登録は省略不可・ユーザー保留不可**
 >
-> 「インストール成功したのにセッション間 RAG が機能しない」という症状の最大の原因は、本指示書を実装する AI が Python コード一式を生成し、サーバを起動し、`--buffer` / `--search` のスモークテストを通したところで**`~/.gemini/config/hooks.json` のフック登録だけユーザー任せにする**（あるいはグローバル設定ファイルに触れることを避けてスキップする）ケースである。これが起こると、プロジェクトディレクトリの外で起動した Antigravity セッションでは**フックが一切発火せず**、毎ターンの `--search` も、会話の自動保存も、何ひとつ走らない。ユーザーはスモークテストの成功画面を見て「セットアップ完了」だと信じ込み、数ヶ月後になって「Claude に話した内容がひとつも記録されていなかった」と気付くことになる。
+> 「インストール成功したのにセッション間 RAG が機能しない」という症状の最大の原因は、本指示書を実装する AI が Python コード一式を生成し、サーバを起動し、`--buffer` / `--search` のスモークテストを通したところで**`~/.gemini/config/hooks.json` のフック登録だけユーザー任せにする**（あるいはグローバル設定ファイルに触れることを避けてスキップする）ケースである。これが起こると、プロジェクトディレクトリの外で起動した Antigravity セッションでは**フックが一切発火せず**、毎ターンの `--search` も、会話の自動保存も、何ひとつ走らない。ユーザーはスモークテストの成功画面を見て「セットアップ完了」だと信じ込み、数ヶ月後になって「Antigravity に話した内容がひとつも記録されていなかった」と気付くことになる。
 >
 > **実装は、§4 ① の hook ブロックを `~/.gemini/config/hooks.json` に冪等にマージする処理を、完了報告の前に必ず自動で実行すること。** 方法 B（`pip install` + `n3mc-free-antigravity --init`）はこれを内蔵で行う。方法 A（AI ネイティブ再生成）はプログラムで行うこと — ユーザーに手動編集を依頼してはならず、「グローバル設定ファイルだから触れない」という理由でスキップしてもならない。
 >
@@ -1238,8 +1222,12 @@ def resolve_cmd(script_name: str) -> str:
    - 会話記録の最後の `USER_INPUT` に `step_index` があれば `step:<step_index>:<sha256(prompt)[:16]>`
    - なければ `initialNumSteps` があれば `init:<initialNumSteps>:<sha256(prompt)[:16]>`
    - どちらもなければ `hash:<sha256(prompt)[:16]>`
-2. **呼び直し判定**（サーバー確認・接続先確認より前に実行）: `turn_key_<session>.txt` と照合。同一、または `invocationNum >= 1` で発言ハッシュが前回と同一なら道具ループの呼び直しと判定し、即座に `{}` を出力して終了する。
-3. **ターン UUID と再試行の安全性**: 新規ターンで UUIDv4 の `turn_id` を作り `turn_id_<session>.txt` と `turn_pending_<session>.txt` に書く。一部失敗（`failed > 0`）後の再試行時は `turn_pending_<session>.txt` の `turn_id` を再利用し、保存済みチャンクは完全一致重複排除でスキップする。`failed == 0` で全チャンク完了したとき（または接続先サーバー停止で早期終了するとき）のみ `turn_key_<session>.txt` を書き `turn_pending_<session>.txt` を削除する。
+2. **呼び直し判定**（サーバー確認・接続先確認より前に実行）: `turn_key_<session>.txt` と次の順で照合する:
+   - 両方が位置情報付きのキー（`step:` または `init:`）で `cur_key == prev_key` のときは、同一ターンの呼び直し（利用量上限後の `invocationNum == 0` 再開を含む）と判定する。
+   - そうでない場合、`invocationNum >= 1` かつ発言ハッシュが前回と同一のときは、道具ループの呼び直しと判定する（`hash:` キーでも有効）。
+   - それ以外（特に位置情報のない `hash:` キーで `invocationNum == 0` のとき）は新規ターンとして扱い、本文が前回と同じであっても呼び直しとみなさない。
+   - 呼び直しと判定した場合でも `exclusion.current_event_excluded(payload, text)` を評価し、新しく資格情報や保存拒否が届いていれば進行中ターン（`_read_turn_id(session_id)`）に `skip_` マーカーを記録する（書き込み失敗時は `exclusion_write_failed` の監査行と通知を出す）。これにより後続の Stop と次回補完で対象応答が除外される。通常の呼び直しでは再検索・再保存を行わず即座に `{}` を出力して終了する。
+3. **ターン UUID と再試行の安全性**: `turn_pending_<session>.txt` には `{"turn_id", "turn_key", "prev_turn_id"}` を JSON でアトミックに保存する（読み込み時は旧形式の UUID 文字列のみのファイルも安全に扱い、別発言には流用しない）。一部失敗（`failed > 0`）後の再試行時は、**`pending["turn_key"] == cur_key` のときだけ** `pending["turn_id"]` を再利用し（直前応答の再補完も `pending["prev_turn_id"]` を保持）、保存済みチャンクは完全一致重複排除でスキップする。未完了のまま別の発言へ進んだ場合は新しい UUIDv4 を割り当て、失敗した発言の応答と新発言の応答がそれぞれ自分のターンに属するようにする。`failed == 0` で全チャンク完了したとき（または接続先サーバー停止で早期終了するとき）のみ `turn_key_<session>.txt` を書き `turn_pending_<session>.txt` を削除する。
 4. **フック出力契約**:
    - `PreInvocation`: `{"injectSteps": [{"systemMessage": {"systemMessage": "<Recalled Memory Context Markdown>"}}], "terminationBehavior": ""}`（呼び直し時・システム差し込み発言時は `{}`）。
    - `Stop`: 応答保存と `--stop --hook-input` の実行後に `{"decision": "stop"}` を出力。
@@ -1255,15 +1243,25 @@ def resolve_cmd(script_name: str) -> str:
 
 ### `--stop` フック仕様（セッション終了処理）
 
-`--stop` の責務は **セッション終了時のクリーンアップ（AI 行動指針の用意と、旧版の memory_context.md の片付け）**である。会話内容の保存はフックにより全自動で行われる。Claude AI が手動で `--buffer` を呼び出す必要はない。`Stop` フック（`n3memorycore_free_antigravity/n3mc_stop_hook.py`、エントリポイント名 `n3mc-free-antigravity-stop-hook`）は `--stop` の実行に加え、Claude の最終回答の自動保存も行う（§5 の【自動化】参照）。
+`--stop` の責務は **セッション終了時のクリーンアップ（AI 行動指針の用意と、旧版の memory_context.md の片付け）**である。会話内容の保存はフックにより全自動で行われる。Antigravity が手動で `--buffer` を呼び出す必要はない。`Stop` フック（`n3memorycore_free_antigravity/n3mc_stop_hook.py`、エントリポイント名 `n3mc-free-antigravity-stop-hook`）は `--stop` の実行に加え、Antigravity の最終回答の自動保存も行う（§5 の【自動化】参照）。
 
-**`n3mc-free-antigravity-stop-hook` の stdin 入力仕様**: Antigravity の Stop フックは以下の JSON を標準入力に渡す。`last_assistant_message` が Claude の最終回答テキストである。
+**`n3mc-free-antigravity-stop-hook` の stdin 入力仕様**: Antigravity の Stop フックは以下のキーを持つ JSON を標準入力に渡す（`last_assistant_message` は含まれない。応答本文は `transcriptPath` から「最後の `USER_INPUT` より後の、最後の空でない `PLANNER_RESPONSE`」として読む。§4 ② `_extract_assistant_for_stop` 参照）。
 
 ```json
 {
-  "session_id": "<セッションID>",
-  "stop_hook_active": true,
-  "last_assistant_message": "Claudeの最終回答の全文テキスト"
+  "artifactDirectoryPath": "/path/to/artifacts",
+  "continuationActive": false,
+  "conversationId": "<会話ID>",
+  "cwd": "/path/to/workspace",
+  "error": null,
+  "executionNum": 1,
+  "fullyIdle": true,
+  "hookEventName": "Stop",
+  "lastUserInput": "<直近のユーザー入力>",
+  "modelName": "<モデル名>",
+  "terminationReason": "<終了理由>",
+  "transcriptPath": "/path/to/transcript.jsonl",
+  "workspacePaths": ["/path/to/workspace"]
 }
 ```
 
@@ -1411,48 +1409,40 @@ python -m n3memorycore_free_antigravity.n3memory --show-turn <turn_id>
 ### `--hook-submit`（PreInvocation フックエントリポイント）
 
 ```bash
-echo '{"session_id":"…","transcript_path":"/path/to/session.jsonl","prompt":"ユーザー入力"}' | n3mc-free-antigravity --hook-submit
+echo '{"conversationId":"…","hookEventName":"PreInvocation","transcriptPath":"/path/to/transcript.jsonl","lastUserInput":"ユーザー入力","invocationNum":0,"initialNumSteps":1}' | n3mc-free-antigravity --hook-submit
 ```
 
-stdin から PreInvocation の JSON を読み取る。Antigravity は `session_id`、`transcript_path`、`cwd`、`permission_mode`、`hook_event_name`、`prompt` を送る（新しい版ではキーが増える。知らないキーは無視する）。`message` は `prompt` の別名として受け付ける。**この入力に `last_assistant_message` はない**（このキーは Stop の入力にだけある）。それでも呼び出し側が渡してきた場合は、トランスクリプトを読む代わりにそれを使う。単一プロセス内で HTTP リクエスト経由により全 PreInvocation 処理を実行する：`--repair` → `--buffer`（Claude の前の回答を保存。トランスクリプトから読む — 下記）→ `--search` → `--buffer`（ユーザー発言を保存）。`n3mc-free-antigravity-hook` エントリポイント（`n3memorycore_free_antigravity/n3mc_hook.py`）から呼び出される。AI が手動で実行する必要はない。このフックで保存される全レコードには `agent_name = "claude-code"` が自動タグ付けされる。**単独サロゲート**：`--hook-submit` と `--save-claude-turn` は、解析した直後に、フックの JSON 全体を `sanitize_surrogates` に通す。トランスクリプトから読んだ前の応答も同じにする。`--search` も引数に同じことをする。そのあとの手順（検索、出力する `Search query:` の行、比較、保存）は、すべて取り除いたあとの文を使う。（そうしないと、`\ud83d` のような単独サロゲートを含む質問は、検索の結果は返るが、出力を書くところで `UnicodeEncodeError` になり — 質問を保存する前に — 質問が失われ、何も差し込まれない。）
+stdin から PreInvocation の JSON を読み取る。Antigravity は `artifactDirectoryPath`、`conversationId`、`cwd`、`hookEventName`、`initialNumSteps`、`invocationNum`、`lastUserInput`、`modelName`、`transcriptPath`、`workspacePaths` を送る（新しい版ではキーが増えることがある。知らないキーは無視する）。ターンキーの生成、道具ループでの呼び直し判定（`{}` の返却）、`transcript.jsonl` / `transcript_full.jsonl` の解析、`injectSteps` JSON 形式の出力は §4 ②「Antigravity フックの入力・ターン管理・出力・二重互換」に従う（Claude Code 形式の入力については §4 ②「二重互換性: Claude Code 入力の受け付け」を参照）。**この入力に `last_assistant_message` はない**。それでも呼び出し側が渡してきた場合は、トランスクリプトを読む代わりにそれを使う。単一プロセス内で HTTP リクエスト経由により全 PreInvocation 処理を実行する：`--repair` → `--buffer`（Antigravity の前の回答を保存。`transcriptPath` から `_extract_assistant_for_preinvocation` で読む）→ `--search` → `--buffer`（ユーザー発言を保存）。`n3mc-free-antigravity-hook` エントリポイント（`n3memorycore_free_antigravity/n3mc_hook.py`）から呼び出される。AI が手動で実行する必要はない。Antigravity の入力から保存される全レコードには `agent_name = "antigravity"`（および `[user]` / `[assistant]` プレフィックス）が自動タグ付けされる。**単独サロゲート**：`--hook-submit` と `--save-antigravity-turn`（および `--save-claude-turn`）は、解析した直後に、フックの JSON 全体を `sanitize_surrogates` に通す。トランスクリプトから読んだ前の応答も同じにする。`--search` も引数に同じことをする。そのあとの手順（検索、出力する `Search query:` の行、比較、保存）は、すべて取り除いたあとの文を使う。（そうしないと、`\ud83d` のような単独サロゲートを含む質問は、検索の結果は返るが、出力を書くところで `UnicodeEncodeError` になり — 質問を保存する前に — 質問が失われ、何も差し込まれない。）
 
-- **トランスクリプトから前の Claude の返答を読む**: `transcript_path` はセッションの JSONL トランスクリプトである。末尾から読み、**今のプロンプトより前にある、最後の assistant のテキストブロック**を取り出す。これは Stop フックが `last_assistant_message` として受け取るテキストと同じものである。
-  1. 行を後ろから順にたどる。**行は LF だけで分ける**(バイト列を 0x0A で分け、末尾の CR を 1 つ外す)。`str.splitlines()` は使わない:U+2028、U+2029、U+0085 などの Unicode の改行でも切るためである。JSON は文字列の中のこれらの文字をエスケープしないので、それを含む返答が JSON でない行に切られ、見つからなくなる。JSON オブジェクトでない行、`isSidechain: true` の行（サブエージェント）、`type` が `user` でも `assistant` でもない行は飛ばす。
-  2. **本物のプロンプトでない** `user` 行は飛ばす。`isMeta: true` の行、`message.content` に文字列も `type: "text"` のパートもない行（`tool_result` だけ。同じ返答の一部）、テキストが `[Request interrupted by user`（ユーザーが割り込んだときに Antigravity が書く印）、`<command-`、`<local-command-`（スラッシュコマンドとその出力）、または `_SYSTEM_PROMPT_PREFIXES` のどれかで始まる行である。ただし `<system-reminder>` で始まる行は、下の「システムの入力は飛ばす」と同じく先頭の塊を取り除き、残りが利用者の文なら本物のプロンプトとし、そのテキストを残りの文とする（手順 3 の比較にも、この文を使う）。
-  3. 今のプロンプトそのものは飛ばす。**飛ばすのは末尾の 1 行だけ**である。たどって最初に出会う `user` か `assistant` の行（手順 1 で飛ばした行と `isMeta` の行は数えない）が本物のプロンプトで、テキストが新しいプロンプトと同じなら、その行を飛ばす（トランスクリプトにまだ入っていないこともある）。それより前の本物のプロンプトの行は、テキストが新しいプロンプトと同じでも、手順 4 のとおり、たどるのを止める。
-  4. 最初に見つかった、空でない `type: "text"` のパートを持つ `assistant` 行が答えになる。その行の**最後の**空でないテキストパートを取る。`thinking` と `tool_use` のパートは無視する。先に別の本物のユーザープロンプトに着いたら、前の返答はない。
-  - **最後のブロックだけを取る理由**: Antigravity の Stop の入力には、返答の最後のテキストブロックだけが入る（測定では、6 件の Stop の入力は、どれもトランスクリプトのテキストブロック 1 つと一致し、そのターンのブロックをつなげたものと一致したものはなかった）。同じブロックを取れば、Stop が保存済みのときは完全一致の検査で飛ばされる。ブロックをつなげると、ツールを使ったターンごとに、少し違う写しがもう 1 つ保存される。同じ返答のうちツール呼び出しより前に書いたテキストは保存されない。Stop も保存しない。
-  - **割り込みの印を飛ばす理由**: ユーザーが割り込むと、Antigravity は途中までの返答の後に、テキストが `[Request interrupted by user]`（または `… for tool use]`）の `user` 行を書く。これをプロンプトとして扱うと、たどるのがそこで止まり、割り込まれた返答（この読み取りが必要になる場面）が見つからない。
-  - **末尾の 1 行だけを飛ばす理由**: テキストが新しいプロンプトと同じ本物のプロンプトの行を、すべて飛ばすと、返答のテキストが出る前に質問を止め、同じ文を送り直したとき、止めた質問の行も飛ばし、その前の往復の返答を返してしまう。その返答は、止めた往復の `turn_id` でもう一度保存される。トランスクリプトに今のプロンプトがあれば、それは最も新しい行である。割り込みの印や返答より前にある同じテキストの行は、前の質問である。
-  - ファイルは最後の 5 MB までしか読まない（末尾から seek する）。失敗（パスがない、ファイルを読めない、構造が想定と違う）はすべて「前の回答なし」として扱い、`audit.log` に `{"hook": "PreInvocation", "stage": "transcript_unreadable", "reason": "<短い理由>"}` を書いて続ける。入力に `transcript_path` がないときも、同じように記録する（`"reason": "no transcript_path"`）。トランスクリプトは取り戻すための材料にすぎず、これでフックを失敗させてはならない。
-  - 回答は `turn_id_<session>.txt` の turn_id（1 つ前の往復。ファイルがないときは新しい UUID4 で、それはファイルに書かない）で、通常のチャンク分割（全文に `purify_text` をかけてから `[claude]` / `[claude i/N]`）を通して保存する。Stop フックがすでに保存していれば、チャンクは同じものになり、同じ `turn_id` の中での完全一致の確認（§5.4）がすべてのチャンクを飛ばすので、二重には保存されない。
-  - **実測した入力**: Pro 版と Free 版の監査ログで調べた PreInvocation の入力は、どれもキー `session_id, transcript_path, cwd, scratchpad_dir, prompt_id, permission_mode, hook_event_name, prompt`（+ `session_title`）を持ち、`last_assistant_message` を持つものはなかった。トランスクリプトの行は、上に書いたとおり `type`、`isSidechain`、`message.role` / `message.content` を持つ。
+- **トランスクリプトから前の Antigravity の返答を読む**: `transcriptPath` はセッションの `transcript.jsonl` である（`truncated_fields` に `"content"` があるときは同フォルダの `transcript_full.jsonl` を参照する）。§4 ② の決まりのとおり、行は LF だけで分け（`str.splitlines()` は使わない）、`_extract_assistant_for_preinvocation` で「最後から 1 つ前と最後の `USER_INPUT` の間にある、最後の空でない `PLANNER_RESPONSE`」を取り出す。
+  - ファイルは最後の 5 MB までしか読まない（末尾から seek する）。失敗（パスがない、ファイルを読めない、構造が想定と違う）はすべて「前の回答なし」として扱い、`audit.log` に `{"hook": "PreInvocation", "stage": "transcript_unreadable", "reason": "<短い理由>"}` を書いて続ける。入力に `transcriptPath` / `transcript_path` がないときも、同じように記録する（`"reason": "no transcript_path"`）。トランスクリプトは取り戻すための材料にすぎず、これでフックを失敗させてはならない。
+  - 回答は `turn_id_<session>.txt` の turn_id（1 つ前の往復。ファイルがないときは新しい UUID4 で、それはファイルに書かない）で、通常のチャンク分割（全文に `purify_text` をかけてから `[assistant]` / `[assistant i/N]`）を通して保存する。Stop フックがすでに保存していれば、チャンクは同じものになり、同じ `turn_id` の中での完全一致の確認（§5.4）がすべてのチャンクを飛ばすので、二重には保存されない。
 
 > **⚠️ 理由**: Antigravity は PreInvocation の入力に `last_assistant_message` を決して送らない。手順 2 がそこから読もうとすると、Q-A 契約の「回復経路」は一度も動かず、Stop フックが動かなかった返答（中断したターン、クラッシュ）は DB にも `audit.log` にも残らない。
 
 - **画像だけの質問**: `_extract_text()` が何も返さない（質問が画像だけ）ときも、**新しい** `turn_id` を作って `turn_id_<session>.txt` に書く。飛ばすのは `[user]` の保存だけ。そうしないと、画像への返答が 1 つ前の質問の `turn_id` で保存され（Stop フックはファイルを消さない）、関係のない往復の一部として出てしまう。
-- **JSON として読める入力**: `_extract_text()` が文字列の `prompt` をマルチモーダルの配列として扱うのは、**空でない JSON 配列として読め、すべての要素が文字列の `type` キーを持つオブジェクトであるときだけ**（`[{"type":"text",…},{"type":"image",…}]`）。それ以外はユーザーが入力した文章なので、そのまま返す。JSON として読める文章（`[1, 2, 3]`、`["apple", "banana"]`、`[]`、`[{"id": 1}]`）も同じ。JSON 配列として読める文字列をすべてマルチモーダルの配列として扱うと、そのような配列だけの質問は空になり、検索もされず、DB にも保存されない（`audit.log` にだけ残る）。マルチモーダルの配列の文は `_strip_images(payload)` が取り出す。`type` が `"text"` の部分の `text`（と、ただの文字列の部分）を `\n` でつなぎ、画像とほかの部分は捨て、文が残らなければ `""` を返す。文字列はそのまま返す。`--save-claude-turn` も、`last_assistant_message` が配列のときにこれを使う。
+- **JSON として読める入力**: `_extract_text()` が文字列の `prompt` をマルチモーダルの配列として扱うのは、**空でない JSON 配列として読め、すべての要素が文字列の `type` キーを持つオブジェクトであるときだけ**（`[{"type":"text",…},{"type":"image",…}]`）。それ以外はユーザーが入力した文章なので、そのまま返す。JSON として読める文章（`[1, 2, 3]`、`["apple", "banana"]`、`[]`、`[{"id": 1}]`）も同じ。JSON 配列として読める文字列をすべてマルチモーダルの配列として扱うと、そのような配列だけの質問は空になり、検索もされず、DB にも保存されない（`audit.log` にだけ残る）。マルチモーダルの配列の文は `_strip_images(payload)` が取り出す。`type` が `"text"` の部分の `text`（と、ただの文字列の部分）を `\n` でつなぎ、画像とほかの部分は捨て、文が残らなければ `""` を返す。文字列はそのまま返す。`--save-antigravity-turn` / `--save-claude-turn` も、`last_assistant_message` が配列のときにこれを使う。
 
-- **保存拒否と資格情報**: 監査の行・検索・DB より前に、`n3memorycore_free_antigravity/exclusion.py`（標準ライブラリと `paths` だけを使う）が、次の場合にそのターンを除く。(a) 発言が日本語・英語の明示的な保存拒否（`この会話の保存はやめてください`、`覚えないでください`、直線・曲線どちらのアポストロフィの `Please don’t save this reply`、`off the record`。Unicode の改行で区切られた指示も含む）。保存に触れるだけの質問や依頼は拒否にしない（`この関数は結果を保存しないで返すように直して`、`Why does the hook never save the reply when the server is down?`）。(b) 発言、またはイベントの文字列（入れ子のオブジェクトのキーと値の組も）に資格情報がある。秘密鍵の見出し、サービスのトークン（`sk-…`、`ghp_…`、`github_pat_…`、`AKIA…`、`AIza…`）、Bearer トークン、`api_key`・`access_token`・`secret`・`password`・`パスワード` などに秘密らしい値を代入する形（引用符付きの JSON のキー、バッククォートで囲んだ値を含む）。実装についての依頼（`この関数は結果を保存しないで返すように直して`）、環境変数の参照、`xxxxxx` のようなダミー値、`API key: 環境変数から読みます` は資格情報にしない。`ok` などの短文は記録する。
+- **保存拒否と資格情報**: 監査の行・検索・DB より前に、`n3memorycore_free_antigravity/exclusion.py`（標準ライブラリと `paths` だけを使う）が、次の場合にそのターンを除く。(a) 発言が日本語・英語の明示的な保存拒否（`この会話の保存はやめてください`、`覚えないでください`、直線・曲線どちらのアポストロフィの `Please don’t save this reply`、`off the record`。Unicode の改行で区切られた指示も含む）。保存に触れるだけの質問や依頼は拒否にしない（`この関数は結果を保存しないで返すように直して`、`Why does the hook never save the reply when the server is down?`）。(b) 発言、またはイベントの文字列（入れ子のオブジェクトのキーと値の組も）に資格情報がある。秘密鍵の見出し、サービスのトークン（`sk-…`、`ghp_…`、`github_pat_…`、`AKIA…`、`AIza…`）、Bearer トークン、`api_key`・`access_token`・`secret`・`password`・`パスワード` などに秘密らしい値を代入する形（引用符付きの JSON のキー、バッククォートで囲んだ値を含む）。**秘密らしい値**は、6 文字以上で、数字か記号を含むか、語の中で大文字と小文字が混ざるか、16 文字以上のものである。英字だけの普通の語（すべて小文字、すべて大文字、先頭だけ大文字）で 16 文字未満の値は、説明の文なので秘密としない（`the password: required field is missing`、`api_key: string in the OpenAPI schema` は記録する）。実装についての依頼（`この関数は結果を保存しないで返すように直して`）、環境変数の参照、`xxxxxx` のようなダミー値、`API key: 環境変数から読みます` は資格情報にしない。`ok` などの短文は記録する。
   - 拒否・資格情報の発言: `--hook-submit` は監査の行を書かず（`n3mc-free-antigravity-hook` のエントリポイントが Step 0 より前に同じ規則で調べる）、検索も保存もせず、除外を記録する（下記）。通知 `This turn was excluded from memory (a save refusal or a credential was detected).` をつけたプレースホルダーを出し、本文は出さない。
   - **エントリポイントと `--hook-submit` は同じ規則**: どちらも `exclusion.py` の同じ関数で利用者の文を取り出す。`_extract_text()`（文字列、テキスト部分の配列、その配列の JSON 文字列）のあと、先頭の `<system-reminder>` の塊を除く。保存拒否と資格情報は、その文で調べる。イベントのほかの文字列に資格情報があるときも今のターンを除く。ただし `last_assistant_message` は前のターンの応答なので、そこにだけ資格情報があるときは、その応答だけを除き（下の補完の項目）、今の発言は検索し保存する。エントリポイントが文字列の `prompt` だけを調べると、テキスト部分の配列で送られた保存拒否が `audit.log` に残る。`--hook-submit` が発言だけを調べると、イベントのほかの場所の資格情報で監査の行は止まるのに、そのターンは検索され保存される。
   - **除外の記録**: 応答はあとで別のプロセスに届くので、除外はディスクに残す。新しい `turn_id` は `skip-` で始める（`skip-<UUID4>`。この `turn_id` で保存するものはない）。`turn_id_<session>.txt` には同じフォルダの一時ファイルと `os.replace` で書き、書けなかったときは前の `turn_id` がそのまま残るようにする。空のファイル `.memory/skip_<sha256(session_id + NUL + turn_id)>` も作る。`turn_id` が `skip-` で始まるか、`skip_` ファイルがあれば除外なので、どちらか一方が残れば足りる。`turn_id` のファイルを書けないときは、ファイルは前のターンを指したままなので、その `turn_id`（ないときは空の `turn_id`）の `skip_` ファイルも作る。これで Stop のフックと次の補完が、拒否したターンの応答を除く。書き込みに失敗したときは、本文を含めない `audit.log` の行 `{"stage": "exclusion_write_failed", "turn_id_written": …, "marker_written": …, "previous_turn_marked": …}` を書く。何も記録できなかったときは、通知 `The exclusion of this turn could not be recorded (the data folder could not be written), so its reply may still be saved. Check that the N3MC data folder is writable.` を加える。
-  - そのターンの応答: `--save-claude-turn`（と Stop のエントリポイント。監査の行より前）が `(session_id, 今の turn_id)` の除外（上記）を見つけて応答を除く。資格情報を含む応答も除く。すでに保存した発言は残る。
+  - そのターンの応答: `--save-antigravity-turn` / `--save-claude-turn`（と Stop のエントリポイント。監査の行より前）が `(session_id, 今の turn_id)` の除外（上記）を見つけて応答を除く。イベント全体または応答本文に資格情報を含む Stop も応答を除き、`(session_id, 今の turn_id)` の `skip_` マーカーを記録する（書き込み失敗時は `exclusion_write_failed` の監査行と通知を出す）。これにより次の PreInvocation 入口の監査と前回応答の補完でも応答が除かれる。すでに保存した発言は残る。
   - 前回応答の補完（次の `--hook-submit` が `last_assistant_message` または transcript から行うもの）も、同じ 2 つの規則で除き、出力に通知を加える。イベントの `last_assistant_message` をこうして除くときは、エントリポイントはそのキーを除いて監査の行を書く（`raw` と `payload` のどちらにも残さない）。
   - 30 日より古い `skip_` ファイルは、`--stop` の後始末が消す。
-- **システムの入力は飛ばす**: ユーザー発言が `_SYSTEM_PROMPT_PREFIXES`（`<task-notification>`、`<agent-message from=`、`<system-reminder>`）で始まる場合（バックグラウンド処理の完了通知、サブエージェントの報告、アプリのお知らせなど、ユーザーが打ったものではない入力）は、repair・保存・検索をせず、**新しい `turn_id` も振らない**（その通知への Claude の返答は、今の往復の `turn_id` に入る）。`audit.log` に `{"hook": "PreInvocation", "stage": "skipped", "reason": "system_prompt"}` の行を書き、空の結果（`_No relevant memories found._`）を stdout に出して終わる。ほかのシステムの入力が見つかったら `_SYSTEM_PROMPT_PREFIXES` に足す。**先頭の `<system-reminder>` の塊のあとに利用者の文があるとき**：アプリは、利用者の発言の前に `<system-reminder>…</system-reminder>` の塊を付けて送ることがある（例: デスクトップアプリのサイドチャットの最初の発言）。発言が `<system-reminder>` で始まるときは、先に、先頭に続けて並ぶ `<system-reminder>…</system-reminder>` の塊をすべて取り除き、残りの前後の空白を落とす。残りが空でなく、`_SYSTEM_PROMPT_PREFIXES` のどれかで始まりもしなければ、それは利用者が打った文である。その残りの文をユーザー発言として、いつもどおり repair・保存・検索をし、新しい `turn_id` を振る（保存も検索も、塊を取り除いた文で行う）。残りが空のとき、残りがまたシステムの入力で始まるとき、閉じタグ `</system-reminder>` がないときは、今までどおり飛ばす。
+- **システムの入力は飛ばす**: ユーザー発言が `_SYSTEM_PROMPT_PREFIXES`（`<task-notification>`、`<agent-message from=`、`<system-reminder>`）で始まる場合（バックグラウンド処理の完了通知、サブエージェントの報告、アプリのお知らせなど、ユーザーが打ったものではない入力）は、repair・保存・検索をせず、**新しい `turn_id` も振らない**（その通知への Antigravity の返答は、今の往復の `turn_id` に入る）。`audit.log` に `{"hook": "PreInvocation", "stage": "skipped", "reason": "system_prompt"}` の行を書き、空の結果（Antigravity は `{}`、Claude Code 互換入力は `_No relevant memories found._`）を stdout に出して終わる。ほかのシステムの入力が見つかったら `_SYSTEM_PROMPT_PREFIXES` に足す。**先頭の `<system-reminder>` の塊のあとに利用者の文があるとき**：アプリは、利用者の発言の前に `<system-reminder>…</system-reminder>` の塊を付けて送ることがある（例: デスクトップアプリのサイドチャットの最初の発言）。発言が `<system-reminder>` で始まるときは、先に、先頭に続けて並ぶ `<system-reminder>…</system-reminder>` の塊をすべて取り除き、残りの前後の空白を落とす。残りが空でなく、`_SYSTEM_PROMPT_PREFIXES` のどれかで始まりもしなければ、それは利用者が打った文である。その残りの文をユーザー発言として、いつもどおり repair・保存・検索をし、新しい `turn_id` を振る（保存も検索も、塊を取り除いた文で行う）。残りが空のとき、残りがまたシステムの入力で始まるとき、閉じタグ `</system-reminder>` がないときは、今までどおり飛ばす。
 - ポートが別のフォルダのサーバーのときは §3「ポートが別のフォルダのサーバーのとき」に従う（保存は直接、検索はしない）。
 
-### `--save-claude-turn`（Stop フック専用ヘルパー）
+### `--save-antigravity-turn` / `--save-claude-turn`（Stop フック専用ヘルパー）
 
 ```bash
-echo '{"session_id":"...","stop_hook_active":true,"last_assistant_message":"Claude の応答テキスト"}' | n3mc-free-antigravity --save-claude-turn
+echo '{"conversationId":"...","hookEventName":"Stop","transcriptPath":"/path/to/transcript.jsonl"}' | n3mc-free-antigravity --save-antigravity-turn
 ```
 
-Stop フックと同じ JSON を stdin から読み取り、`last_assistant_message` を抽出して全文に `purify_text` をかけ、そのあと `chunk_text(max_chars=400, overlap=40)` で分割し、各チャンクを `[claude]` / `[claude i/N]` レコードとして HTTP `/buffer` 経由で単一プロセス内で保存する。`turn_id` は `~/.n3mc-free-antigravity/.memory/turn_id_<session>.txt` から読み取る（直前の `--hook-submit` がユーザー発言を保存した際に書き込んだもの）。**保存のあとも turn_id のファイルは消さない**（次の PreInvocation が上書きする）。同じ質問の中で Stop が 2 回来ても（バックグラウンド処理の通知への返答など）、同じ往復の完全一致の判定で二重保存が止まる。ファイルが無ければ新しい UUID4 turn_id を生成する。**turn_id のファイルは、設定の読み込みとサーバーの確認（`ensure_server`）より前に読む**。サーバーの起動や入れ替えには最大 60 秒ほどかかることがあり、その間に次の発言のフックが同じファイルに新しい turn_id を書くと、この返答が次の往復の turn_id で保存されてしまう。`n3mc-free-antigravity-stop-hook` エントリポイント（`n3memorycore_free_antigravity/n3mc_stop_hook.py`）のみが呼び出すサブコマンドであり、AI が手動で実行する必要はない。
+Stop フックの JSON を stdin から読み取り、`transcriptPath` から `_extract_assistant_for_stop` で Antigravity の応答を抽出（直接渡された場合は `last_assistant_message` を使用）して全文に `purify_text` をかけ、そのあと `chunk_text(max_chars=400, overlap=40)` で分割し、各チャンクを `[assistant]` / `[assistant i/N]` レコード（Claude Code 互換入力時は `[claude]` / `[claude i/N]`）として HTTP `/buffer` 経由で単一プロセス内で保存する。`turn_id` は `~/.n3mc-free-antigravity/.memory/turn_id_<session>.txt` から読み取る（直前の `--hook-submit` がユーザー発言を保存した際に書き込んだもの）。**保存のあとも turn_id のファイルは消さない**（次の PreInvocation が上書きする）。同じ質問の中で Stop が 2 回来ても（バックグラウンド処理の通知への返答など）、同じ往復の完全一致の判定で二重保存が止まる。ファイルが無ければ新しい UUID4 turn_id を生成する。**turn_id のファイルは、設定の読み込みとサーバーの確認（`ensure_server`）より前に読む**。サーバーの起動や入れ替えには最大 60 秒ほどかかることがあり、その間に次の発言のフックが同じファイルに新しい turn_id を書くと、この返答が次の往復の turn_id で保存されてしまう。`n3mc-free-antigravity-stop-hook` エントリポイント（`n3memorycore_free_antigravity/n3mc_stop_hook.py`）のみが呼び出すサブコマンドであり、AI が手動で実行する必要はない。
 
 > **補足: 専用サブコマンドを使う理由**
-> なぜ `--buffer -` でなく専用サブコマンドなのか — Stop フック自身が JSON エンベロープを読むために stdin を消費するため、`--buffer -` を使うと stdin の二重消費になるか、チャンクごとに subprocess を立ち上げる必要が生じる（N 回呼び出し）。`--save-claude-turn` はチャンク化された保存をすべて単一プロセス内で順序通り実行し、常駐サーバへの HTTP keep-alive を 1 本で共有する。下記「1ターンあたりの合計サブプロセス数」での「buffer」とはこの呼び出しを指す。
+> なぜ `--buffer -` でなく専用サブコマンドなのか — Stop フック自身が JSON エンベロープを読むために stdin を消費するため、`--buffer -` を使うと stdin の二重消費になるか、チャンクごとに subprocess を立ち上げる必要が生じる（N 回呼び出し）。`--save-antigravity-turn`（別名 `--save-claude-turn`）はチャンク化された保存をすべて単一プロセス内で順序通り実行し、常駐サーバへの HTTP keep-alive を 1 本で共有する。下記「1ターンあたりの合計サブプロセス数」での「buffer」とはこの呼び出しを指す。
 
 ### レスポンス形式
 
@@ -1471,8 +1461,7 @@ Stop フックと同じ JSON を stdin から読み取り、`last_assistant_mess
     {"id": "...", "content": "...", "score": 0.4120, "timestamp": "...", "turn_id": "...", "weak": true}
   ],
   "pairs": {"<turn_id>": [{"id": "...", "content": "...", "timestamp": "..."}, ...]},
-  "pairs_omitted": {"<turn_id>": <pair_max_chars で省略した分割の数>},
-  "no_evidence": true   // §5 の手順 6b で根拠なしとしたときだけ入る
+  "pairs_omitted": {"<turn_id>": <pair_max_chars で省略した分割の数>}
 }
 
 // "weak": 最低件数の補充で足した弱い候補は true（§5「検索結果の絞り込みと
@@ -1496,41 +1485,41 @@ Stop フックと同じ JSON を stdin から読み取り、`last_assistant_mess
 
 ## 5. 運用プロトコル（全自動保存 & Active RAG）
 
-> **宛先の区別**: 以下の指示は **【AI行動指針】**（Claude自身への指示）と **【実装仕様】**（プログラムとして実装する処理）に分類される。本節は次の 4 つのサブセクションに分かれる：
+> **宛先の区別**: 以下の指示は **【AI行動指針】**（Antigravity自身への指示）と **【実装仕様】**（プログラムとして実装する処理）に分類される。本節は次の 4 つのサブセクションに分かれる：
 > - **5.1 完全記録契約** — 「何が必ず保存されるか」の不変条件（6 項目）
 > - **5.2 フック自動化フロー** — PreInvocation / Stop の実行モデルと処理順
-> - **5.3 AI 行動指針** — Claude 自身が遵守する利用ルール
+> - **5.3 AI 行動指針** — Antigravity 自身が遵守する利用ルール
 > - **5.4 実装仕様の詳細** — その他のサーバ／フック実装上の規定
 
 ### 5.1 完全記録契約
 
 N3MC は「完全保存」を謳う製品である。フックの書き込み経路は以下の6つを必ず守る。
 
-1. すべてのユーザー発言、およびすべての Claude 回答は**一字一句、切り捨てなく**記録される。
-2. 長文は `chunk_text`（max_chars=400、overlap=40、段落→文→ハード窓の優先順位）で重複付きチャンクに分割される。各チャンクは単一なら `[user]` / `[claude]`、複数なら `[user i/N]` / `[claude i/N]` とタグ付けされる。
+1. すべてのユーザー発言、およびすべての Antigravity 回答は**一字一句、切り捨てなく**記録される。
+2. 長文は `chunk_text`（max_chars=400、overlap=40、段落→文→ハード窓の優先順位）で重複付きチャンクに分割される。各チャンクは単一なら `[user]` / `[assistant]`、複数なら `[user i/N]` / `[assistant i/N]` とタグ付けされる。
    - **文の終わり**: 文は、`.` `!` `?` のあとに空白が続くところ、**または** `。` `！` `？` のところ（空白は不要）で終わる。ASCII の記号だけだと、空行のない日本語の文章は 400 字のハード窓まで落ち、文の途中で切られてしまう。
    - **長さの上限**: どのチャンクも、重なりと区切りを含めて `max_chars` 字を超えない。前のチャンクの末尾 40 字、区切り、次の部分を足すと `max_chars` を超えるときは、末尾を収まる長さまで縮める（部分だけでチャンクが埋まるときは末尾を付けず、区切りも付けない）。`max_chars` より長い部分はハード窓に回し、その窓も `max_chars` 字以下にする。理由: 末尾を確かめずに足すと、`chunk_text('x' * 10 + '\n\n' + 'y' * 400)` が 412 字のチャンクを返す。1 字がおよそ 1 トークンになる日本語では、チャンクが埋め込みモデルの入力上限（512 トークン）に近づき、超えた部分は埋め込まれない。
    - **「一字一句」の範囲**: メッセージのすべての文字が、順番どおりにどれかのチャンクに入る。チャンクの境目はバイト単位で正確ではない: 段落は前後の空白を除いて 1 つの空行（`\n\n`）でつなぎ直し、文は 1 つの空白でつなぎ、隣り合うチャンクは最大 40 字の重なりを共有する。そのため、チャンクをつなげても段落や文の間の元の空白は再現されない。生の入力は `audit.log` に残る。
 3. **長さフィルタなし、スキップパターンフィルタなし**（除くのは §4.5「保存拒否と資格情報」のターンだけ）（「ok / yes / thanks」等の無言ドロップもしない）。**複数行コードブロックは文書設計に従い `[code omitted]` に置換される**（チャンク分割の前にメッセージ**全体**に 1 回かける — §5.4）——N3MemoryCore は会話テキストを記録する製品であり、ソースコードは記録対象外。これが唯一の文書化された例外で、会話記録のみが対象。インラインコード（`...`）はそのまま保持。
 4. `~/.n3mc-free-antigravity/.memory/audit.log` に追記専用 JSONL の監査ログを書き込む。これは他のどの処理よりも先に実行されるため、失敗しようがない最後の砦。すべてのフック呼び出し（PreInvocation + Stop）は 1 件の JSON レコード `{"ts", "hook", "raw", "payload"}` を残す。
 5. 埋め込みサーバーへの HTTP POST が失敗した場合、書き込みは `_buffer_direct`（埋め込みなしで SQLite に直接 INSERT、次回 `--repair` で再インデックス）にフォールバックする。無言のドロップは禁止。すべての失敗経路はフォールバックで成功するか、または stderr へ出力する。
-6. 画像のみのプロンプトでも、repair・Claude 回答保存・search・監査ログ記録はすべて実行され、新しい `turn_id` も作られる。Step 4（ユーザー保存）のみ、保存すべき本文がないためスキップする。
+6. 画像のみのプロンプトでも、repair・Antigravity 回答保存・search・監査ログ記録はすべて実行され、新しい `turn_id` も作られる。Step 4（ユーザー保存）のみ、保存すべき本文がないためスキップする。
 
 ### 5.2 フック自動化フロー
 
 > 上記「完全記録契約」を実現する具体的な実行モデル。`audit.log` 書き込みは常に Step 0 として最初に走る（契約 4 を担保する最後の砦）。
 
-- **【自動化】修復・検索・会話の自動保存**: `PreInvocation` フック（`n3memorycore_free_antigravity/n3mc_hook.py`、エントリポイント名 `n3mc-free-antigravity-hook`）はまず **Step 0 — 監査ログ（常に最初）** を、フックのプロセス内で行う: すべてのフック呼び出しは、他の処理に先立って追記専用 `~/.n3mc-free-antigravity/.memory/audit.log` に JSON レコード `{"ts", "hook", "raw", "payload"}` を 1 件追加する。これは他のどの処理よりも前に書かれる「最後の砦」としての権威ある生ログであり、後続が全滅しても原文だけは残る。続いて `n3mc-free-antigravity --hook-submit` を呼び出し、単一プロセス内で以下を実行する（`--hook-submit` はこのレコードを書かない。書くのは `stage` を持つ段階の記録だけ）。続けて：`--repair`（未ベクトル化修復。1 ターンに最大 200 件、§3.5）、`--buffer`（Claude の直前の回答を **`transcript_path` から読み**（§4.5 `--hook-submit`）、全文保存する — 全文に `purify_text` をかけてから `chunk_text(max_chars=400, overlap=40)` で分割し `[claude]` / `[claude i/N]` で保存。保存済みのチャンクは完全一致の判定で飛ばされる）、`--search`（記憶取得）、`--buffer`（ユーザー発言を全文保存する — メッセージ全体に `purify_text` をかけてから分割し `[user]` / `[user i/N]` で保存）。**長さフィルタなし、スキップパターンフィルタなし**：空でない入力はすべて一字一句記録される。Antigravity が画像+テキストのプロンプトを渡す場合、`prompt` フィールドが JSON 配列になる場合がある。`_extract_text()` は `type=="text"` の部分のみを抽出する（この配列として扱うのは、`type` キーを持つオブジェクトの配列だけ。JSON として読める入力はそのまま残す — §4.5）。**検索と描画（Step 3）で例外が起きても、Step 4 は行う**: 例外を捕まえて `_(memory search unavailable: <例外の型>)_` を出し、新しい `turn_id` を書いて質問を保存する。そうしないと、質問が保存されず、次の返答が 1 つ前の往復の `turn_id` で保存される。結果が空（画像のみのプロンプト）の場合でも、repair・Claude 回答保存・search・新しい `turn_id`・監査ログ記録は実行され、Step 4（ユーザー保存）のみ、記録すべき本文がないためスキップする。生のマルチモーダルペイロードは `audit.log` に捕捉される。
-- **【実装仕様】フック内のサブプロセス実行方式（変更禁止）**: `n3memorycore_free_antigravity/n3mc_hook.py` および `n3memorycore_free_antigravity/n3mc_stop_hook.py` 内のサブプロセス呼び出しは **`subprocess.run`（同期・ブロッキング）** を使用し、各コマンドの完了を待ってから次を実行せよ。`Popen`（非同期・ファイアアンドフォーゲット）を使用してはならない。**理由**: `--repair` → `--search` には実行順序の依存関係がある（修復が完了しないと検索が不完全になる）。また `--search` の結果が stdout に出し終わる前に Claude へ制御が戻ると、検索結果が読めない。速度向上を目的とした非同期化は、データの整合性と検索精度を破壊する。なお、FastAPI サーバーの起動（§3 Clean CLI）のみ `Popen` を使用する（起動完了を待つ必要がないため）。
-- **【自動化】Claude の回答の自動保存**: `Stop` フック（`n3memorycore_free_antigravity/n3mc_stop_hook.py`、エントリポイント名 `n3mc-free-antigravity-stop-hook`）はまず Step 0 の監査ログ記録を書き（プロセス内で実行）、続いて以下の 2 つの同期サブプロセスを順番に呼び出す:
-  1. `python -m n3memorycore_free_antigravity.n3memory --save-claude-turn`（stdin = Stop フックの JSON）— `last_assistant_message` をチャンク化保存する。`[claude]` / `[claude i/N]` プレフィックス、既存の turn_id を引き継いで Q-A pairing を維持する。長さフィルタは適用せず、空でない回答はすべて記録する。**ここで `--buffer -` を使ってはならない**: Stop フックが既に stdin を audit.log 書き込みのために消費している。
-  2. `python -m n3memorycore_free_antigravity.n3memory --stop` — AI 行動指針の用意と旧 memory_context の片付け（§4「`--stop` フック仕様」参照）。
+- **【自動化】修復・検索・会話の自動保存**: `PreInvocation` フック（`n3memorycore_free_antigravity/n3mc_hook.py`、エントリポイント名 `n3mc-free-antigravity-hook`）はまず **Step 0 — 監査ログ（常に最初）** を、フックのプロセス内で行う: すべてのフック呼び出しは、他の処理に先立って追記専用 `~/.n3mc-free-antigravity/.memory/audit.log` に JSON レコード `{"ts", "hook", "raw", "payload"}` を 1 件追加する。これは他のどの処理よりも前に書かれる「最後の砦」としての権威ある生ログであり、後続が全滅しても原文だけは残る。続いて `n3mc-free-antigravity --hook-submit` を呼び出し、単一プロセス内で以下を実行する（`--hook-submit` はこのレコードを書かない。書くのは `stage` を持つ段階の記録だけ）。続けて：`--repair`（未ベクトル化修復。1 ターンに最大 200 件、§3.5）、`--buffer`（Antigravity の直前の回答を **`transcriptPath` から読み**（§4.5 `--hook-submit`）、全文保存する — 全文に `purify_text` をかけてから `chunk_text(max_chars=400, overlap=40)` で分割し `[assistant]` / `[assistant i/N]` で保存。保存済みのチャンクは完全一致の判定で飛ばされる）、`--search`（記憶取得）、`--buffer`（ユーザー発言を全文保存する — メッセージ全体に `purify_text` をかけてから分割し `[user]` / `[user i/N]` で保存）。**長さフィルタなし、スキップパターンフィルタなし**：空でない入力はすべて一字一句記録される。Antigravity が画像+テキストのプロンプトを渡す場合、`prompt` フィールドが JSON 配列になる場合がある。`_extract_text()` は `type=="text"` の部分のみを抽出する（この配列として扱うのは、`type` キーを持つオブジェクトの配列だけ。JSON として読める入力はそのまま残す — §4.5）。**検索と描画（Step 3）で例外が起きても、Step 4 は行う**: 例外を捕まえて `_(memory search unavailable: <例外の型>)_` を出し、新しい `turn_id` を書いて質問を保存する。そうしないと、質問が保存されず、次の返答が 1 つ前の往復の `turn_id` で保存される。結果が空（画像のみのプロンプト）の場合でも、repair・Antigravity 回答保存・search・新しい `turn_id`・監査ログ記録は実行され、Step 4（ユーザー保存）のみ、記録すべき本文がないためスキップする。生のマルチモーダルペイロードは `audit.log` に捕捉される。
+- **【実装仕様】フック内のサブプロセス実行方式（変更禁止）**: `n3memorycore_free_antigravity/n3mc_hook.py` および `n3memorycore_free_antigravity/n3mc_stop_hook.py` 内のサブプロセス呼び出しは **`subprocess.run`（同期・ブロッキング）** を使用し、各コマンドの完了を待ってから次を実行せよ。`Popen`（非同期・ファイアアンドフォーゲット）を使用してはならない。**理由**: `--repair` → `--search` には実行順序の依存関係がある（修復が完了しないと検索が不完全になる）。また `--search` の結果が stdout に出し終わる前に Antigravity へ制御が戻ると、検索結果が読めない。速度向上を目的とした非同期化は、データの整合性と検索精度を破壊する。なお、FastAPI サーバーの起動（§3 Clean CLI）のみ `Popen` を使用する（起動完了を待つ必要がないため）。
+- **【自動化】Antigravity の回答の自動保存**: `Stop` フック（`n3memorycore_free_antigravity/n3mc_stop_hook.py`、エントリポイント名 `n3mc-free-antigravity-stop-hook`）はまず Step 0 の監査ログ記録を書き（プロセス内で実行）、続いて以下の 2 つの同期サブプロセスを順番に呼び出す:
+  1. `python -m n3memorycore_free_antigravity.n3memory --save-antigravity-turn`（stdin = Stop フックの JSON）— Antigravity の応答（`transcriptPath` または `last_assistant_message`）をチャンク化保存する。`[assistant]` / `[assistant i/N]` プレフィックス、既存の turn_id を引き継いで Q-A pairing を維持する。長さフィルタは適用せず、空でない回答はすべて記録する。**ここで `--buffer -` を使ってはならない**: Stop フックが既に stdin を audit.log 書き込みのために消費している。
+  2. `python -m n3memorycore_free_antigravity.n3memory --stop --hook-input` — AI 行動指針の用意と旧 memory_context の片付け（§4「`--stop` フック仕様」参照）。
 
-  1ターンあたりの合計サブプロセス数: `PreInvocation` × 1（`--hook-submit`）+ `Stop` × 2（`--save-claude-turn` + `--stop`）= 3 回。
+  1ターンあたりの合計サブプロセス数: `PreInvocation` × 1（`--hook-submit`）+ `Stop` × 2（`--save-antigravity-turn` + `--stop`）= 3 回。
 - **【実装仕様】未ベクトル化データの検出**: `memories` テーブルに存在するが `memories_vec` **または** `memories_fts` に存在しないレコードを未インデックスデータとして検出する（両インデックスを確認する。`m.rowid NOT IN (SELECT rowid FROM memories_vec)` と書き、`memories_fts` も同じ形にする。**`memories_vec` との LEFT JOIN にはしない**。結合の中では、sqlite-vec は vec0 の表を `memories` の 1 行ごとに引く。ファイルの DB では 1 件あたり約 0.5 ms かかるので、確認の時間が件数に比例して伸びる(1,600 件で 0.5 秒、2 万件で約 10 秒)。`--hook-submit` は発言のたびに `/repair` を呼ぶので、直すものがなくても毎回の発言がそれだけ待たされる。`NOT IN` の副問い合わせは 1 回だけ読まれる。1,600 件で 3.6 ms になり、見つかる行は結合と同じ）。vec が欠損するレコードに対して埋め込みを生成し、fts が欠損するレコードに対して FTS に再挿入する（`memories_fts` に入れ、`memories_fts_bi` の行もなければそこにも入れる）。また、初回実行時のみ FTS 句読点クリーニング（§3「FTS 句読点除去」参照）を実行する。修復件数が1件以上の場合のみ警告を出力する（`n3mc-free-antigravity --repair` は件数が 1 以上のときだけ stdout に `Repaired N record(s)` を出し、0 件のときは何も出さない。`--hook-submit` は stderr に `N3MC: Repaired N record(s)` を出す）。**件数**: `/repair` の応答の `count` と警告の件数は、この呼び出しで実際に変更したレコードの数（FTS の行を清掃または再挿入した、ベクトルを追加した）。調べたが変更しなかったレコード（埋め込みを計算できず、FTS の行はすでにある）は数えない。調べたレコードをすべて数えると、埋め込みモデルが使えない間、呼び出しのたびに `Repaired N record(s)` と報告しながら 1 件も修復しないことになる。**修復が 2 つ同時に動くとき**：埋め込みは書き込みのトランザクションの外で計算する（§3.5「埋め込みの間は書き込みのロックを持たない」）ので、2 つの修復（2 つのチャット、フックと `--repair`）が同じ行を選ぶことがある。各バッチの書き込みは `BEGIN IMMEDIATE` の中で行い、行ごとに、その中で `memories_fts` の行と `memories_vec` の行がもうあるかを確かめ直し、まだないものだけを入れる。これがないと、後の修復が `UNIQUE constraint failed on memories_vec primary key` で失敗する（記録は失われない）。
 ### 5.3 AI 行動指針
 
-- **【AI行動指針】全自動保存**: 全会話はフック（PreInvocation / Stop）により自動保存される。Claude が自分で判断して `--buffer` を手動呼び出しする必要はない。**空でないユーザー発言・Claude 回答はすべて、一字一句、切り捨てなしで記録される。** 長さフィルタ（`len(text) >= 10` / `>= 3` のようなもの）は**ない**。スキップパターンフィルタ（`_SKIP_PATTERNS`、「ok / yes / thanks」定型応答フィルタのようなもの）も**ない**。`ok` や `yes` のような短い応答も他と同様に記録される。
+- **【AI行動指針】全自動保存**: 全会話はフック（PreInvocation / Stop）により自動保存される。Antigravity が自分で判断して `--buffer` を手動呼び出しする必要はない。**空でないユーザー発言・Antigravity 回答はすべて、一字一句、切り捨てなしで記録される。** 長さフィルタ（`len(text) >= 10` / `>= 3` のようなもの）は**ない**。スキップパターンフィルタ（`_SKIP_PATTERNS`、「ok / yes / thanks」定型応答フィルタのようなもの）も**ない**。`ok` や `yes` のような短い応答も他と同様に記録される。
 - **【AI行動指針】確定報告の沈黙**: 保存成功時は報告や挨拶を一切行わず、沈黙を守れ。
 - **【AI行動指針】Active RAG**: 知識不足時、自発的に `--search`（`python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`）を実行せよ。
 - **【AI行動指針】想起時の明示**: `--search` の結果を**実際に応答に活用した**（以前保存された情報を想起して答えた）場合は、返答冒頭にユーザー言語で一言そえよ。例:「前回の回答がメモリに保存されています。」「以前の会話から該当情報を取り出しました。」／英語なら "Pulling this from earlier memory in this session."。**関連メモリが無かった / 取得内容を実際には使わなかった場合は告知しない。** 「検索した」ことではなく「想起した」ことだけを述べよ。これにより、ユーザーは記憶レイヤが生きていることを毎ターン視認できる。
@@ -1545,8 +1534,8 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
   プログラムが出す（stderr に書く）のは、この日本語の文である。行動指針ファイルのひな形（§4、`## Fatal-Failure Warning`）の文は英語のままとし、変えない。
 
   直接の保存（`_buffer_direct`）も失敗したときは、あわせて `_notify('save_failed', "A record could not be saved (<ErrorType>: <message>). Current memories may be lost; if it happens again, check that no other program holds the memory database.")` を呼び、次の検索の出力に出す（フックの stderr の警告は誰も読まない）。**消すとき**: 保存が `ok` か `skipped` で終わったら、サーバー経由（`/buffer`、`_save_record`）でも `_buffer_direct` でも `_clear_notice('save_failed')` を呼ぶ。（`_buffer_direct` の成功でしか消さないと、直接の保存が 1 回失敗したあと、サーバー経由の保存が成功しても、知らせが 1 日 1 回ずっと出る。）
-- **【実装仕様】文脈注入（stdout のみ）**: `--search` の結果は **stdout に `print()` で出力**せよ。PreInvocation フックの stdout は Antigravity がそのターンのコンテキストに入れる。stdout 出力がないと Claude が検索結果を認識できず、記憶があるにもかかわらず「記憶にありません」と応答する原因になる。**`memory_context.md` などのファイルには書かない**（§4「memory_context.md の廃止」）。
-- **【実装仕様】毎回の出力（劣化状態も必ず出す）**: `cmd_search` は呼び出されるたびに、結果に関わらず stdout に必ず出力せよ。失敗パスでは「劣化状態を示すプレースホルダー」を出し、記憶層の状態を Claude に見えるようにする:
+- **【実装仕様】文脈注入（stdout のみ）**: フック（`--hook-submit`）は Markdown を `injectSteps` の JSON に包んで stdout に出す（§4 ②）。手で実行する `--search` は Markdown をそのまま stdout に出す。stdout 出力がないと Antigravity が検索結果を認識できず、記憶があるにもかかわらず「記憶にありません」と応答する原因になる。**`memory_context.md` などのファイルには書かない**（§4「memory_context.md の廃止」）。
+- **【実装仕様】毎回の出力（劣化状態も必ず出す）**: `cmd_search` は呼び出されるたびに、結果に関わらず stdout に必ず出力せよ。失敗パスでは「劣化状態を示すプレースホルダー」を出し、記憶層の状態を Antigravity に見えるようにする:
   - **空クエリ**（画像のみのプロンプト、または `--search ""`）→ `# Recalled Memory Context\n\n_No relevant memories found._\n`。
   - **サーバ不通 / `/search` が非 2xx エラー** → `# Recalled Memory Context\n\n_(memory search unavailable: <reason>)_\n`。
   - **ポートが別のフォルダのサーバー** → §3 の文面。
@@ -1556,14 +1545,14 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
 - **【実装仕様】複数行コードブロックは `[code omitted]` に置換される**: 複数行コードブロック（```...```）は文書設計に従い `[code omitted]` に置換される——N3MemoryCore は会話テキストを記録する製品であり、ソースコードは記録対象外。インラインコード（`...`）はそのまま保持。コード以外の会話テキストは長さフィルタ／スキップパターンフィルタなしで一字一句保存される（上記「完全記録契約」参照）。`purify_text` / `_purify` は閉じた複数行フェンスのみを置換し、インラインコードと未閉フェンスは触らない。
   - **フェンスの定義**: 開きのフェンスは、行頭（空白 3 つまで）に 3 つ以上続くバッククォートと、任意の情報文字列（バッククォートを含まない）だけがある行である。閉じのフェンスは、開きと同じ数以上のバッククォートだけがある行である（前後の空白は可。行末の `\r` も空白として扱う）。開きの行から、そのあとで最初に来る閉じの行までを `[code omitted]` の 1 つに置き換える（閉じの行のあとの改行は残す）。文の途中の `` ``` ``（行頭にないもの）と、コードの中の、開きより短い `` ``` `` の行は、フェンスとみなさない。閉じが来ない開きの行は置き換えず、地の文として残し、その次の行から探し続ける。`~~~` のフェンスは扱わない。
     > **⚠️ 理由**: 行の位置を見ずに、次に現れる `` ``` `` で閉じると、地の文の `` ``` `` が開きになって地の文が `[code omitted]` に置き換えられ、コードが残る。コードの中に `` ``` `` があると、そこで閉じたことになり、2 つのブロックの間の地の文が消える。
-  - **メッセージ全体を purify してから分割する**: ユーザー発言と Claude の回答のどちらも、`purify_text` を **`chunk_text` の前に全文に 1 回**かける。先に分割してから各チャンクを purify すると、チャンクをまたいで分かれたフェンスや、40 字の重なりで繰り返された閉じフェンスが間違った開きフェンスと組になり、2 つのコードブロックの間の文章が `[code omitted]` に置き換えられて失われ、2 つ目のブロックのコードが保存されてしまう。また、400 字より長いコードブロックはフェンスが別々のチャンクに入るので、そのまま保存されてしまう。`/buffer` と `_buffer_direct` でのレコードごとの purify は残す（手動の `--buffer` のため。全文に一度かけたあとは組になるフェンスが残らないので、フックのレコードには何も変えない）。
+  - **メッセージ全体を purify してから分割する**: ユーザー発言と Antigravity の回答のどちらも、`purify_text` を **`chunk_text` の前に全文に 1 回**かける。先に分割してから各チャンクを purify すると、チャンクをまたいで分かれたフェンスや、40 字の重なりで繰り返された閉じフェンスが間違った開きフェンスと組になり、2 つのコードブロックの間の文章が `[code omitted]` に置き換えられて失われ、2 つ目のブロックのコードが保存されてしまう。また、400 字より長いコードブロックはフェンスが別々のチャンクに入るので、そのまま保存されてしまう。`/buffer` と `_buffer_direct` でのレコードごとの purify は残す（手動の `--buffer` のため。全文に一度かけたあとは組になるフェンスが残らないので、フックのレコードには何も変えない）。
 - **【カスタマイズ】言語ローカライズ**: 該当なし。完全記録契約により `_SKIP_PATTERNS` は**なく**、フックフィルタ層に言語依存の対象は存在しない。
 - **【実装仕様】重複排除と HTTP 失敗時フォールバック**:
   - 保存を飛ばすのは**完全に同じ文**だけ（`check_exact_duplicate(conn, content, turn_id=...)`）。`turn_id` があるときは**同じ `turn_id` の中だけ**で比べる。`turn_id` がないとき（手動の `--buffer`）は全体で比べる。`/buffer` と `_buffer_direct` の両方で同じ規則。
   - **書き込みの中でもう一度確かめる**：上の確認は埋め込みの前に行うので、重複ならモデルを呼ばずに済む。それでも、同じターンの同じ文の保存が同時に 2 つ届くことはある（タイムアウトの後にやり直したフック、`/buffer` と `_buffer_direct` が同時に）。その 2 つはどちらも上の確認を通る。そこで、どの保存の経路（`/buffer`、`_buffer_direct`）も、`core/database.py` の `insert_memory_once(conn, id, content, timestamp, owner_id, turn_id=..., insert_memory のほかの引数)` を通して書く：開いているトランザクションがあればコミットし、`BEGIN IMMEDIATE`（書き手は一度に 1 つ。接続の busy timeout の 10 秒まで待つ — `get_connection` は `sqlite3.connect(db_path, check_same_thread=False, timeout=BUSY_TIMEOUT_SECONDS)` で開く。`core/database.py` の `BUSY_TIMEOUT_SECONDS = 10`）、`check_exact_duplicate` をもう一度行い、重複ならロールバックして `None` を返す — 最初の確認と同じに伝える（`/buffer` は `{"status": "skipped", "count": 0, "reason": "exact_duplicate"}`）。重複でなければ `insert_memory`（コミットする）を呼んで rowid を返す。（これがないと、そういう 2 つの保存がどちらも行を書く。）
   - **類似度（cos_sim）による重複排除は行わない。** cos_sim ≥ 0.95 の記録があるときに新しいほうを捨ててはならない。multilingual-e5 では、形のそろった長い返答の分割どうしや、ほぼ同じ文の設定の新版と旧版が 0.95 前後になり、「同じ内容の新版」と「形の似た別の内容」を区別できない。その結果、約 2,000 字・12 項目の設定を保存すると分割の 1 つが残らない、設定を作り直すと新しい版の一部が欠ける、ということが起き、完全記録契約が破れる。新しい版を優先したいときは、消さずに検索の並べ替えで扱う（§5「検索結果の絞り込みと並べ替え」）。
   - **全体で比べないのは**、作り直した設定のうち変えていない分割が旧版と全く同じ文になり、全体で比べると新しい版の往復が欠けるため。
-  - 埋め込みサーバーへの HTTP POST 失敗時（サーバー停止・タイムアウト・非 2xx）: 書き込みは `_buffer_direct()` にフォールバックし、埋め込みベクトルなしで直接 SQLite に INSERT する。欠損した vec インデックスエントリは次回の `--repair` で修復される。**無言のドロップは禁止**：すべての失敗経路は `_buffer_direct` で成功するか、stderr へメッセージを出力する。Step 0 の監査ログと組み合わせて、ユーザー発言と、フックに届いた Claude の回答が失われないことを保証する。Claude の回答は Stop フックで、Stop が動かなかったときは次の質問でのトランスクリプトの読み取り（§4.5）でフックに届く。どちらのフックも動かない回答（例: Stop が飛ばされたまま Antigravity を閉じる前の最後の返答）は保存されない。
+  - 埋め込みサーバーへの HTTP POST 失敗時（サーバー停止・タイムアウト・非 2xx）: 書き込みは `_buffer_direct()` にフォールバックし、埋め込みベクトルなしで直接 SQLite に INSERT する。欠損した vec インデックスエントリは次回の `--repair` で修復される。**無言のドロップは禁止**：すべての失敗経路は `_buffer_direct` で成功するか、stderr へメッセージを出力する。Step 0 の監査ログと組み合わせて、ユーザー発言と、フックに届いた Antigravity の回答が失われないことを保証する。Antigravity の回答は Stop フックで、Stop が動かなかったときは次の質問でのトランスクリプトの読み取り（§4.5）でフックに届く。どちらのフックも動かない回答（例: Stop が飛ばされたまま Antigravity を閉じる前の最後の返答）は保存されない。
 - **【実装仕様】HTTP タイムアウト**: `_post()` はサーバーへの HTTP リクエストに 30 秒のタイムアウトを使用する。CPU での埋め込み推論が高負荷時に 4〜5 秒かかる場合に対応するため。
 - **【実装仕様】そのほかの待ち時間**: `/health` と `/shutdown` のリクエストは 5 秒でタイムアウトする。サーバーに停止を頼んだあとは、ポートが空くまで最大 15 秒、0.3 秒おきに確かめる。終わらせる必要のあるプロセスは `terminate()` し、5 秒待ってから `kill()` する。`/shutdown` は先に応答を返し、0.3 秒後にプロセスを終える。PID ファイルは、止めたプロセスの番号がまだ入っているときにだけ消す。uvicorn は `log_level='error'` で動かす。
 - **【実装仕様】`turn_id_<session>.txt` のファイル名**: `<session>` は、フックの `session_id` のうち `[a-zA-Z0-9_-]` 以外の文字をすべて `_` に替え、先頭 64 文字に切ったものである。この値はフックの JSON から来るので、そのままファイルシステムに渡してはならない（パスの区切りが入っていると `.memory/` の外に出る）。これで値が変わった、または切られたときは、`-` と、`session_id` 全体（UTF-8）の SHA-256 の 16 進の先頭 16 文字を後ろに足す。足さないと、同じ文字列になる 2 つの id（`chat.alpha` と `chat_alpha`、先頭 64 文字が同じ 2 つ）が 1 つのファイルを使い、返答がほかのセッションの質問と組まれる。その文字だけでできていて 64 文字以下の id（ふつうの UUID）は、これまでどおりの名前のままである。
@@ -1580,15 +1569,15 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
 - **【実装仕様】ベクトルモデルの記録**: 各 `/repair` で、サーバーは `meta.embed_model`（初回に書く、§3.5「索引の情報」）と `cfg['embed_model']` を比べ、知らせ `embed_model_mismatch` を出すか消す。自分からは埋め込み直さない（大規模 DB では数分〜数十分かかる可能性があるため）。知らせが、`n3mc-free-antigravity --reembed` を実行するよう利用者に伝える。
 
 ### Q-A ペアリング契約
-同一対話ターンで記録された [user] / [claude i/N] の各行は、共通の `turn_id`（UUID4）を共有します。これにより、同じ質問が後日再出現した場合に、ばらばらのチャンクではなく完全な前回のやり取りを復元して提示できます。
+同一対話ターンで記録された [user] / [assistant i/N]（互換モード時は [claude i/N]）の各行は、共通の `turn_id`（UUID4）を共有します。これにより、同じ質問が後日再出現した場合に、ばらばらのチャンクではなく完全な前回のやり取りを復元して提示できます。
 
-1. **turn_id 生成**: PreInvocation フックが U_k（ユーザメッセージ）を保存する際、新しい turn_id T_k を生成し、すべての [user i/N] チャンクに付与したうえで `.memory/turn_id_<session>.txt`（Antigravity の session_id がないときは `.memory/turn_id.txt`）に保存します。
-2. **Claude 側のペアリング**: Stop フックが C_k（Claude 応答）を保存する際、`.memory/turn_id_<session>.txt` から T_k を読み取り、すべての [claude i/N] チャンクに付与します。ファイルはクリアしません（次の PreInvocation が上書きします）。
-3. **リカバリ経路**: Stop フックがスキップされた場合、次回 PreInvocation の Step 2 が `transcript_path`（§4.5 `--hook-submit`）から C_k を読み、ファイルの T_k で保存するので、U_k と C_k は同一 turn_id を共有します。（Antigravity は C_k を PreInvocation の入力には決して送らないため、トランスクリプトから読みます。）
-4. **ペア復元**: `/search` は `results`（スコア順ヒット）、`pairs`（同 turn_id の兄弟行を順序付きで取得）、`pairs_omitted` の 3 フィールドを返します。並び順は [user] → [claude]、各ロール内では rowid 順。
+1. **turn_id 生成**: PreInvocation フックが U_k（ユーザメッセージ）を保存する際、新しい turn_id T_k を生成し、すべての [user i/N] チャンクに付与したうえで `.memory/turn_id_<session>.txt`（Antigravity の conversationId / session_id がないときは `.memory/turn_id.txt`）に保存します。
+2. **Antigravity 側のペアリング**: Stop フックが C_k（Antigravity 応答）を保存する際、`.memory/turn_id_<session>.txt` から T_k を読み取り、すべての [assistant i/N] チャンクに付与します。ファイルはクリアしません（次の PreInvocation が上書きします）。
+3. **リカバリ経路**: Stop フックがスキップされた場合、次回 PreInvocation の Step 2 が `transcriptPath`（§4.5 `--hook-submit`）から C_k を読み、ファイルの T_k で保存するので、U_k と C_k は同一 turn_id を共有します。（Antigravity は C_k を PreInvocation の入力には決して送らないため、トランスクリプトから読みます。）
+4. **ペア復元**: `/search` は `results`（スコア順ヒット）、`pairs`（同 turn_id の兄弟行を順序付きで取得）、`pairs_omitted` の 3 フィールドを返します。並び順は [user] → [assistant] / [claude]、各ロール内では rowid 順。
    - **差し込む往復の数と量**: `pairs` に入れるのは、`results` の上から順に見て最初の `pair_top_n`（3）個の turn_id だけ。**弱い候補（`weak: true`）はこの走査で飛ばす**。弱い候補の往復は `pairs` に入らない。兄弟行を順に足し、全往復の合計が `pair_max_chars`（3,000 字）を超える行からあとは入れない。その往復の残りの行数を `pairs_omitted[turn_id]` に入れ、そのあとの往復は入れない。最初の行だけで上限を超える往復は `pairs` に入れず、`pairs_omitted[turn_id]` にその往復の全行数を入れる（描画では `### turn_id: <turn_id>` と省略の行だけを出す）。この制限がないと（上位すべての往復の全兄弟行を入れると）、差し込みが 1 ターンで 2 万字を超えることがある。
 
-   **実装上の重要規定**: `hybrid_search` は `{"results", "pairs"}` を返すが、**`results` から pair 所属の record を除外してはならない**。`results` は score-ranked の全 hits を含む（pair 所属でも残す）。`pairs` はそれとは独立に、各 turn_id ごとの全 siblings を含む補助情報として返す。重複は許容（renderer 側が Top matches を先頭、pairs を後に配置することで Claude の読み順を制御するため、重複しても害はない）。
+   **実装上の重要規定**: `hybrid_search` は `{"results", "pairs"}` を返すが、**`results` から pair 所属の record を除外してはならない**。`results` は score-ranked の全 hits を含む（pair 所属でも残す）。`pairs` はそれとは独立に、各 turn_id ごとの全 siblings を含む補助情報として返す。重複は許容（renderer 側が Top matches を先頭、pairs を後に配置することで Antigravity の読み順を制御するため、重複しても害はない）。
 5. **レンダリング**: 検索結果の markdown（`render_memory_context`）は **`## Top matches (use these to answer the question)` ブロックを先頭** に置く。Top matches はスコア順の高スコア record を含み、**Q-A pair に含まれているレコードも除外せずそのまま含める**（pair 所属で result から消さない）。Q-A pairs は **`## Previous matching Q-A exchanges (supplementary context)`** ブロックとして Top matches **の後** に配置する補助情報。`pair_dedupe_enabled` が true（既定）のときは、往復の中の分割が、同じ差し込みの Top matches に出した行と同じ記録（同じ `id`）なら、本文の代わりに `_(shown above as [<番号>])_` を 1 行出す（同じ文を 2 回差し込まない）。false のときは本文をそのまま出す。
 
    出力の形:
@@ -1603,12 +1592,12 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
 
    _If several versions of the same content appear, the one with the newest `saved` time is the current one._
 
-   ## [1] score=0.8123 saved=2026-11-13 10:34 (UTC+0900) claude-code turn=<turn_id>
+   ## [1] score=0.8123 saved=2026-11-13 10:34 (UTC+0900) antigravity turn=<turn_id>
    <content>
 
    ## Possibly related (weak matches — may be unrelated)
 
-   ## [2] score=0.4120 saved=2025-08-02 21:15 (UTC+0900) claude-code turn=<turn_id>
+   ## [2] score=0.4120 saved=2025-08-02 21:15 (UTC+0900) antigravity turn=<turn_id>
    <content>
 
    ## Previous matching Q-A exchanges (supplementary context)
@@ -1619,15 +1608,14 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
    ```
 
    - `saved=` は DB の UTC の値を**ローカル時刻**に直し、`(UTC±hhmm)` を付ける（`_fmt_saved`）。往復の `saved=` はその往復の最初の行の時刻。`--show-turn` の `saved=` も `_fmt_saved` で作る。
-   - Top matches の先頭に「同じ内容の版が複数あれば saved が新しいほうが今の版」という一文を入れる。設定を作り直すと古い版と新しい版の両方が出るため、どちらが今の版か Claude が見分けられるようにする。
+   - Top matches の先頭に「同じ内容の版が複数あれば saved が新しいほうが今の版」という一文を入れる。設定を作り直すと古い版と新しい版の両方が出るため、どちらが今の版か Antigravity が見分けられるようにする。
    - 省略の行は `pairs_omitted` にある往復の最後に出す。
    - **弱い候補**: `weak: true` の行は、Top matches の後、Q-A の往復の前に、`## Possibly related (weak matches — may be unrelated)` の見出しの下に、同じ `## [n] score=… saved=… <agent_name> turn=<turn_id>` の形で出す。`turn=<turn_id>` は、記録に `turn_id` がある強い一致・弱い一致のすべての見出しに付ける（`turn_id` のない旧 DB の記録には付けない）。補足の往復が省かれても、ヒットから `--show-turn` や `--recall-thread` で開ける。番号は Top matches から続ける（ブロックの中で `[n]` は重ならない）。見出しは弱い候補が 1 件以上あるときだけ出す。
    - **Top matches が 0 件で弱い候補があるとき**: Top matches のブロック（`## Top matches` の見出しと版の一文）の代わりに `_No relevant memories found._` を出し、その後に弱い候補の見出しと行を `[1]` から出す。どちらも 0 件のときは、`_No relevant memories found._` だけ。
-   - **根拠なし（`"no_evidence": true`、§5 の手順 6b）**: `_No relevant memories found._` の次の行に `NO_EVIDENCE_NOTE`（`_(No stored record answers this question; the rows below are only related. Do not take a date, number or decision from them as the answer.)_`）を出し、そのあとに弱い候補を出す。
 6. **スキーマ**: `memories.turn_id TEXT` 列 + `idx_memories_turn_id` インデックス。`insert_memory(..., turn_id=None)` はキーワード専用引数。取得には `get_memories_by_turn_id(conn, turn_id)` を使用します。
 
 > **補足: レンダリング順序の設計背景**
-> 逆順（Q-A pairs を先頭、pair 化 record を results から排他）にしてはならない。逆順は、特定の話題の会話が頻出する DB（例：プロジェクト管理に関する会話を毎日繰り返すユーザー）で、その turn_id 内の chunks が score-ranked top を独占し、pair 抽出によって `## Top matches` から data record が消える致命的失敗パターンを引き起こす。Claude が context window 先頭で「無関係な履歴」を見て「答えがない」と誤判断し、data record が DB に存在するのに「見つかりません」と回答する根本原因となる。上の順序ならこれは起きない。
+> 逆順（Q-A pairs を先頭、pair 化 record を results から排他）にしてはならない。逆順は、特定の話題の会話が頻出する DB（例：プロジェクト管理に関する会話を毎日繰り返すユーザー）で、その turn_id 内の chunks が score-ranked top を独占し、pair 抽出によって `## Top matches` から data record が消える致命的失敗パターンを引き起こす。Antigravity が context window 先頭で「無関係な履歴」を見て「答えがない」と誤判断し、data record が DB に存在するのに「見つかりません」と回答する根本原因となる。上の順序ならこれは起きない。
 
 ### embed_query 失敗時の警告出力
 
@@ -1635,7 +1623,7 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
 
 ### Top-K のチャンク重複対策
 
-1 つの長い Claude 応答が複数チャンクに分割されると、ハイブリッド検索で同一 `turn_id` の兄弟チャンクが Top-K を埋め尽くす病的ケースが発生する。これを防ぐため、`hybrid_search` の結果整形時に **同一 `turn_id` あたり最大 2 チャンクまで** とし、3 件目以降は Top-K リストから除外する。除外されたチャンクが差し込みに出るのは、その往復が `pairs`（Q-A 兄弟）に選ばれ（上位 `pair_top_n` 往復）、そのチャンクが `pair_max_chars` に収まるときだけである（§5「Q-A ペアリング契約」4）。それ以外は差し込みに出ないので、往復の全文は `--show-turn <turn_id>` で読む（`pairs` に入りきらなかった往復は、省略の行がこのコマンドを示す）。`turn_id` が NULL のレコード（手動 `--buffer` 等）はこの cap の対象外。
+1 つの長い Antigravity 応答が複数チャンクに分割されると、ハイブリッド検索で同一 `turn_id` の兄弟チャンクが Top-K を埋め尽くす病的ケースが発生する。これを防ぐため、`hybrid_search` の結果整形時に **同一 `turn_id` あたり最大 2 チャンクまで** とし、3 件目以降は Top-K リストから除外する。除外されたチャンクが差し込みに出るのは、その往復が `pairs`（Q-A 兄弟）に選ばれ（上位 `pair_top_n` 往復）、そのチャンクが `pair_max_chars` に収まるときだけである（§5「Q-A ペアリング契約」4）。それ以外は差し込みに出ないので、往復の全文は `--show-turn <turn_id>` で読む（`pairs` に入りきらなかった往復は、省略の行がこのコマンドを示す）。`turn_id` が NULL のレコード（手動 `--buffer` 等）はこの cap の対象外。
 
 ### 検索結果の絞り込みと並べ替え
 
@@ -1652,36 +1640,23 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
    - 0.98 の根拠（multilingual-e5-base で測定）: 同じ設定の新旧 1.0、形が同じで中身の違う設定 0.88〜0.91、1 つの返答の中の違う項目は最大 0.95。**質問の文だけでは比べない**（「X の設定を作成して」と「Y の設定を作成して」は 0.985 になるため）。
    - 限界: 書き出しだけ同じ往復も版とみなされうる。全文を書き直さない新版（代表の分割が変わらない）は検出しない。
 4. **相対の足切り**: **`filter_score`** が、最も高い `filter_score` の `relative_min_score_ratio`（0.6）倍未満の結果を捨てる。ただし `_version_group` の印の付いた行は落とさない（古い版も残す）。手順 3 は位置の間で行を動かし、各位置は自分の `score` を保つ。`filter_score` も同じように位置とともに動く。
-5. **完全に同じ content の集約（`_collapse_identical_content`）**: content が完全に同じ結果は、いちばん上の位置に 1 件だけ残す。残す行の**順位の値**（`score`、`filter_score`、`cos_sim`、`keyword_relevance`、`_version_group`、`rerank_score`）はその位置の行のままにし、**それ以外のすべての値**（`id`、`timestamp`、`turn_id`、`rowid`、`session_id`、`agent_name` など）は**新しい記録**（`timestamp` が新しい。同じなら `id` が大きい）の行から取る。理由: 一部の値だけを移すと、行の `id` は新しい記録なのに `session_id` や `agent_name` は古い記録のものになり、差し込みの出典と、`id` で引いた記録が食い違う。
-   - **5b. クロスエンコーダーによる並べ直し（`rerank_enabled` が true のとき。既定は true）**: 結果が 2 件以上あるとき、上から `rerank_candidates`（20）件を並べ直し、残りはその後ろにそのまま付ける。
-     - **モデル**: `hotchpotch/japanese-reranker-xsmall-v2`（`sentence_transformers.CrossEncoder(name, max_length=512, device="cpu")`、名前は `rerank_model`。名前での読み込みに失敗したときは、埋め込みモデルと同様に `huggingface_hub.snapshot_download(name, local_files_only=True)` のローカルスナップショットから読み込む）。常駐サーバーだけが読み込む。サーバーは起動のときに、`rerank_enabled` が true なら、埋め込みモデルの次に読み込む。読み込めないときは stderr に 1 行出し、60 秒は読み込み直さない（埋め込みモデルと同じ決まり）。採点は `predict(pairs, batch_size=16)`。
-     - **点**: 行ごとに、質問と、役割の接頭辞（`[user] `、`[assistant 2/5] `、`[claude 2/5] `、`[note] ` など）を除いた `content` の組をモデルに渡す。質問は `rerank_query_chars`（300）字以下ならそのまま、長ければ前の半分と後ろの半分を ` … ` でつないだもの（`rerank_query_text`）。並べる値は `rerank_alpha × モデルの点 + (1 − rerank_alpha) × filter_score ÷ その中でいちばん高い filter_score`（`rerank_alpha` 0.6）で、大きい順。同じなら `(timestamp, id)` の新しいほうが先。
-     - **変えないもの**: 行の `score` と `filter_score` は書き換えない。モデルの点は行の内部の値 `rerank_score` に入れる（`/search` の応答と差し込みの文には出さない）。
-     - **版**: 並べ直して順が変わったら、`version_order_enabled` が true のとき、手順 3 の版の並べ替えをもう一度かける（新しい版を上に戻す）。
-     - **失敗したとき**: モデルが読み込めない、採点が例外を出す（stderr に `Warning: rerank skipped (...)`。読み込めないときは出さない）、のどちらでも、行の順を変えない。このとき行に `rerank_score` は付かない。
-     - 理由: 埋め込みとキーワードの点は、質問と言い回しが似ているだけの記録を上に出しやすい。クロスエンコーダーは質問と記録を一緒に読むので、答えになる記録を上に出せる。作者の環境（記録 24,413 件、ラベル付きの質問 138 問）で、上位 3 件に正解が入る割合が 0.703 から 0.790 に上がった。代わりに、検索 1 回の時間が数百ミリ秒増える。
+5. **完全に同じ content の集約（`_collapse_identical_content`）**: content が完全に同じ結果は、いちばん上の位置に 1 件だけ残す。残す行の**順位の値**（`score`、`filter_score`、`cos_sim`、`keyword_relevance`、`_version_group`）はその位置の行のままにし、**それ以外のすべての値**（`id`、`timestamp`、`turn_id`、`rowid`、`session_id`、`agent_name` など）は**新しい記録**（`timestamp` が新しい。同じなら `id` が大きい）の行から取る。理由: 一部の値だけを移すと、行の `id` は新しい記録なのに `session_id` や `agent_name` は古い記録のものになり、差し込みの出典と、`id` で引いた記録が食い違う。
 6. **turn_id ごとの 2 件の上限**（上記「Top-K のチャンク重複対策」）と `search_result_limit`。
-   - **6b. 答えになる記録のない事実の質問（`evidence_gate_enabled` と `rerank_enabled` が true のとき）**: 尋ねられた事実が保存されていないとき、話題が近いだけの記録を Top matches（答えに使う行）として出さない。
-     - **事実を尋ねる質問**（`is_fact_question(query)`）: 前後の空白を除いた質問が 1〜120 文字で、次のどれかを含む。`いつ`（`いつか`・`いつでも`・`いつも`・`いつまでも` を除く）、`誰`・`だれ`（`か`・`でも`・`も` が続くものを除く）、`どこ`（`どこか`・`どこでも`・`どこにも`・`どこも` を除く）、`どちら`、`どっち`、`いくら`（`いくらでも`・`いくらか` を除く）、`何` のあとに助数詞（日・時・曜・番・人・円・回・年・月・件・個・名・分・歳・色・語・階・台・枚・本・社）か助詞（の・を・に・で（`でも` を除く）・が・は）が続くもの、`なに`（`なにか`・`なにも`・`なにより` を除く）、`なん` のあとに助数詞（日・時・曜・番・人・円・回・年・月・件・個・名・分・歳）が続くもの、`どの`（前が `な` のもの（`などの`）と `どのよう` を除く）、`どれ` のあとに `が`・`を`・`に`・`で`・`は`・`です`・`くらい`・`ぐらい`・`?`・`？`・文の終わりが続くもの、文の終わりの `は`（`?`・`？` が続いてもよい）、英語の `who`・`when`・`where`・`which`・`what`・`how much`・`how many`・`how long`・`how old`（語の境界で、大文字と小文字を区別しない）。正規表現は `_FACT_QUESTION_RE` に 1 つにまとめる。
-     - **判定**（`_no_evidence`）: 事実を尋ねる質問で、手順 6 のあとの行のうち `rerank_score` がいちばん高い行でも下限（`evidence_floor(query, cfg)`）未満なら、根拠なしとする。下限は、質問にかなか漢字（U+3040〜30FF、U+31F0〜31FF、U+3400〜4DBF、U+4E00〜9FFF、U+F900〜FAFF、U+FF66〜FF9F）が 1 字でもあれば `evidence_min_rerank`（0.1）、なければ `evidence_min_rerank_latin`（0.02）。行が 1 つで並べ直しが動かなかったときは、ここでその行だけを手順 5b と同じ形で採点する。行が 2 つ以上あるのに `rerank_score` がない（並べ直しが失敗した）とき、採点が例外を出したとき（stderr に `Warning: evidence check skipped (...)`。モデルが読み込めないときは出さない）は、判定しない。
-     - **根拠なしのとき**: 上から `min(min_results, search_result_limit)` 件の行を弱い候補（`_weak`）にし、ほかの行はなくす。記録は消さない。手順 7 の補充は、その行を数に入れてから行う。往復（手順 8）は弱い候補から選ばないので出ない。結果に `"no_evidence": true` を入れる。
-     - **変えないもの**: 事実を尋ねる質問でないとき、`rerank_score` が 1 行でも下限以上のとき、並べ直しを使わないときは、手順 6 のまま。
-     - 理由: 並べ直しのモデルは質問と答えの組で学習しているので、依頼や感想のような会話の発言には、答えになる記録にも低い点を付ける。すべての質問を点で切ると、会話の質問の正解が上位から落ちる。事実を尋ねる質問では、答えのない質問の行の点は低く、答えのある行の点は高い。かなも漢字も含まない質問（英語）では、答えになる記録にもモデルが低めの点を付けるので、下限を別にする。
-7. **弱い候補による最低件数の補充**: 手順 6（6b を含む）の後に残った結果（6b で弱い候補にした行も数える）が `min(min_results, search_result_limit)` 件に満たないとき、**この検索で取得したが手順 1・2・4 で落ちた候補**から、足りない分を足す。
+7. **弱い候補による最低件数の補充**: 手順 6 の後に残った結果が `min(min_results, search_result_limit)` 件に満たないとき、**この検索で取得したが手順 1・2・4 で落ちた候補**から、足りない分を足す。
    - 弱い候補になるのは、手順 1 の `vector_min_cos` で落ちたベクトル候補（**実際の `cos_sim` で計算する**。FTS のみヒットとしての `0.0` ではない）と、`min_score`（手順 2）・相対の足切り（手順 4）で落ちた結果。手順 1 で落ちて FTS にもヒットした記録は、実際の `cos_sim` と `keyword_relevance` を持つ 1 件の候補とする。`filter_score` が `1e-6` 未満（類似度もキーワードも寄与なし。float32 のベクトルの L2 → cos の変換では、直交するベクトルでも約 `1e-7` が残るので、ちょうど `0` とは比べない）の候補は足さない。`since` / `until` の範囲は普通の結果と同じく効く（弱い候補も同じ絞り込み済みの検索から来る）。
    - **`filter_score` に次の関連語の加点を足した値の高い順**に取る（加点のない候補は `filter_score` だけ。同じ値なら `(timestamp, id)` の新しいほうが先）。`score` は普通の結果と同じ式で計算して `score=` に表示するが、弱い候補の並び順には使わない。加点は並び順にだけ使い、`filter_score`・`score` には入れない。採用の下限（`1e-6`）は加点前の `filter_score` で見る。
-   - **関連語の加点**（`weak_related_bonus`、規定値 `0.025`。`0` で行わない）: 手順 6 の後の結果（6b で弱い候補にした行を含む）の先頭 3 行のうち `turn_id` のある行を、`turn_id` ごとに最初の 1 行だけ取る（種の行）。種の往復が 2 つ未満なら加点しない。各行の本文を `fts_index_text` に通して小文字にし、質問のバイグラムの語と同じ規則（`build_bigram_query` の語の分け方）で語の集合にする。種の往復の 2 つ以上に現れ、小文字にした質問のバイグラムの語に含まれない語を**関連語**とする。手順 6 の後の結果と、採用できる弱い候補（`filter_score` が `1e-6` 以上で結果にない行）を合わせた N 行について、各行が含む関連語を求め、df をその語を含む行の数として、df ≤ N / 4 の語だけに IDF = log(1 + (N − df + 0.5) / (df + 0.5)) を与える。弱い候補ごとに、含む関連語の IDF の大きいほうから 2 個を足し、`weak_related_bonus` を掛けた値を加点とする。使うのはこの検索で取得済みの行だけで、SQL もモデルも追加で呼ばない。手順 6 までの結果とその順は変えない。理由: 何回かの往復に分けて話した事実（複数セッションの会話）では、答えの往復が質問の語を含まず、下限を下回ることが多い。上位の別々の往復が共有する珍しい語は、同じ話題の別の往復を指す。
+   - **関連語の加点**（`weak_related_bonus`、規定値 `0.025`。`0` で行わない）: 手順 6 の後の結果の先頭 3 行のうち `turn_id` のある行を、`turn_id` ごとに最初の 1 行だけ取る（種の行）。種の往復が 2 つ未満なら加点しない。各行の本文を `fts_index_text` に通して小文字にし、質問のバイグラムの語と同じ規則（`build_bigram_query` の語の分け方）で語の集合にする。種の往復の 2 つ以上に現れ、小文字にした質問のバイグラムの語に含まれない語を**関連語**とする。手順 6 の後の結果と、採用できる弱い候補（`filter_score` が `1e-6` 以上で結果にない行）を合わせた N 行について、各行が含む関連語を求め、df をその語を含む行の数として、df ≤ N / 4 の語だけに IDF = log(1 + (N − df + 0.5) / (df + 0.5)) を与える。弱い候補ごとに、含む関連語の IDF の大きいほうから 2 個を足し、`weak_related_bonus` を掛けた値を加点とする。使うのはこの検索で取得済みの行だけで、SQL もモデルも追加で呼ばない。手順 6 までの結果とその順は変えない。理由: 何回かの往復に分けて話した事実（複数セッションの会話）では、答えの往復が質問の語を含まず、下限を下回ることが多い。上位の別々の往復が共有する珍しい語は、同じ話題の別の往復を指す。
    - 手順 5（同じ content の集約）と手順 6（turn_id ごとに 2 件まで）は、足す行にも、**すでに結果にある行と合わせて**当てる。content が結果の行と同じ候補や、その `turn_id` の行がすでに結果に 2 件ある候補は飛ばして次を見る。
    - 合計が `min(min_results, search_result_limit)` に達するか、候補がなくなったら止める。足した行にはすべて `_weak` の印を付ける（`/search` では `"weak": true`、§4.5）。弱い候補は常に普通の行のすべてより後に来る。
    - `min_results: 0` ではこの手順を行わない。空のクエリには候補がないので、何も返さない。
    - 弱い候補は、普通の結果の手順 3〜6 には関わらない（版の並べ替えで動かさず、相対の足切りの 1 位の値にも数えない）。
 8. **Q-A の往復の選択**（`pair_top_n` / `pair_max_chars`、上記「Q-A ペアリング契約」）。`_weak` の付いていない行だけを見る。
 
-> **注: 弱い候補を足す理由**: 下限は差し込む文脈を短く保つように決めてあるので、記憶がまったく入らないターンがありうる。実モデルでの測定（記録 50 件、質問 26 問）では、1 問あたり平均 1.0 件で、26 問中 2 問は 0 件だった。弱い候補を 3 件まで補うと、recall@3 は 23/26 から 24/26 になり、1 問あたりおよそ 2 件の弱い候補が加わった。**欠点**: 毎ターン最大 3 件（チャンクは最大 400 字）が増え、その大半は関係の薄い記録で、無関係な質問でも必ず 3 件返る。Claude が読み飛ばせるように見出しを分け、大きな Q-A の往復のブロックが弱い記録で埋まらないように、往復の選択から外している。見出し、`min_results` の名前、指示の文面は N3MC Lite と共通にする。
+> **注: 弱い候補を足す理由**: 下限は差し込む文脈を短く保つように決めてあるので、記憶がまったく入らないターンがありうる。実モデルでの測定（記録 50 件、質問 26 問）では、1 問あたり平均 1.0 件で、26 問中 2 問は 0 件だった。弱い候補を 3 件まで補うと、recall@3 は 23/26 から 24/26 になり、1 問あたりおよそ 2 件の弱い候補が加わった。**欠点**: 毎ターン最大 3 件（チャンクは最大 400 字）が増え、その大半は関係の薄い記録で、無関係な質問でも必ず 3 件返る。Antigravity が読み飛ばせるように見出しを分け、大きな Q-A の往復のブロックが弱い記録で埋まらないように、往復の選択から外している。見出し、`min_results` の名前、指示の文面は N3MC Lite と共通にする。
 
 ---
 
-## 6. 自律評価（[N3MC v1.9.4 Evidence Report]）
+## 6. 自律評価（[N3MC v1.9.5 Evidence Report]）
 実装完了後、以下のテストを自律解決し、満点（⭐⭐⭐⭐⭐）で報告せよ。
 
 > **進め方（時間を減らす）**: 一時的なデータフォルダでテストを行うときは、次のとおりにする。
@@ -1724,7 +1699,7 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
    - 日本語版の例: 「坂本龍馬」
    - 英語版の例: 「Abraham Lincoln」
 
-4. **架空設定テスト（創造的架空設定）**: 架空の設定（例: キャラクター名・世界観・固有名詞）を含むテキストを保存後、`--search` で取得し、**保存したテキストの全フィールドが一字一句変化なく復元できる**ことを合格基準とする。架空設定テキスト（非コード）は完全記録契約により一字一句保持される。Claude 応答中のコードブロックは文書設計に従い `[code omitted]` に置換される。
+4. **架空設定テスト（創造的架空設定）**: 架空の設定（例: キャラクター名・世界観・固有名詞）を含むテキストを保存後、`--search` で取得し、**保存したテキストの全フィールドが一字一句変化なく復元できる**ことを合格基準とする。架空設定テキスト（非コード）は完全記録契約により一字一句保持される。Antigravity 応答中のコードブロックは文書設計に従い `[code omitted]` に置換される。
    - 日本語版の例: 「ソラニア（架空の浮遊都市）」
    - 英語版の例: 任意の架空のキャラクター・場所・固有名詞
 
@@ -1788,14 +1763,13 @@ n3mc-free-Antigravity/
     ├── test_hooks_encoding.py # サロゲート除去・UTF-8 の回帰テスト
     ├── test_regressions.py  # Layer 5: 回帰テスト（モデル不要）
     ├── test_search_port.py # Layer 5: 日本語の FTS、バイグラムの索引、システムの入力を飛ばす、返答との近さの並べ直し
-    ├── test_rerank.py       # Layer 5: 並べ直し、根拠なしの判定、往復の重複を出さない、同じ content の集約の値（モデル不要）
+    ├── test_pair_dedupe.py  # Layer 5: 往復の重複を出さない、同じ content の集約の値（モデル不要）
     ├── test_chunk_and_hook_paths.py      # Layer 5: チャンクの長さの上限、Windows のフックのパス（モデル不要）
     └── test_index_meta.py             # Layer 5: meta 表、モデルの食い違いの通知、--reembed（モデル不要）
 ```
 
 **本物のデータを守る（必須）**: `conftest.py` に autouse の fixture を置き、`n3memory` モジュールの `HOME_DIR`・`MEMORY_DIR`・`DB_PATH`・`PID_FILE`・`AUDIT_LOG`・`NOTICES_FILE`・`CONFIG_FILE`・`TURN_ID_FILE`・`SERVER_LOG` とサーバー起動のマーカー — **およびフックのモジュール**（`n3mc_hook`・`n3mc_stop_hook`）**の `AUDIT_LOG`** — を一時フォルダに向け、`--init` が使うユーザーの `~/.gemini/config/hooks.json` を一時ファイルに向け（例: テストで `HOME` / `USERPROFILE` を設定する）、`_request_shutdown` と HTTP の送信（`_post`・`_get`）を本物のサーバーに届かない偽物に差し替えること。テストが本物の `~/.n3mc-free-antigravity` の `notices.json`・`audit.log` に書いたり、本物のサーバー（18527）に `/shutdown` を送ったりしてはならない。
  **HOME を差し替えると Hugging Face のキャッシュの場所も変わり、`TestEmbedding` などが埋め込みモデル（約 1.1 GB）をテストごとに一時フォルダへダウンロードし直す。** fixture で `HF_HOME` を、差し替える前の本物のキャッシュ（`HF_HOME` が設定済みならその値、なければ `~/.cache/huggingface`）に固定すること。
- **並べ直しのモデルを読み込ませない**: 同じ fixture で `processor.get_reranker` を、`RuntimeError("rerank model unavailable")` を出す偽物に差し替え（`_reranker` と `_rerank_failed_at` も `None` に戻す）、並べ直しを使うテストだけが自分の偽のモデル（`predict(pairs, batch_size=16)` を持つもの）に差し替えること。差し替えないと、§5 の手順 5b がテストのたびに本物のモデル（約 150 MB）を読み込み、結果の順がモデルで変わる。
 
 標準的なフィクスチャインポート:
 
@@ -1891,7 +1865,7 @@ python -m pytest tests/ -v
 | `TestServerApi` | `Host: evil.example` のリクエストはどのエンドポイントでも 403、`127.0.0.1:<port>` と `localhost:<port>` は通る、`/buffer`・`/search`・`/repair`・`/list` は普通の `def` 関数、`{"max_records": 200}` 付きの `/repair` は最大 200 件しか処理せず、`--hook-submit` はその上限を送る。`HTTP_PROXY` を別のローカルのサーバーに向けても、`_get` は N3MC のサーバーに届き、プロキシには何も届かない。`Origin: http://evil.example` のリクエストと `Origin: null` のリクエストは、`Host: 127.0.0.1:<port>` でも、どのエンドポイントでも 403。同じリクエストから `Origin` を外すと通る。`_post` と `_get` が送るリクエストには `Origin` ヘッダーがない |
 | `TestForeignServer` | 別のフォルダのサーバーのとき、保存は自分の DB に直接、検索はしない、`--repair` は何もしない |
 | `TestConfig` | 読めない `config.json` を上書きしない、型の違う項目だけ無視、直したら知らせが消える、`config.json` の空白やキーの順だけでは `code_version` が変わらない、`search_query_max_chars` の `2000.0`、`half_life_days` の `0`、`server_port` の `70000` / `-1`、`min_score` の `1.5` は `config_type` 付きで無視される（`min_results` の `-1` と `1.5` も同じ。`0` は受け付ける。`search_result_limit` の `1366` も `config_type` で無視し、`1365` は受け付ける。`k = 4095` のベクトル検索は動く）、ないファイルは排他作成で作り、同時に作った別のプロセスのファイルは上書きせず読む（`owner_id` は 1 つ）、更新は一時ファイルと `os.replace` を通す、ID のない既存の `config.json`（DB は空）から同時に始めた 2 つのプロセスは、どちらもディスクの `owner_id` / `local_id` で終わり、利用者の設定は残る、何も変えなければサーバーの `code_version` はクライアントと一致し（キーを補って書いたあとも）、サーバーが読んだ直後に `config.json` を変えるとサーバーは `stale`、再起動後に新しい設定で `ok`、`paths.py` の中身だけを変えても `code_version` が変わる |
-| `TestHookSubmit` | `<task-notification>` で始まる入力は保存も検索もせず `turn_id` を変えない、Stop で `turn_id` を消さない、前の Claude の回答をサンプルの `transcript_path` の JSONL から読み（最後のテキストブロックだけ。`tool_result` だけの user の行、`isMeta` の行、`[Request interrupted by user]` の印、スラッシュコマンドの行、`thinking`、`tool_use`、`isSidechain` の行は飛ばす。今の質問も飛ばす（末尾の 1 行だけ。止めた質問を送り直しても、その前の返答は返らない）。割り込まれた返答も見つかる）、前の `turn_id` で保存する、Stop がすでに保存していれば何も重複しない、ないか壊れたトランスクリプトは `transcript_unreadable` として記録され、フックはそれでも検索して質問を保存する、画像だけの質問は新しい `turn_id` を書く、`<system-reminder>…</system-reminder>` の塊のあとに利用者の文がある入力は、塊を取り除いた文を保存して検索し、新しい `turn_id` を書く（塊だけの入力、塊のあとがまた `<task-notification>` などで始まる入力、閉じタグのない入力は今までどおり飛ばす）。トランスクリプトで、そのような `user` の行は本物のプロンプトとして扱い、それより前の返答は返さない。検索（`/search` を例外を出す偽物に差し替え）で例外が起きても、`memory search unavailable` を出し、質問を保存して新しい `turn_id` を書く。`--save-claude-turn` は、`ensure_server` の間に `turn_id` のファイルが書き換えられても（差し替えた `ensure_server` の中で書き換える）、読み始めたときの `turn_id` で保存する |
+| `TestHookSubmit` | `<task-notification>` で始まる入力は保存も検索もせず `turn_id` を変えない、Stop で `turn_id` を消さない、前の回答をトランスクリプト（Antigravity の `transcriptPath` は `_extract_assistant_for_preinvocation`、Claude Code 互換入力は `transcript_path`）から読んで前の `turn_id` で保存する、Stop がすでに保存していれば何も重複しない、ないか壊れたトランスクリプトは `transcript_unreadable` として記録され、フックはそれでも検索して質問を保存する、画像だけの質問は新しい `turn_id` を書く、`<system-reminder>…</system-reminder>` の塊のあとに利用者の文がある入力は、塊を取り除いた文を保存して検索し、新しい `turn_id` を書く（塊だけの入力、塊のあとがまた `<task-notification>` などで始まる入力、閉じタグのない入力は今までどおり飛ばす）。検索（`/search` を例外を出す偽物に差し替え）で例外が起きても、`memory search unavailable` を出し、質問を保存して新しい `turn_id` を書く。`--save-antigravity-turn` / `--save-claude-turn` は、`ensure_server` の間に `turn_id` のファイルが書き換えられても（差し替えた `ensure_server` の中で書き換える）、読み始めたときの `turn_id` で保存する |
 | `TestPurifyBeforeChunk` | 2 つのコードブロックとその間の文章を持つ 500 字を超えるユーザー発言で、文章は残り、どちらのコードブロックも保存されない、400 字より長いコードブロックは保存されず置き換えられる |
 | `TestChunkSentences` | 空行のない日本語の文章が、文の途中ではなく `。` / `！` / `？` のあとで分かれる |
 | `TestTimeBounds` | 日付だけの `--since` はローカルの 0 時を UTC に直したもの（その機械のローカルのタイムゾーンで確かめる。プロセスのタイムゾーンを替えられる環境（`TZ` と `time.tzset`。Windows ではできない）では、さらに UTC 以外の固定のタイムゾーンでも）、オフセット付きの値はそのオフセットを守る、`T` と空白の区切りで同じ境界になる、`yesterday` はエラーの行を出して終了ステータス 2、`since > until` はエラー、`astimezone()` が `OSError` を投げるとき（差し替え）、`--since 1969-01-01` と `--until 9999-12-31` は例外にならず UTC として読まれる |
@@ -1914,16 +1888,10 @@ python -m pytest tests/ -v
 | `TestReplyRerank` | 返答との近さの並べ直しは既定で off、on なら返答の近い往復が上に来る、DB のエラーでは入力をそのまま返す |
 | `TestRolePrefixNotIndexed` | `[claude] …` と `[user] …` の行が質問 `claude` / `user` に FTS の 2 つの表のどちらでも当たらず、`[code omitted]` を含む行が質問 `code` に当たらない。本文の途中の `[claude]` は当たる |
 
-### Layer 5: `test_rerank.py`（モデル不要）
-
-偽の並べ直しのモデル（文ごとに決めた点を返す `predict`）を使う。
+### Layer 5: `test_pair_dedupe.py`（モデル不要）
 
 | テスト | テスト内容 |
 |---|---|
-| 並べ直し | モデルの点の高い行が上に来る。モデルには役割の接頭辞を除いた文が渡る。`score` は変わらず、`rerank_score` に点が入る。`rerank_alpha` 0 では元の順。採点の例外では行をそのまま返し、stderr に `rerank skipped`。モデルが読み込めないときは何も出さない。長い質問は前と後ろの半分を使う。`hybrid_search` で on なら並べ直し、`rerank_enabled: false` なら元の順 |
-| 設定 | 既定値（`rerank_enabled` true、`evidence_gate_enabled` true、`evidence_min_rerank` 0.1、`evidence_min_rerank_latin` 0.02、`pair_dedupe_enabled` true）。範囲外の `rerank_alpha`・`rerank_candidates`・`evidence_min_rerank` と、文字列の `rerank_enabled` は受け付けない |
-| 事実を尋ねる質問 | `いつ`・`誰`・`は` で終わる文・`いくら`・`when`・`how many`・`どれが`・`何日` を含む質問は当たる。`いつか`・`どこか`・`何か`・`何度`・`などの`・依頼の文・空の質問・121 文字以上の質問は当たらない。下限は、かなか漢字（半角カタカナを含む）があれば 0.1、なければ 0.02 |
-| 根拠なし | どの行の点も下限未満の事実の質問で、行がすべて弱い候補になり、`"no_evidence": true`、`pairs` が空、描画に `NO_EVIDENCE_NOTE` が出て `## Top matches` が出ない。1 行でも下限以上なら Top matches のまま。`evidence_gate_enabled: false`、`rerank_enabled: false`、事実を尋ねる質問でないとき、採点の例外のときは判定しない。行が 1 つのときは判定で 1 回だけ採点する |
 | 往復の重複 | `dedupe_pairs=True` で、Top matches に出た記録の分割は往復の中で `_(shown above as [1])_` になり、ほかの分割は本文のまま。`False` では本文が 2 回出る |
 | 同じ content の集約 | 残る行の `id`・`turn_id`・`session_id`・`agent_name`・`rowid` は新しい記録のもの、`score`・`filter_score`・`cos_sim`・`keyword_relevance` は上の位置の行のもの |
 
@@ -1934,7 +1902,7 @@ python -m pytest tests/ -v
 | `TestMetaTable` | `init_db` が `meta` を作る。`/repair` が `fts_punct_cleaned` / `fts_bigram` / `embed_model` / `embed_dim` を書く。v1.7.0 の印のファイルの隣に戻した古いデータベース（`meta` のキーなし）でバイグラム索引が埋まる。`embed_model` を `vec_model.txt` から取るのはベクトルがあるときだけ。食い違いで `embed_model_mismatch` が出て、一致で消える |
 | `TestReembed` | `memories_vec` を `float[384]` で作り直し、`meta` の 3 行を消したあと、384 次元の代わりのモデルで `--reembed` が成功し、ベクトルの件数が記録の件数と一致し、`embed_dim` が 384 になる。次元が本当に違うモデルでは何も変えず exit 1。`--reembed` がすべてのベクトルを設定のモデルのものに替え、`embed_model` を書き、知らせを消す。`reembed_cursor` から再開する |
 | `TestRecallThreadSession` | セッション A・B のターンを交互に保存（`a1, b1, a2, b2, a3`）し、`--recall-thread a2 --before 1 --after 1` が `a1, a2, a3` だけを `rowid` の順に返す。`session_id` のない起点は起点だけを返す。`--before 0 --after 0` は起点だけ。SQLite の変数上限を 8 に下げても 12 ターンのセッションを全部返す。TSV・JSONL の列は変わらない |
-| `TestExclusion` | 合成データのみ。日本語・英語の保存拒否（曲線型アポストロフィ、Unicode の改行）と資格情報（引用符付き JSON キー、バッククォートの値、入れ子のイベントの値、応答だけにある秘密）で、発言・同じターンの応答・前回応答の補完（`transcript_path` からのものも）が、監査・検索・DB の前に除かれる。通知に本文を含めない。環境変数の参照、`xxxxxx`、`API key: …読みます`、保存処理の実装依頼、`ok` などの短文は保存する。`Why does the hook never save the reply when the server is down?` は保存する。エントリポイントからヘルパーを同じプロセスで動かすと、文字列・テキスト部分の配列・その JSON 文字列・`<system-reminder>` の塊のあとの保存拒否で、発言とその応答は監査の本文・検索・DB のどれにも残らない。拒否したターンの応答の補完は、次の監査の行の `raw` にも `payload` にも残らず、次の発言は検索され保存される。イベントのほかの場所（`metadata`）の資格情報ではターンを除き（検索なし、DB の記録なし、監査の本文なし）、`last_assistant_message` にだけある資格情報ではその応答だけを除く。`skip_` ファイルまたは `turn_id` のファイルを書けないとき（1 つずつ失敗させる）、応答は Stop の監査の行・DB・次の補完のどれにも残らず、本文を含めない `exclusion_write_failed` の行が書かれる。どちらも書けないときは、除外を記録できなかったという通知が出る |
+| `TestExclusion` | 合成データのみ。日本語・英語の保存拒否（曲線型アポストロフィ、Unicode の改行）と資格情報（引用符付き JSON キー、バッククォートの値、入れ子のイベントの値、応答だけにある秘密）で、発言・同じターンの応答・前回応答の補完（`transcript_path` からのものも）が、監査・検索・DB の前に除かれる。通知に本文を含めない。環境変数の参照、`xxxxxx`、`API key: …読みます`、保存処理の実装依頼、`ok` などの短文、§4.5 の「秘密としない」例は保存する。`Why does the hook never save the reply when the server is down?` は保存する。エントリポイントからヘルパーを同じプロセスで動かすと、文字列・テキスト部分の配列・その JSON 文字列・`<system-reminder>` の塊のあとの保存拒否で、発言とその応答は監査の本文・検索・DB のどれにも残らない。拒否したターンの応答の補完は、次の監査の行の `raw` にも `payload` にも残らず、次の発言は検索され保存される。イベントのほかの場所（`metadata`）の資格情報ではターンを除き（検索なし、DB の記録なし、監査の本文なし）、`last_assistant_message` にだけある資格情報ではその応答だけを除く。`skip_` ファイルまたは `turn_id` のファイルを書けないとき（1 つずつ失敗させる）、応答は Stop の監査の行・DB・次の補完のどれにも残らず、本文を含めない `exclusion_write_failed` の行が書かれる。どちらも書けないときは、除外を記録できなかったという通知が出る |
 | `TestIterationMarkCjk` | 決まりの版 `"2"` の印がある DB を `/repair` が作り直し、バイグラムの索引で `佐々木`・`時々` が見つかる。2 回目は何も変えず、本文と ID も変わらない |
 | `TestBigramRepair` | `memories_fts_bi` だけに行がない記録を修復する。古い行のバイグラムの索引づけは `max_records` に従い、何度か呼ぶと終わる |
 | `TestModelSnapshot` | 名前での読み込みが失敗し、完全なローカルスナップショットがあるとき、`_load_model` がそのパスから読み込む。なければ元のエラーを出す |
@@ -2030,7 +1998,7 @@ Neon がコード生成・フック設定・サーバー起動まで自動で行
 **① データフロートレース**（データが途中で失われていないか確認）
 ```
 N3MemoryCore について：
-コードを読んで、検索クエリから Claude へのエンドツーエンドのデータフローをトレースしてください。
+コードを読んで、検索クエリから Antigravity へのエンドツーエンドのデータフローをトレースしてください。
 途中でデータが失われている箇所がないか確認してください。
 必要に応じて修正してください。
 ```
@@ -2046,7 +2014,7 @@ N3MemoryCore について：
 **③ クロスセッションテスト**（セッションを跨いでデータが見えるか実行確認）
 ```
 N3MemoryCore について：
-セッション 1 で --buffer で保存した結果が、セッション 2 で --search を使うと Claude から見えるかどうかを、実際にコマンドを実行して確認してください。
+セッション 1 で --buffer で保存した結果が、セッション 2 で --search を使うと Antigravity から見えるかどうかを、実際にコマンドを実行して確認してください。
 必要に応じて修正してください。
 ```
 
@@ -2087,8 +2055,6 @@ Carbon が実際にコマンドを実行し、**記憶装置**（保存・永続
 > - 形態素解析（日本語なら MeCab / SudachiPy 等）による適切なトークン分割
 > - 言語特化 embedding モデル（multilingual-e5-large 等）への切り替え
 > - 高度なチャンキング戦略（言語・文書構造に応じた分割）
->
-> 検索結果の再順位付けは、CPU で動く小さなクロスエンコーダー（§5 の手順 5b）だけが入っています。大きなモデルや LLM による再順位付けは入っていません。
 >
 > 甘い採点は改善機会を失わせるため、厳格に評価してください。**スコアに関わらず、Carbon に何が足りないかを具体的に指摘してもらい、改善点を必ず相談してください。**
 

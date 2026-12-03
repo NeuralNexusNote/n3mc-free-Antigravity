@@ -614,6 +614,11 @@ class TestBehaviorMd:
         n3memory._ensure_behavior_md(str(project))
         assert not [k for k in _notices() if k.startswith("behavior_md_edited")]
 
+    def test_current_template_with_bom_emits_no_notice(self, project):
+        self._rules(project).write_bytes(b"\xef\xbb\xbf" + n3memory._BEHAVIOR_MD_CONTENT.encode("utf-8"))
+        n3memory._ensure_behavior_md(str(project))
+        assert not [k for k in _notices() if k.startswith("behavior_md_edited")]
+
 
 # ---------------------------------------------------------------------------
 # Server check, start and API
@@ -2003,7 +2008,7 @@ class TestBackupInitRepairReembedNotices:
     that cannot be stopped, notices written at the same time, session ids that clean to one file name."""
 
     def test_backup_command_is_the_one_in_the_documents(self):
-        for name in ("README.md", "README_JP.md", "N3MemoryCore_v1.9.4_Free_EN.md", "N3MemoryCore_v1.9.4_Free_JP.md"):
+        for name in ("README.md", "README_JP.md", "N3MemoryCore_v1.9.5_Free_EN.md", "N3MemoryCore_v1.9.5_Free_JP.md"):
             with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
                 assert BACKUP_CMD in f.read(), name
 

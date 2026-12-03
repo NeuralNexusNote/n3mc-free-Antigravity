@@ -4,6 +4,28 @@ All notable changes to N3MemoryCore Free for Antigravity are documented here.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.5] - Unreleased
+
+### Removed
+- **The CPU cross-encoder rerank (specification §5, step 5b) and the judgement that gives no Top matches for a
+  fact question that no stored record answers (step 6b) are removed** (along with the extra Antigravity-only
+  fact candidate filter in `core/processor.py`). The rerank model (`hotchpotch/japanese-reranker-xsmall-v2`,
+  about 150 MB) is no longer downloaded or loaded by the server. The settings `rerank_enabled`,
+  `rerank_model`, `rerank_alpha`, `rerank_candidates`, `rerank_query_chars`, `evidence_gate_enabled`,
+  `evidence_min_rerank` and `evidence_min_rerank_latin` are gone, and `/search` no longer returns
+  `"no_evidence"`. A `config.json` that still holds these keys keeps working; they are not read.
+  The ordering of the Top matches is as in 1.9.3; the other 1.9.4 changes (the weak-related bonus, no chunk twice,
+  and the fixes) stay.
+
+### Fixed
+- **Plain words after `password:` / `api_key:` (e.g. `password: required`, `api_key: string`) are no longer
+  treated as credentials** (`exclusion.has_secrets`).
+- **Default `AGENT_NAME` in `n3memory.py` changed from `"claude-code"` to `"antigravity"`.**
+- **Leading UTF-8 BOM in `.agents/rules/n3mc-behavior.md` is stripped before checking the version marker**
+  (`_ensure_behavior_md`), preventing false hand-edited notices.
+- **Specifications (EN / JP) and READMEs updated** to match actual Antigravity hook payloads (`PreInvocation` /
+  `Stop`), `injectSteps` output, `hooks.json` paths, and `antigravity` labels.
+
 ## [1.9.4] - 2026-12-02
 
 ### Added (Antigravity Edition)

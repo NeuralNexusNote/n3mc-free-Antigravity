@@ -1,4 +1,4 @@
-# N3MemoryCore Free for Antigravity (n3mc-free-Antigravity) v1.9.4
+# N3MemoryCore Free for Antigravity (n3mc-free-Antigravity) v1.9.5
 
 **Give Antigravity a memory that does not fade — free, on your own PC.**
 
@@ -10,9 +10,9 @@ the hooks do both on every turn.
 Of the AI's memory, N3MC covers the **conversation history** layer (what was said, when, and in which conversation). It does not cover the rules that are always loaded, such as CLAUDE.md, or connections to external tools.
 
 1. In File Explorer, create an empty folder
-2. Put the specification `N3MemoryCore_v1.9.4_Free_EN.md` into it (put nothing else in it)
+2. Put the specification `N3MemoryCore_v1.9.5_Free_EN.md` into it (put nothing else in it)
 3. Open Antigravity in that folder (in a terminal, change to that folder and run `agy`)
-4. Send: "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.4_Free_EN.md`."
+4. Send: "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.5_Free_EN.md`."
 5. When it is done, restart Antigravity (closing the window may not be enough; see [Restart Antigravity](#4-restart-antigravity))
 
 After the restart, open the same session and send "I restarted". Antigravity checks that memory works and tells you what to do next.
@@ -80,12 +80,12 @@ Search query: Which database did we decide to use for the website, and why?
 
 _If several versions of the same content appear, the one with the newest `saved` time is the current one._
 
-## [1] score=0.5283 saved=2026-11-22 15:58 (UTC+0900) claude-code
+## [1] score=0.5283 saved=2026-11-22 15:58 (UTC+0900) antigravity
 [user] Let's use PostgreSQL for the website's database. Several people will edit at the same time, and SQLite locks the whole file on every write.
 
 ## Possibly related (weak matches — may be unrelated)
 
-## [2] score=0.3339 saved=2026-11-22 15:58 (UTC+0900) claude-code
+## [2] score=0.3339 saved=2026-11-22 15:58 (UTC+0900) antigravity
 [claude] Agreed, PostgreSQL it is. The reason, for the record: several editors at the same time, and SQLite allows one writer at a time. Next step: write the schema for the articles table.
 
 ## Previous matching Q-A exchanges (supplementary context)
@@ -207,8 +207,8 @@ Nothing is deleted or replaced automatically in either edition.
 
 | File | Description |
 |---|---|
-| `N3MemoryCore_v1.9.4_Free_JP.md` | Free edition (Japanese) |
-| `N3MemoryCore_v1.9.4_Free_EN.md` | Free edition (English) |
+| `N3MemoryCore_v1.9.5_Free_JP.md` | Free edition (Japanese) |
+| `N3MemoryCore_v1.9.5_Free_EN.md` | Free edition (English) |
 
 > 💡 **A note on annotations in the specification**
 > Throughout the specification file (Markdown), you'll find annotations describing the design intent behind each instruction — written to give you precise control over AI behavior. Before having Claude generate the code, take a moment to read through them. They contain more than just code: the logic behind how to work with AI effectively.
@@ -222,9 +222,9 @@ There are two ways to set it up. Method A, generating the code from the specific
 Let Antigravity generate the code from the specification:
 
 1. **Make a folder**: in File Explorer, create one empty folder (for example `C:\Users\<you>\n3mc-free-Antigravity`). The code is generated in this folder and stays in use after setup; do not delete or move it later.
-2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.9.4_Free_EN.md` into that folder (put nothing else in it).
+2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.9.5_Free_EN.md` into that folder (put nothing else in it).
 3. **Open Antigravity in that folder**: open Antigravity and open the folder from step 1 as your workspace. (In a terminal, change to that folder and run `agy`.)
-4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.4_Free_EN.md`."
+4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.5_Free_EN.md`."
 
 Antigravity shows the folder and asks you once to confirm it; then it writes the code, configures the hooks, and sets everything up. It stops instead if the folder holds other files, so that a project of yours is not overwritten.
 Setup takes roughly 15–30 minutes (varies by environment and model).
@@ -348,7 +348,7 @@ This code also turns on search settings that are **not in the specification**. T
 
 To get the specification's search, write `vector_min_cos` 0.85, `fts_stopwords` false and 0 for the other settings. A `config.json` written by an older version keeps its own `vector_min_cos`.
 
-The specification includes the CPU cross-encoder rerank (`rerank_enabled`), the judgement that keeps rows out of Top matches for a fact question no stored record answers (`evidence_gate_enabled`), and the setting that does not inject the same text twice (`pair_dedupe_enabled`). The rerank model is a download of about 150 MB the first time the server starts.
+The specification includes the setting that does not inject the same text twice (`pair_dedupe_enabled`).
 
 ### Backup and restore
 
