@@ -26,6 +26,15 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Specifications (EN / JP) and READMEs updated** to match actual Antigravity hook payloads (`PreInvocation` /
   `Stop`), `injectSteps` output, `hooks.json` paths, and `antigravity` labels.
 
+### Docs
+- Specifications (EN / JP): the restart request in §6 now goes at the very end of the completion report with nothing
+  following it; §7 now notes the memory system design facts (no automatic deletion/replacement/merging).
+- README (EN / JP): added comparison with note-based memory (Obsidian and similar); Requirements now list the
+  generation effort of Method A — about 9,000 lines of Python with the tests, which takes time and consumes a lot of
+  usage (tokens); the setup time is now "about 30 minutes to 1 hour" (a measured run took about 36 minutes); the
+  Requirements and "About this project" sections come right after the disclaimer, before "How It Works". No change
+  to the code.
+
 ## [1.9.4] - 2026-12-02
 
 ### Added (Antigravity Edition)
