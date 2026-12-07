@@ -25,6 +25,33 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`_ensure_behavior_md`), preventing false hand-edited notices.
 - **Specifications (EN / JP) and READMEs updated** to match actual Antigravity hook payloads (`PreInvocation` /
   `Stop`), `injectSteps` output, `hooks.json` paths, and `antigravity` labels.
+- **Sentence-level save refusal evaluation (`exclusion.is_save_refusal`)**: Japanese implementation-request
+  exclusion (`_JA_CODE_SUBJECT_RE`) is now scoped within the same clause (never crossing sentence boundaries,
+  commas, or line breaks), and independent explicit refusals (e.g. `このファイルの説明です。この会話は保存しないでください。`)
+  take priority while pure implementation requests remain saved.
+- **Turn-ID write failure isolation (`cmd_hook_submit` / `cmd_save_turn`)**: when `_write_turn_id` fails, the turn
+  is not finalized (`turn_key` is kept unchanged and `turn_pending` is retained), `Stop` never adopts a stale
+  `turn_id` file (it retries confirming `pending["turn_id"]`, or skips saving with a body-free notice if
+  unrecoverable), and next-turn rescue pairs replies with the unconfirmed `pending["turn_id"]`.
+- **Hybrid search & version-ordering tuning (`core/database.py`, `core/processor.py`, `DEFAULT_CONFIG`)**:
+  added English stopword filtering in FTS query construction, BM25 normalization floor (`bm25_norm_scale: 8.0`),
+  tuned `vector_min_cos` (`0.815`) with cross-script offset (`cross_lang_cos_delta: 0.015`), baseline margin check
+  (`vector_min_margin: 0.015`), combined vector+FTS pass (`hybrid_min_cos: 0.795`, `hybrid_min_bm25: 7.0`),
+  stricter FTS-only promotion (`fts_only_min_bm25: 12.0`, `fts_only_min_cos: 0.75`), and shorter-revision version
+  ordering (`version_sim_threshold: 0.92`, `version_min_chars: 40`).
+- **CPU-only fact evidence verification (`fact_evidence_gate_enabled`, specification §5 step 5b)**:
+  demotes related-only records that lack support for an unregistered fact's explicit identifier, expected value
+  shape, or subject–attribute pair from `## Top matches` to `## Possibly related (weak matches — may be unrelated)`
+  (and excludes them from supplementary Q-A exchanges) without extra models or CLI/hook schema changes.
+
+### Docs
+- Specifications (EN / JP): the restart request in §6 now goes at the very end of the completion report with nothing
+  following it; §7 now notes the memory system design facts (no automatic deletion/replacement/merging).
+- README (EN / JP): added comparison with note-based memory (Obsidian and similar); Requirements now list the
+  generation effort of Method A — about 9,000 lines of Python with the tests, which takes time and consumes a lot of
+  usage (tokens); the setup time is now "about 30 minutes to 1 hour" (a measured run took about 36 minutes); the
+  Requirements and "About this project" sections come right after the disclaimer, before "How It Works". No change
+  to the code.
 
 ## [1.9.4] - 2026-12-02
 
@@ -135,11 +162,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`--search` and `--buffer` take a value that starts with `-`.** `--search
   "--force"` ended with `expected one argument`; such a value is now passed as
   the option's value unless it is one of the options.
-- Search (code only, not in the spec): a question of 1 or 2 terms (`Lincoln`,
-  `Lemon Squeezy`) could never meet `kw_only_min_terms` 3, so a record that
-  holds those words was only a weak match; such a question now needs all of
-  its terms. The terms are counted without the role prefix and
-  `[code omitted]`, as in the full-text index.
+- **Search settings follow the specification defaults (`vector_min_cos: 0.85`, etc.).**
+  Extra non-spec search settings that existed in older upstream Free code are not present in this edition.
 - The specification no longer says that chunks dropped by the per-`turn_id`
   cap of 2 always appear in `pairs`: they appear only when their exchange is
   selected for `pairs` and fits within `pair_max_chars`; otherwise the
@@ -182,32 +206,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - A row that collapses identical content now takes every value except its ranking values from the newest
   record (before, only id, timestamp, turn_id, agent_name, session_id and rowid were moved).
-- **Search improvements on by default (code only, not in the spec).** The
-  code was generated again from the specification, which dropped the search
-  settings of 1.9.1; they are back, with one more:
-  - `vector_min_cos` 0.82 (spec 0.85)
-  - `fts_stopwords` (true): English function words (`the`, `is`, `of`, ...)
-    are not keyword terms
-  - `kw_only_min_terms` (3): a record found only by the keywords needs 3
-    question terms to be a Top match
-  - `top_matches_max` (5): at most 5 Top matches
-  - `cross_lang_min_cos` (0.80): the closest record in the other script
-    (Japanese / English) can be a Top match
-  - new: `semantic_rescue_min_cos` (0.80) and `semantic_rescue_margin` (0.02):
-    the closest exchange is a Top match below `vector_min_cos` when it is at
-    least 0.80 and ahead of every other exchange by 0.02
-  - new: `top_matches_session_max` (2): at most 2 Top matches from the current
-    session, whose records are already in Claude's context; the other slots go
-    to other sessions, and slots they leave free go back to the current session
-    (a search without a session is not capped)
-
-  A `config.json` written before keeps its own `vector_min_cos`; missing keys
-  are added with their defaults. `vector_min_cos` 0.85, `fts_stopwords` false
-  and 0 for the other settings restore the spec's search. On the project's
-  test set (65 questions): right record first 32 → 39 of 50, within the first
-  3: 38 → 45, cross-language within the first 3: 0 → 7 of 10, unanswerable
-  questions with an unrelated record: 9 → 2 of 15. Code generated from the
-  specification does not have these settings.
+- **Search settings follow the specification (`N3MemoryCore_v1.9.5_Free_EN.md`, §3 `config.json`).**
+  Default values are `vector_min_cos` 0.85, `min_score` 0.2, `relative_min_score_ratio` 0.6,
+  `search_result_limit` 20, `min_results` 3, `pair_top_n` 3, `pair_max_chars` 3000,
+  `pair_dedupe_enabled` true, and `weak_related_bonus` 0.025. Non-spec search overrides are not enabled.
 - **Weak matches of the same story come first (specification §5, step 7).**
   New setting `weak_related_bonus` (0.025; `0` turns it off). When the weak
   matches fill up to `min_results`, words that two or more distinct exchanges
@@ -297,15 +299,8 @@ README shown on PyPI.
 - The code and tests were generated again from the v1.9.1 spec; the tests now
   follow the layout of spec §7 (12 files).
 
-### Changed (2026-11-22, not in the spec)
-- **Search settings on by default**: `vector_min_cos` 0.82 (spec 0.85), and the
-  new `fts_stopwords` (true), `kw_only_min_terms` (3), `top_matches_max` (5) and
-  `cross_lang_min_cos` (0.80). See README "Search settings on by default". A
-  `config.json` written before keeps its `vector_min_cos`; the new keys are
-  added with their defaults. Writing the spec values restores the spec's search.
-  On the project's test set: right record first 31 → 38 of 50 questions,
-  unanswerable questions with an unrelated record 9 → 2 of 15; same-language
-  right record within the first 3: 39 → 37 of 40.
+### Changed (2026-11-22)
+- Search settings remain aligned with the specification (`vector_min_cos` 0.85).
 
 ### Changed in the spec (2026-11-22)
 - Python itself is installed by the user (Claude Code sees it only after the

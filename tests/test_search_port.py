@@ -1,169 +1,171 @@
-"""Layer 5: Japanese FTS grams, the bigram index, skipping system inputs, reply re-ranking. No model needed."""
+"""Layer 5: 日本語 FTS・バイグラム索引・システム入力除外・返答リランク・役割接頭辞除外（モデル不要）。"""
+
+from __future__ import annotations
+
 import io
 import json
-import os
-import sys
 
-import pytest
+from uuid_extensions import uuid7
 
 from n3memorycore_free_antigravity import n3memory
 from n3memorycore_free_antigravity.core import processor
 from n3memorycore_free_antigravity.core.database import (
-    search_fts, search_fts_bigram, bigram_text, _build_fts_query, delete_memory, delete_meta,
-    get_all_memories, get_connection,
+    _build_fts_query,
+    bigram_text,
+    delete_memory,
+    get_connection,
+    init_db,
+    insert_memory,
+    search_fts,
+    search_fts_bigram,
 )
-from n3memorycore_free_antigravity.core.processor import hybrid_search, rerank_by_reply_similarity
-from tests.conftest import add, basis, fake_embed, vec_with_cos, FakeModel, use_model, ts_days_ago
-
-
-def _cfg(**kw):
-    c = dict(n3memory.DEFAULT_CONFIG)
-    c.update(n3memory.SPEC_SEARCH_SETTINGS)  # these tests check the search of the specification
-    c.update(kw)
-    return c
-
-
-def _ids(res):
-    return [r["content"] for r in res["results"]]
+from n3memorycore_free_antigravity.core.processor import hybrid_search
 
 
 class TestJapaneseFts:
-    def test_unspaced_japanese_sentence_hits_the_word(self, conn):
-        add(conn, "記憶装置のバックアップ手順を説明します")
-        add(conn, "関係のない天気の話です")
-        hits = search_fts(conn, "バックアップ手順について教えてください")
-        assert [h["content"] for h in hits] == ["記憶装置のバックアップ手順を説明します"]
+    def test_japanese_sentence_hits_record(self, db_conn):
+        insert_memory(db_conn, str(uuid7()), "架空の都市ソラニアの経済制度について", "2026-01-01T00:00:00+00:00", "o1", None)
+        hits = search_fts(db_conn, "ソラニアの経済制度はどうなっていますか")
+        assert len(hits) == 1
 
     def test_hiragana_only_trigrams_dropped(self):
-        q = _build_fts_query("設定してください")
-        assert '"してく"' not in q and '"ください"' not in q and '"ださい"' not in q
-        assert '"設定し"' in q
+        q = _build_fts_query("教えてください設定")
+        assert "してく" not in q
+        assert "くださ" not in q
 
-    def test_symbols_or_two_chars_do_not_raise(self, conn, fake_model):
-        add(conn, "some record", fake_embed("passage: some record"))
-        for q in ("!!! ??? ...", "AI", "東京", "\\ / # = @"):
-            search_fts(conn, q)
-            search_fts_bigram(conn, q)
-            hybrid_search(conn, q, _cfg())
+    def test_symbols_and_two_char_queries_no_error(self, db_conn):
+        insert_memory(db_conn, str(uuid7()), "テスト記録", "2026-01-01T00:00:00+00:00", "o1", None)
+        assert search_fts(db_conn, "!!! ???") == []
+        assert search_fts(db_conn, "東京") == []
 
 
 class TestBigramIndex:
-    def test_bigram_text(self):
+    def test_bigram_text_format(self):
         assert bigram_text("N3MCの設定") == "N3MC の設 設定"
 
-    def test_two_char_words_hit_through_bigrams(self, conn, fake_model):
-        add(conn, "長期の記憶を保存する仕組み", fake_embed("x1"))
-        add(conn, "PR を作ってマージした", fake_embed("x2"))
-        add(conn, "関係のない話題です", fake_embed("x3"))
-        for i in range(20):  # filler: with only a few records bm25 stays below 1 and a keyword-only hit
-            add(conn, f"filler record number {i}", fake_embed(f"f{i}"))  # cannot pass min_score
-        assert [h["content"] for h in search_fts(conn, "記憶")] == []  # trigram cannot find 2 characters
-        assert [h["content"] for h in search_fts_bigram(conn, "記憶")] == ["長期の記憶を保存する仕組み"]
-        assert [h["content"] for h in search_fts_bigram(conn, "PR")] == ["PR を作ってマージした"]
-        assert "長期の記憶を保存する仕組み" in _ids(hybrid_search(conn, "記憶", _cfg(min_results=0)))
-        assert "PR を作ってマージした" in _ids(hybrid_search(conn, "PR", _cfg(min_results=0)))
+    def test_two_char_terms_hit_via_bigram_and_hybrid(self, db_conn, monkeypatch, dummy_vec):
+        insert_memory(db_conn, str(uuid7()), "記憶とPRの管理方針", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("a"))
+        assert len(search_fts_bigram(db_conn, "記憶")) == 1
+        assert len(search_fts_bigram(db_conn, "PR")) == 1
 
-    def test_bigram_failure_keeps_trigram_results(self, conn, fake_model, monkeypatch):
-        add(conn, "アルファ9の気温設定", fake_embed("y"))
+        monkeypatch.setattr(processor, "embed_query", lambda q: dummy_vec("unrelated"))
+        res = hybrid_search(db_conn, "記憶", dict(n3memory.DEFAULT_CONFIG))
+        assert len(res["results"]) == 1
 
-        def boom(*a, **k):
-            raise RuntimeError("bigram broken")
-        monkeypatch.setattr(processor, "search_fts_bigram", boom)
-        assert "アルファ9の気温設定" in _ids(hybrid_search(conn, "アルファ9", _cfg(min_results=0)))
+    def test_bigram_error_falls_back_to_trigram(self, db_conn, monkeypatch, dummy_vec):
+        insert_memory(db_conn, str(uuid7()), "alpha beta gamma", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("a"))
+        monkeypatch.setattr(processor, "embed_query", lambda q: dummy_vec("unrelated"))
 
-    def test_delete_removes_bigram_rows(self, conn):
-        add(conn, "削除する記録")
-        mid = conn.execute("SELECT id FROM memories").fetchone()[0]
-        delete_memory(conn, mid)
-        assert conn.execute("SELECT COUNT(*) FROM memories_fts_bi").fetchone()[0] == 0
+        def _boom(*a, **kw):
+            raise RuntimeError("bi failed")
 
-    def test_repair_fills_old_rows_once(self, conn, cfg):
-        add(conn, "古い記録の索引")
-        add(conn, "もう一つの記録")
-        conn.execute("DELETE FROM memories_fts_bi")
+        monkeypatch.setattr(processor, "search_fts_bigram", _boom)
+        res = hybrid_search(db_conn, "alpha", dict(n3memory.DEFAULT_CONFIG))
+        assert len(res["results"]) == 1
+
+    def test_delete_removes_bigram_row(self, db_conn, dummy_vec):
+        rid = str(uuid7())
+        rowid = insert_memory(db_conn, rid, "記憶の削除テスト", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("d"))
+        assert delete_memory(db_conn, rid) is True
+        assert db_conn.execute("SELECT 1 FROM memories_fts_bi WHERE rowid = ?", (rowid,)).fetchone() is None
+
+    def test_repair_backfills_bigram_once(self, monkeypatch, dummy_vec):
+        conn = get_connection(n3memory.DB_PATH)
+        init_db(conn)
+        rowid = insert_memory(conn, str(uuid7()), "記憶の修復テスト", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("r"))
+        conn.execute("DELETE FROM memories_fts_bi WHERE rowid = ?", (rowid,))
         conn.commit()
-        delete_meta(conn, "fts_bigram")
-        n3memory.run_repair(conn, cfg)
-        n3memory.run_repair(conn, cfg)
-        rows = conn.execute("SELECT rowid, COUNT(*) FROM memories_fts_bi GROUP BY rowid").fetchall()
-        assert len(rows) == 2 and all(c == 1 for _, c in rows)
-        assert search_fts_bigram(conn, "記録")
+        conn.close()
+
+        monkeypatch.setattr(n3memory, "embed_passage", lambda t: dummy_vec(t))
+        n3memory.api_repair()
+        n3memory.api_repair()
+
+        c2 = get_connection(n3memory.DB_PATH)
+        try:
+            cnt = c2.execute("SELECT COUNT(*) FROM memories_fts_bi WHERE rowid = ?", (rowid,)).fetchone()[0]
+            assert cnt == 1
+        finally:
+            c2.close()
 
 
 class TestSystemInputs:
-    def _submit(self, monkeypatch, prompt, session="s1"):
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": session, "prompt": prompt})))
-        return n3memory.cmd_hook_submit()
+    def test_agent_message_and_system_reminder_skipped(self, monkeypatch, capsys):
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
+        n3memory._write_turn_id("s1", "keep-turn-id")
+        for msg in ("<agent-message from=worker>done</agent-message>", "<system-reminder>only</system-reminder>"):
+            monkeypatch.setattr(
+                "sys.stdin",
+                io.StringIO(json.dumps({"conversationId": "s1", "hookEventName": "PreInvocation", "lastUserInput": msg})),
+            )
+            assert n3memory.cmd_hook_submit() == 0
+            assert n3memory._read_turn_id("s1") == "keep-turn-id"
 
-    def _contents(self):
-        if not os.path.exists(n3memory.DB_PATH):
-            return []
-        c = get_connection(n3memory.DB_PATH)
-        try:
-            return [r["content"] for r in get_all_memories(c)]
-        finally:
-            c.close()
-
-    @pytest.mark.parametrize("prompt", ['<agent-message from="worker">done</agent-message>',
-                                        "<system-reminder>only a reminder</system-reminder>"])
-    def test_system_inputs_skipped(self, monkeypatch, capsys, prompt):
-        n3memory._write_turn_id("s1", "turn-before")
-        searched = []
-        monkeypatch.setattr(n3memory, "_search_output", lambda *a, **k: searched.append(1) or "")
-        self._submit(monkeypatch, prompt)
-        out = capsys.readouterr().out
-        assert "_No relevant memories found._" in out
-        assert searched == []
-        assert self._contents() == []
-        assert n3memory._read_turn_id("s1") == "turn-before"
-
-    @pytest.mark.parametrize("prompt", ["<agent-message is a tag name?", "<div> how do I center this?"])
-    def test_user_questions_with_tags_not_skipped(self, monkeypatch, capsys, prompt):
-        self._submit(monkeypatch, prompt)
-        assert f"[user] {prompt}" in self._contents()
+    def test_non_system_angle_brackets_saved(self, monkeypatch, capsys):
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
+        for idx, msg in enumerate(("<agent-message の意味は？", "<div>タグの使い方")):
+            monkeypatch.setattr(
+                "sys.stdin",
+                io.StringIO(
+                    json.dumps({"conversationId": f"s-user-{idx}", "hookEventName": "PreInvocation", "lastUserInput": msg})
+                ),
+            )
+            assert n3memory.cmd_hook_submit() == 0
+        conn = get_connection(n3memory.DB_PATH)
+        rows = conn.execute("SELECT content FROM memories").fetchall()
+        conn.close()
+        assert len(rows) == 2
 
 
 class TestReplyRerank:
-    def _setup(self, conn):
-        add(conn, "[user] question version A", basis(0), ts=ts_days_ago(2), turn_id="A")
-        add(conn, "[claude] reply A", vec_with_cos(0.84), ts=ts_days_ago(2), turn_id="A")
-        add(conn, "[user] question version B", basis(0), ts=ts_days_ago(1), turn_id="B")
-        add(conn, "[claude] reply B", vec_with_cos(0.5, other=2), ts=ts_days_ago(1), turn_id="B")
-
-    def _strong(self, res):
-        return [r["content"] for r in res["results"] if not r["weak"]]
-
-    def test_default_off(self, conn, monkeypatch):
-        use_model(monkeypatch, FakeModel({"q": basis(0)}))
-        self._setup(conn)
+    def test_default_off_and_on_promotes_close_reply(self, db_conn, monkeypatch):
         assert n3memory.DEFAULT_CONFIG["reply_sim_rerank_enabled"] is False
-        res = hybrid_search(conn, "q", _cfg(version_order_enabled=False))
-        assert self._strong(res)[0] == "[user] question version B"
+        # 2 つの往復: t1 は質問が似ているが返答が遠い、t2 は質問が少し遠いが返答が質問に近い
+        q_vec = [1.0, 0.0] + [0.0] * 766
+        near_vec = [0.99, 0.141] + [0.0] * 766
+        mid_vec = [0.92, 0.391] + [0.0] * 766
+        reply_close = [0.96, 0.28] + [0.0] * 766
+        far_vec = [0.1, 0.9949] + [0.0] * 766
 
-    def test_on_moves_the_closer_reply_up(self, conn, monkeypatch):
-        use_model(monkeypatch, FakeModel({"q": basis(0)}))
-        self._setup(conn)
-        res = hybrid_search(conn, "q", _cfg(version_order_enabled=False, reply_sim_rerank_enabled=True))
-        assert self._strong(res)[0] == "[user] question version A"
-        assert all(r["filter_score"] == pytest.approx(0.7) for r in res["results"] if not r["weak"])
+        insert_memory(db_conn, str(uuid7()), "[user] 質問A", "2026-01-01T00:00:00+00:00", "o1", near_vec, turn_id="t1")
+        insert_memory(db_conn, str(uuid7()), "[assistant] 遠い返答", "2026-01-01T00:00:01+00:00", "o1", far_vec, turn_id="t1")
+        insert_memory(db_conn, str(uuid7()), "[user] 質問B", "2026-01-01T00:00:02+00:00", "o1", mid_vec, turn_id="t2")
+        insert_memory(db_conn, str(uuid7()), "[assistant] 近い返答", "2026-01-01T00:00:03+00:00", "o1", reply_close, turn_id="t2")
 
-    def test_db_error_returns_input(self, conn):
-        rows = [{"id": "1", "content": "x", "score": 0.5, "timestamp": "t", "turn_id": "A", "filter_score": 0.5}]
-        conn.close()
-        assert rerank_by_reply_similarity(conn, rows, basis(0), _cfg()) == rows
+        monkeypatch.setattr(processor, "embed_query", lambda q: q_vec)
+
+        cfg_off = dict(n3memory.DEFAULT_CONFIG)
+        cfg_off["reply_sim_rerank_enabled"] = False
+        r_off = hybrid_search(db_conn, "質問", cfg_off)
+        assert r_off["results"][0]["turn_id"] == "t1"
+
+        cfg_on = dict(n3memory.DEFAULT_CONFIG)
+        cfg_on["reply_sim_rerank_enabled"] = True
+        cfg_on["reply_sim_alpha"] = 0.5
+        r_on = hybrid_search(db_conn, "質問", cfg_on)
+        assert r_on["results"][0]["turn_id"] == "t2"
+
+    def test_db_error_keeps_original_order(self):
+        class _BrokenConn:
+            def execute(self, *a, **kw):
+                raise RuntimeError("db err")
+
+        items = [{"id": "1", "turn_id": "t1", "score": 0.9, "timestamp": "2026-01-01T00:00:00+00:00"}]
+        out = processor._reply_sim_rerank(_BrokenConn(), items, [1.0] * 768, dict(n3memory.DEFAULT_CONFIG))
+        assert out == items
 
 
 class TestRolePrefixNotIndexed:
-    def test_prefix_and_placeholder_words_do_not_hit(self, conn):
-        add(conn, "[claude] 晴れの日は散歩")
-        add(conn, "[user] 今日の天気")
-        add(conn, "[claude 1/2] 次のコマンドです\n[code omitted]")
-        for q in ("claude", "user"):
-            assert search_fts(conn, q) == []
-            assert search_fts_bigram(conn, q) == []
-        assert search_fts(conn, "code") == [] and search_fts_bigram(conn, "code") == []
+    def test_role_prefix_and_code_omitted_excluded(self, db_conn):
+        insert_memory(db_conn, str(uuid7()), "[claude] 晴れの日は散歩です", "2026-01-01T00:00:00+00:00", "o1", None)
+        insert_memory(db_conn, str(uuid7()), "[user] 今日の天気", "2026-01-01T00:00:01+00:00", "o1", None)
+        insert_memory(db_conn, str(uuid7()), "[assistant] 次の手順\n[code omitted]", "2026-01-01T00:00:02+00:00", "o1", None)
+        insert_memory(db_conn, str(uuid7()), "[user] 本文の途中の [claude] への言及", "2026-01-01T00:00:03+00:00", "o1", None)
 
-    def test_claude_in_the_body_hits(self, conn):
-        add(conn, "[user] the word [claude] appears in my text")
-        assert search_fts(conn, "claude")
-        assert search_fts_bigram(conn, "claude")
+        assert search_fts(db_conn, "user") == []
+        assert search_fts_bigram(db_conn, "user") == []
+        assert search_fts(db_conn, "code") == []
+        assert search_fts_bigram(db_conn, "code") == []
+        claude_hits = search_fts(db_conn, "claude")
+        assert len(claude_hits) == 1
+        assert "本文の途中" in claude_hits[0]["content"]

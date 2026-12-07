@@ -1,208 +1,122 @@
-"""Shared fixtures: an isolated data folder and home, dummy vectors, and no real server."""
-import io
-import json
+"""共通 pytest フィクスチャ（実データの完全隔離・HF_HOME 固定・決定論的ダミーベクトル）。"""
+
+from __future__ import annotations
+
 import math
 import os
-import random
-import sys
 import zlib
-from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import List
 
 import pytest
 
-from n3memorycore_free_antigravity.core.database import get_connection, init_db
-from n3memorycore_free_antigravity.core.processor import get_model  # noqa: F401  (standard import of the suite)
-from n3memorycore_free_antigravity.core import database, processor
-from n3memorycore_free_antigravity import n3memory, n3mc_hook, n3mc_stop_hook, exclusion
+from n3memorycore_free_antigravity import n3mc_hook, n3mc_stop_hook, n3memory, paths
+from n3memorycore_free_antigravity.core import processor
+from n3memorycore_free_antigravity.core.database import EMBED_DIM, get_connection, init_db
+from n3memorycore_free_antigravity.core.processor import get_model
 
-# The real HTTP helpers, kept before the autouse fixture replaces them (for tests with local fake servers).
-REAL_HTTP = {"_get": n3memory._get, "_post": n3memory._post, "_request_shutdown": n3memory._request_shutdown}
-REAL_HF_HOME =os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
-MODEL_NAME = "intfloat/multilingual-e5-base"
-TEST_PORT = 18690
-DIM = 768
+# HOME 差し替え前に本物の HF キャッシュ位置を確定しておく（§7）
+_REAL_HF_HOME = os.environ.get("HF_HOME") or os.path.join(
+    os.path.expanduser("~"), ".cache", "huggingface"
+)
 
 
-# ---------------------------------------------------------------------------
-# Dummy vectors
-# ---------------------------------------------------------------------------
-
-def _normalize(v):
-    n = math.sqrt(sum(x * x for x in v)) or 1.0
-    return [x / n for x in v]
-
-
-def fake_embed(text, dim=DIM):
-    """A deterministic unit vector made from zlib.crc32 of the text."""
-    rnd = random.Random(zlib.crc32(text.encode("utf-8")))
-    return _normalize([rnd.uniform(-1, 1) for _ in range(dim)])
-
-
-def basis(i, dim=DIM):
-    v = [0.0] * dim
-    v[i] = 1.0
-    return v
-
-
-def vec_with_cos(cos, dim=DIM, base=0, other=1):
-    """A unit vector whose cosine to basis(base) is `cos`."""
-    v = [0.0] * dim
-    v[base] = cos
-    v[other] = math.sqrt(max(0.0, 1.0 - cos * cos))
-    return v
-
-
-class FakeModel:
-    """encode() like SentenceTransformer: fixed vectors for known texts, crc32 vectors otherwise."""
-
-    def __init__(self, mapping=None, dim=DIM, delay=0.0):
-        self.mapping = dict(mapping or {})
-        self.dim = dim
-        self.delay = delay
-        self.calls = []
-
-    def encode(self, text, normalize_embeddings=True):
-        self.calls.append(text)
-        if self.delay:
-            import time
-            time.sleep(self.delay)
-        for prefix in ("passage: ", "query: "):
-            if text.startswith(prefix) and text[len(prefix):] in self.mapping:
-                return list(self.mapping[text[len(prefix):]])
-        if text in self.mapping:
-            return list(self.mapping[text])
-        return fake_embed(text, self.dim)
-
-
-def use_model(monkeypatch, model):
-    monkeypatch.setattr(processor, "_model", model)
-    monkeypatch.setattr(processor, "_model_name", processor._configured_model)
-    monkeypatch.setattr(processor, "_load_model", lambda name: model)
-    return model
-
-
-# ---------------------------------------------------------------------------
-# Isolation (autouse)
-# ---------------------------------------------------------------------------
-
-class NoServer(Exception):
-    pass
-
-
-def _no_http(*a, **k):
-    import urllib.error
-    raise urllib.error.URLError("no server in tests")
-
-
-def _no_spawn(*a, **k):
-    raise OSError("process creation is disabled in tests")
-
-
-def _no_model(name):
-    raise RuntimeError("the embedding model is not loaded in this test")
+def make_dummy_vector(text: str, dim: int = EMBED_DIM) -> List[float]:
+    """テキストから決定論的な L2 正規化済みダミーベクトルを作る。"""
+    seed = zlib.crc32((text or "").encode("utf-8", errors="replace")) & 0xFFFFFFFF
+    vals: List[float] = []
+    state = seed or 1
+    for _ in range(dim):
+        state = (1103515245 * state + 12345) & 0x7FFFFFFF
+        vals.append((state / 0x7FFFFFFF) * 2.0 - 1.0)
+    norm = math.sqrt(sum(v * v for v in vals)) or 1.0
+    return [v / norm for v in vals]
 
 
 @pytest.fixture(autouse=True)
-def isolate(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    data = tmp_path / "n3mc"
-    mem = data / ".memory"
-    mem.mkdir(parents=True)
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("N3MC_HOOKS_CONFIG_PATH", str(home / ".gemini" / "config" / "hooks.json"))
-    monkeypatch.setattr(n3memory, "HOOKS_CONFIG_FILE", str(home / ".gemini" / "config" / "hooks.json"), raising=False)
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("HF_HOME", REAL_HF_HOME)
-    monkeypatch.setenv("N3MC_FREE_ANTIGRAVITY_HOME", str(data))
-    for var in ("CLAUDE_PROJECT_DIR", "N3MC_SESSION_ID", "N3MC_EMBED_MODEL"):
-        monkeypatch.delenv(var, raising=False)
-    j = lambda name: str(mem / name)  # noqa: E731
-    for attr, value in {
-        "HOME_DIR": str(data), "MEMORY_DIR": str(mem), "DB_PATH": j("n3memory.db"), "PID_FILE": j("n3mc.pid"),
-        "AUDIT_LOG": j("audit.log"), "NOTICES_FILE": j("notices.json"), "CONFIG_FILE": str(data / "config.json"),
-        "TURN_ID_FILE": j("turn_id.txt"), "SERVER_LOG": j("server.log"),
-        "SERVER_START_FAILED": j("server_start_failed"),
-        "CONTEXT_FILE": j("memory_context.md"),
-        "CONTEXT_RETIRED_MARKER": j(".memory_context_retired"),
-    }.items():
-        monkeypatch.setattr(n3memory, attr, value)
-    monkeypatch.setattr(exclusion, "MEMORY_DIR", str(mem))
-    monkeypatch.setattr(exclusion, "TURN_ID_FILE", j("turn_id.txt"))
-    monkeypatch.setattr(n3mc_hook, "AUDIT_LOG", j("audit.log"))
-    monkeypatch.setattr(n3mc_stop_hook, "AUDIT_LOG", j("audit.log"))
-    monkeypatch.setattr(n3memory, "_request_shutdown", lambda port=None: False)
-    monkeypatch.setattr(n3memory, "_post", _no_http)
-    monkeypatch.setattr(n3memory, "_get", _no_http)
-    monkeypatch.setattr(n3memory, "_spawn", _no_spawn)
-    monkeypatch.setattr(n3memory, "_sleep", lambda s: None)
-    for attr, value in {"_CFG": None, "_CONFIG_RAW": None, "_FOREIGN_SERVER_ROOT": None,
-                        "_NO_SERVER_REASON": None, "_QUICK_CHECK_DONE": False}.items():
-        monkeypatch.setattr(n3memory, attr, value)
-    monkeypatch.setattr(n3memory, "_SERVER_STATE", {"cfg": None, "code_version": None, "port": None,
-                                                     "session_id": "server-session", "uvicorn": None})
-    monkeypatch.setattr(processor, "_model", None)
-    monkeypatch.setattr(processor, "_model_name", None)
-    monkeypatch.setattr(processor, "_model_failed_at", None)
-    monkeypatch.setattr(processor, "_configured_model", MODEL_NAME)
-    monkeypatch.setattr(processor, "_load_model", _no_model)
-    (data / "config.json").write_text(json.dumps({"server_port": TEST_PORT}), encoding="utf-8")
-    yield {"home": home, "data": data, "mem": mem, "tmp": tmp_path}
+def _isolate_n3mc_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """すべてのテストで実データ・実サーバー・実 hooks.json に一切触れないよう隔離する。"""
+    fake_user_home = tmp_path / "user_home"
+    fake_user_home.mkdir(parents=True, exist_ok=True)
+    fake_n3mc_home = tmp_path / "n3mc_home"
+    fake_mem_dir = fake_n3mc_home / ".memory"
+    fake_mem_dir.mkdir(parents=True, exist_ok=True)
+    fake_hooks = fake_user_home / ".gemini" / "config" / "hooks.json"
+
+    # HF_HOME は本物のキャッシュを維持して再ダウンロードを防ぐ
+    monkeypatch.setenv("HF_HOME", _REAL_HF_HOME)
+    monkeypatch.setenv("HOME", str(fake_user_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_user_home))
+    monkeypatch.setenv("N3MC_FREE_ANTIGRAVITY_HOME", str(fake_n3mc_home))
+    monkeypatch.setenv("N3MC_HOOKS_CONFIG_PATH", str(fake_hooks))
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.delenv("N3MC_SESSION_ID", raising=False)
+
+    # paths / n3memory / フックモジュールのパス定数をすべて差し替え
+    mapping = {
+        "HOME_DIR": str(fake_n3mc_home),
+        "MEMORY_DIR": str(fake_mem_dir),
+        "DB_PATH": str(fake_mem_dir / "n3memory.db"),
+        "PID_FILE": str(fake_mem_dir / "n3mc.pid"),
+        "AUDIT_LOG": str(fake_mem_dir / "audit.log"),
+        "CONFIG_FILE": str(fake_n3mc_home / "config.json"),
+        "NOTICES_FILE": str(fake_mem_dir / "notices.json"),
+        "SERVER_LOG": str(fake_mem_dir / "server.log"),
+        "SERVER_START_FAILED": str(fake_mem_dir / "server_start_failed"),
+        "TURN_ID_FILE": str(fake_mem_dir / "turn_id.txt"),
+        "CONTEXT_FILE": str(fake_mem_dir / "memory_context.md"),
+        "HOOKS_CONFIG_PATH": str(fake_hooks),
+    }
+    for attr, val in mapping.items():
+        if hasattr(paths, attr):
+            monkeypatch.setattr(paths, attr, val)
+        if hasattr(n3memory, attr):
+            monkeypatch.setattr(n3memory, attr, val)
+
+    monkeypatch.setattr(n3mc_hook, "AUDIT_LOG", mapping["AUDIT_LOG"])
+    monkeypatch.setattr(n3mc_hook, "MEMORY_DIR", mapping["MEMORY_DIR"])
+    monkeypatch.setattr(n3mc_hook, "TURN_ID_FILE", mapping["TURN_ID_FILE"])
+    monkeypatch.setattr(n3mc_stop_hook, "AUDIT_LOG", mapping["AUDIT_LOG"])
+    monkeypatch.setattr(n3mc_stop_hook, "MEMORY_DIR", mapping["MEMORY_DIR"])
+    monkeypatch.setattr(n3mc_stop_hook, "TURN_ID_FILE", mapping["TURN_ID_FILE"])
+
+    # モジュール状態をリセット
+    monkeypatch.setattr(n3memory, "_FOREIGN_SERVER_ROOT", None)
+    monkeypatch.setattr(n3memory, "_QUICK_CHECK_DONE", False)
+    monkeypatch.setattr(n3memory, "_SERVER_CONFIG", dict(n3memory.DEFAULT_CONFIG))
+    monkeypatch.setattr(n3memory, "_SERVER_LISTENING_PORT", n3memory.DEFAULT_CONFIG["server_port"])
+    monkeypatch.setattr(n3memory, "_ALLOW_TESTSERVER_HOST", False)
+    monkeypatch.setattr(processor, "_configured_model_name", processor.DEFAULT_EMBED_MODEL)
+    monkeypatch.setattr(processor, "_loaded_model", processor._loaded_model)
+    monkeypatch.setattr(processor, "_loaded_model_name", processor._loaded_model_name)
+    monkeypatch.setattr(processor, "_last_load_failure_ts", None)
+    monkeypatch.setattr(processor, "_last_load_error", None)
+
+    # 本物のサーバー（18527 等）へ HTTP / shutdown を送らないよう既定で遮断
+    def _blocked_http(*args, **kwargs):
+        raise ConnectionRefusedError("blocked real HTTP in test")
+
+    monkeypatch.setattr(n3memory, "_get", _blocked_http)
+    monkeypatch.setattr(n3memory, "_post", _blocked_http)
+    monkeypatch.setattr(n3memory, "_request_shutdown", lambda port, root: False)
+
+    yield tmp_path
 
 
 @pytest.fixture
-def paths(isolate):
-    return isolate
+def db_conn(tmp_path: Path):
+    db_file = str(tmp_path / "isolated.db")
+    conn = get_connection(db_file)
+    init_db(conn)
+    yield conn
+    conn.close()
 
 
 @pytest.fixture
-def fake_model(monkeypatch):
-    return use_model(monkeypatch, FakeModel())
-
-
-@pytest.fixture
-def conn(isolate):
-    c = get_connection(n3memory.DB_PATH)
-    init_db(c)
-    yield c
-    c.close()
-
-
-@pytest.fixture
-def cfg(isolate):
-    return n3memory._load_config()
-
-
-def ts_days_ago(days):
-    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="microseconds")
-
-
-_counter = [0]
-
-
-def add(conn, content, vec=None, ts=None, session_id=None, turn_id=None, agent_name="claude-code"):
-    """Insert one record and return its rowid."""
-    _counter[0] += 1
-    rid = f"0190000{_counter[0]:09d}"
-    return database.insert_memory(conn, rid, content, ts or ts_days_ago(0), "owner", local_id="local",
-                                  agent_name=agent_name, session_id=session_id, embedding=vec, turn_id=turn_id)
-
-
-def run_cli(monkeypatch, capsys, func, stdin_text=None, *args):
-    """Run an n3memory command function in-process with the given stdin; return (rc, out, err)."""
-    if stdin_text is not None:
-        monkeypatch.setattr(sys, "stdin", io.StringIO(stdin_text))
-    rc = func(*args)
-    out, err = capsys.readouterr()
-    return rc, out, err
+def dummy_vec():
+    return make_dummy_vector
 
 
 @pytest.fixture(scope="session")
-def real_model():
-    from sentence_transformers import SentenceTransformer
-    try:
-        from huggingface_hub import snapshot_download
-        local_path = snapshot_download(MODEL_NAME, local_files_only=True)
-        return SentenceTransformer(local_path)
-    except Exception:
-        return SentenceTransformer(MODEL_NAME)
+def loaded_model():
+    return get_model()

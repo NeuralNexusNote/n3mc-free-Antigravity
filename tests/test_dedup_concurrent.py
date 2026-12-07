@@ -1,49 +1,81 @@
-"""Layer 1: the same text of the same turn saved twice at the same time. No model needed."""
+"""Layer 1: 同時保存の重複排除テスト（モデル不要）。"""
+
+from __future__ import annotations
+
 import threading
 
+from uuid_extensions import uuid7
+
 from n3memorycore_free_antigravity import n3memory
-from n3memorycore_free_antigravity.core.database import count_memories, insert_memory_once, get_connection, init_db
-from tests.conftest import fake_embed
+from n3memorycore_free_antigravity.core.database import (
+    count_memories,
+    get_connection,
+    init_db,
+    insert_memory_once,
+)
 
 
 class TestDedupConcurrent:
-    def test_concurrent_same_turn_saved_once(self, monkeypatch, cfg, conn):
-        barrier = threading.Barrier(2, timeout=10)
+    def test_concurrent_same_turn_saved_once(self, monkeypatch, dummy_vec):
+        conn = get_connection(n3memory.DB_PATH)
+        init_db(conn)
+        conn.close()
 
-        def slow_embed(content, name=None):
-            barrier.wait()  # both requests have passed the first duplicate check
-            return fake_embed(content)
-        monkeypatch.setattr(n3memory, "embed_passage", slow_embed)
+        monkeypatch.setattr(n3memory, "embed_passage", lambda text: dummy_vec(text))
+        barrier = threading.Barrier(2)
         results = []
 
-        def call():
-            req = n3memory.BufferRequest(content="[user] the same question", turn_id="turn-1")
-            results.append(n3memory.api_buffer(req))
-        threads = [threading.Thread(target=call) for _ in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        def _worker():
+            barrier.wait()
+            res = n3memory.api_buffer(
+                n3memory.BufferRequest(content="same turn text", turn_id="turn-race-1")
+            )
+            results.append(res)
+
+        t1 = threading.Thread(target=_worker)
+        t2 = threading.Thread(target=_worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
         statuses = sorted(r["status"] for r in results)
         assert statuses == ["ok", "skipped"]
-        assert [r.get("reason") for r in results if r["status"] == "skipped"] == ["exact_duplicate"]
-        c = get_connection(n3memory.DB_PATH)
-        assert count_memories(c) == 1
-        c.close()
+        skipped = [r for r in results if r["status"] == "skipped"][0]
+        assert skipped["reason"] == "exact_duplicate"
 
-    def test_same_text_other_turn_still_saved(self, monkeypatch, cfg):
-        monkeypatch.setattr(n3memory, "embed_passage", lambda content, name=None: fake_embed(content))
-        a = n3memory.api_buffer(n3memory.BufferRequest(content="[user] yes", turn_id="t1"))
-        b = n3memory.api_buffer(n3memory.BufferRequest(content="[user] yes", turn_id="t2"))
-        assert a["status"] == b["status"] == "ok"
-        c = get_connection(n3memory.DB_PATH)
-        assert count_memories(c) == 2
-        c.close()
+        c2 = get_connection(n3memory.DB_PATH)
+        try:
+            assert count_memories(c2) == 1
+        finally:
+            c2.close()
 
-    def test_insert_memory_once_returns_none_for_a_duplicate(self, conn):
-        first = insert_memory_once(conn, "id1", "text", "2026-01-01T00:00:00+00:00", "o", turn_id="t")
-        second = insert_memory_once(conn, "id2", "text", "2026-01-01T00:00:00+00:00", "o", turn_id="t")
-        assert isinstance(first, int)
-        assert second is None
-        assert not conn.in_transaction
-        assert count_memories(conn) == 1
+    def test_same_text_other_turn_still_saved(self, monkeypatch, dummy_vec):
+        conn = get_connection(n3memory.DB_PATH)
+        init_db(conn)
+        conn.close()
+
+        monkeypatch.setattr(n3memory, "embed_passage", lambda text: dummy_vec(text))
+        r1 = n3memory.api_buffer(n3memory.BufferRequest(content="shared text", turn_id="turn-a"))
+        r2 = n3memory.api_buffer(n3memory.BufferRequest(content="shared text", turn_id="turn-b"))
+        assert r1["status"] == "ok"
+        assert r2["status"] == "ok"
+
+        c2 = get_connection(n3memory.DB_PATH)
+        try:
+            assert count_memories(c2) == 2
+        finally:
+            c2.close()
+
+    def test_insert_memory_once_returns_none_for_a_duplicate(self, db_conn, dummy_vec):
+        v = dummy_vec("dup")
+        r1 = insert_memory_once(
+            db_conn, str(uuid7()), "hello once", "2026-01-01T00:00:00+00:00", "o1", v, turn_id="t1"
+        )
+        r2 = insert_memory_once(
+            db_conn, str(uuid7()), "hello once", "2026-01-01T00:00:01+00:00", "o1", v, turn_id="t1"
+        )
+        assert r1 is not None
+        assert r2 is None
+        assert db_conn.in_transaction is False
+        assert count_memories(db_conn) == 1
