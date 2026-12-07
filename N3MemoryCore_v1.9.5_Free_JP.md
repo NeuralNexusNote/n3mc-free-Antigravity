@@ -548,17 +548,24 @@ PRAGMA wal_autocheckpoint = 1000;
   "embed_model":          "intfloat/multilingual-e5-base",
   "half_life_days":       90,
   "bm25_min_threshold":   0.1,
+  "bm25_norm_scale":      8.0,
   "search_result_limit":  20,
   "min_score":            0.2,
   "search_query_max_chars": 2000,
-  "vector_min_cos":       0.85,
+  "vector_min_cos":       0.815,
+  "cross_lang_cos_delta": 0.015,
+  "vector_min_margin":    0.015,
+  "hybrid_min_cos":       0.795,
+  "hybrid_min_bm25":      7.0,
+  "fts_only_min_bm25":    12.0,
+  "fts_only_min_cos":     0.75,
   "relative_min_score_ratio": 0.6,
   "min_results":          3,
   "pair_top_n":           3,
   "pair_max_chars":       3000,
   "version_order_enabled": true,
-  "version_sim_threshold": 0.98,
-  "version_min_chars":    100,
+  "version_sim_threshold": 0.92,
+  "version_min_chars":    40,
   "reply_sim_rerank_enabled": false,
   "reply_sim_alpha":      0.3,
   "reply_sim_floor":      0.80,
@@ -572,11 +579,12 @@ PRAGMA wal_autocheckpoint = 1000;
 - `search_result_limit`: `--search` が返す最大件数（1〜1365。§3.5「許される値」）。
 - `min_score`: `--search` の結果から、`filter_score`（`time_decay` と `b_session` を掛けないスコア。§3「ランキング計算式」）がこの値未満のものを除外する（規定値 `0.2`）。`0.0` で無効化。
 - `search_query_max_chars`: 検索クエリから使用する最大文字数（規定値 `2000`）。embedding モデル（512トークン）は約2,000文字以上を意味的に処理できません。増加させるとFTSクエリが遅くなる場合があります。
-- `vector_min_cos`: ベクトル検索の候補にする cos 類似度の下限（規定値 `0.85`）。multilingual-e5 は無関係な記録どうしでも 0.80〜0.85 になるため、これ未満の候補を捨てる。**0.85 は `multilingual-e5-base` で測った値。** ほかの埋め込みモデルでは測り直すこと。目安は 0.80〜0.88（下げると拾いやすくなるが関係の薄い記録も混ざり、上げると差し込みは短くなるが関係のある記録も落ちやすい）。
+- `vector_min_cos` / `cross_lang_cos_delta` / `vector_min_margin`: ベクトル検索の候補にする cos 類似度の下限（規定値 `0.815`）、言語横断ペア（クエリと記録で CJK 文字の有無が異なる）への緩和幅（規定値 `0.015` → 実質 `0.80`）、および 10 ターン以上の DB で `cos_sim < 0.85` の候補に求める背景（5 位ターン）との差（規定値 `0.015`）。**これらは `multilingual-e5-base` で測った値。** ほかの埋め込みモデルでは測り直すこと。
+- `hybrid_min_cos` / `hybrid_min_bm25` / `fts_only_min_bm25` / `fts_only_min_cos` / `bm25_norm_scale`: ベクトルと FTS の併用通過条件（規定値 `0.795` / `7.0`）、ベクトル下限未満の FTS 単独昇格条件（規定値 `12.0` / `0.75`）、およびベクトル利用可能時の BM25 正規化下限スケール（規定値 `8.0`）。§5「検索結果の絞り込みと並べ替え」手順 1 参照。
 - `relative_min_score_ratio`: `filter_score` が、最も高い `filter_score` のこの倍率未満の結果を捨てる（規定値 `0.6`、§5「検索結果の絞り込みと並べ替え」）。`0.0` で無効化。
 - `min_results`: 下限を通った結果がこの件数に満たないとき、足りない分を**弱い候補**（下限で落ちた候補）で補い、別の見出しの下に出す（規定値 `3`、§5「検索結果の絞り込みと並べ替え」の手順 7）。`0` で補充しない。
 - `pair_top_n` / `pair_max_chars`: Q-A の往復を差し込むのは上位 `pair_top_n` 件の往復だけ、合計 `pair_max_chars` 字まで（§5「Q-A ペアリング契約」）。
-- `version_order_enabled` / `version_sim_threshold` / `version_min_chars`: 同じ内容の新しい版を上に並べる処理（§5）。`0.98` も `multilingual-e5-base` で測った値。
+- `version_order_enabled` / `version_sim_threshold` / `version_min_chars`: 同じ内容の新しい版を上に並べる処理（§5）。`0.92` / `40` は `multilingual-e5-base` で短い事実訂正（40〜80 字）も含めて測った値。
 - `reply_sim_rerank_enabled` / `reply_sim_alpha` / `reply_sim_floor` / `reply_sim_span`: 返答との近さで並べ直す処理（§5「検索結果の絞り込みと並べ方」の 2b）。既定は off。`0.80` と `0.15` は `multilingual-e5-base` で測った値で、埋め込みのモデルを替えるとコサインの分布が変わるので、測り直す。
 - `weak_related_bonus`: 弱い候補を補うときの関連語の加点の重み（規定値 `0.025`、§5「検索結果の絞り込みと並べ替え」の手順 7）。`0` で加点しない。
 - `pair_dedupe_enabled`: Top matches に出した分割を、Q-A の往復でもう一度出さない（§5「Q-A ペアリング契約」5）。
@@ -950,10 +958,9 @@ db_path = base_dir + "\\data\\memory.db" # NG
 | `search_result_limit` | 整数 | 1〜1365 |
 | `pair_top_n`, `pair_max_chars`, `search_query_max_chars`, `version_min_chars` | 整数 | ≥ 1 |
 | `min_results` | 整数 | ≥ 0 |
-| `half_life_days` | 数値（int または float） | > 0 |
-| `bm25_min_threshold` | 数値 | ≥ 0 |
-| `min_score`, `vector_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `weak_related_bonus` | 数値 | 0〜1 |
-| `reply_sim_span` | 数値 | > 0 |
+| `half_life_days`, `reply_sim_span`, `bm25_norm_scale` | 数値（int または float） | > 0 |
+| `bm25_min_threshold`, `hybrid_min_bm25`, `fts_only_min_bm25` | 数値 | ≥ 0 |
+| `min_score`, `vector_min_cos`, `cross_lang_cos_delta`, `vector_min_margin`, `hybrid_min_cos`, `fts_only_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `weak_related_bonus` | 数値 | 0〜1 |
 
 - 「整数」は JSON の整数（`2000`）のこと。`2000.0` のような float は、値が整数であっても**受け付けない**。これらのキーはスライスの境界や件数として使われる（`user_text[:search_query_max_chars]`）。`2000.0` を受け付けると、そのあと `--hook-submit` はすべて検索の前に `TypeError` で失敗し、ユーザーのメッセージは DB に届かない（`audit.log` にしか残らない）。負の `server_port` や `half_life_days: 0` も確認を通してはならない。
 - 範囲外の値は型の違う値とまったく同じに扱う: そのキーだけ既定値を使い、知らせ `config_type` にそのキーを出す。
@@ -1227,7 +1234,7 @@ def resolve_cmd(script_name: str) -> str:
    - そうでない場合、`invocationNum >= 1` かつ発言ハッシュが前回と同一のときは、道具ループの呼び直しと判定する（`hash:` キーでも有効）。
    - それ以外（特に位置情報のない `hash:` キーで `invocationNum == 0` のとき）は新規ターンとして扱い、本文が前回と同じであっても呼び直しとみなさない。
    - 呼び直しと判定した場合でも `exclusion.current_event_excluded(payload, text)` を評価し、新しく資格情報や保存拒否が届いていれば進行中ターン（`_read_turn_id(session_id)`）に `skip_` マーカーを記録する（書き込み失敗時は `exclusion_write_failed` の監査行と通知を出す）。これにより後続の Stop と次回補完で対象応答が除外される。通常の呼び直しでは再検索・再保存を行わず即座に `{}` を出力して終了する。
-3. **ターン UUID と再試行の安全性**: `turn_pending_<session>.txt` には `{"turn_id", "turn_key", "prev_turn_id"}` を JSON でアトミックに保存する（読み込み時は旧形式の UUID 文字列のみのファイルも安全に扱い、別発言には流用しない）。一部失敗（`failed > 0`）後の再試行時は、**`pending["turn_key"] == cur_key` のときだけ** `pending["turn_id"]` を再利用し（直前応答の再補完も `pending["prev_turn_id"]` を保持）、保存済みチャンクは完全一致重複排除でスキップする。未完了のまま別の発言へ進んだ場合は新しい UUIDv4 を割り当て、失敗した発言の応答と新発言の応答がそれぞれ自分のターンに属するようにする。`failed == 0` で全チャンク完了したとき（または接続先サーバー停止で早期終了するとき）のみ `turn_key_<session>.txt` を書き `turn_pending_<session>.txt` を削除する。
+3. **ターン UUID と再試行の安全性（ID 書き込み失敗の隔離）**: `turn_pending_<session>.txt` には `{"turn_id", "turn_key", "prev_turn_id", "turn_id_written": false}` を JSON でアトミックに保存する（読み込み時は旧形式の UUID 文字列のみのファイルも安全に扱い、別発言には流用しない）。一部失敗（`failed > 0`）または `_write_turn_id` 失敗後の再試行時は、**`pending["turn_key"] == cur_key` のときだけ** `pending["turn_id"]` を再利用し（直前応答の再補完も `pending["prev_turn_id"]` を保持）、保存済みチャンクは完全一致重複排除でスキップする。未完了の `pending`（`pending["turn_id"] != prev_turn_id`）が残ったまま別の発言へ進んだ場合は、新しい発言には新しい UUIDv4 を割り当てつつ、前回応答の補完保存先（`prev_turn_id`）には未完了だった `pending["turn_id"]` を使い、失敗した発言の応答と新発言の応答がそれぞれ自分のターンに属するようにする。**永続 `turn_id_<session>.txt` の書き込みが成功し**、かつ `failed == 0` で全チャンク完了したとき（または接続先サーバー停止で早期終了するとき）のみ `turn_key_<session>.txt` を書き `turn_pending_<session>.txt` を削除する。`_write_turn_id` に失敗した場合は完了扱いを避けて `turn_pending_<session>.txt` を保持し、本文を含まない監査行（`stage: "turn_id_write_failed"`）と通知を残す（`turn_pending` 自体の書き込みも失敗して復旧不能なときはユーザー発言の保存も見送り、本文を含まない通知を出力する）。`--save-antigravity-turn` / `--save-claude-turn` も `turn_id` と `turn_pending` の両方を先に読み、未確定の `pending["turn_id"]` があるときは**古い `turn_id` ファイルを絶対に採用せず**、`pending["turn_id"]` で `_write_turn_id` を再試行する。復旧に失敗した場合は保存を見送り（`pending` を保持し終了コード 1、本文を含まない監査行と通知を記録）、復旧に成功した場合はその `turn_id` で応答を保存して `turn_key` 確定と `turn_pending` 削除を行う。また除外記録（`_record_turn_exclusion`）で `skip-` を書けたときは古い `turn_pending` を削除する。
 4. **フック出力契約**:
    - `PreInvocation`: `{"injectSteps": [{"systemMessage": {"systemMessage": "<Recalled Memory Context Markdown>"}}], "terminationBehavior": ""}`（呼び直し時・システム差し込み発言時は `{}`）。
    - `Stop`: 応答保存と `--stop --hook-input` の実行後に `{"decision": "stop"}` を出力。
@@ -1423,7 +1430,7 @@ stdin から PreInvocation の JSON を読み取る。Antigravity は `artifactD
 - **画像だけの質問**: `_extract_text()` が何も返さない（質問が画像だけ）ときも、**新しい** `turn_id` を作って `turn_id_<session>.txt` に書く。飛ばすのは `[user]` の保存だけ。そうしないと、画像への返答が 1 つ前の質問の `turn_id` で保存され（Stop フックはファイルを消さない）、関係のない往復の一部として出てしまう。
 - **JSON として読める入力**: `_extract_text()` が文字列の `prompt` をマルチモーダルの配列として扱うのは、**空でない JSON 配列として読め、すべての要素が文字列の `type` キーを持つオブジェクトであるときだけ**（`[{"type":"text",…},{"type":"image",…}]`）。それ以外はユーザーが入力した文章なので、そのまま返す。JSON として読める文章（`[1, 2, 3]`、`["apple", "banana"]`、`[]`、`[{"id": 1}]`）も同じ。JSON 配列として読める文字列をすべてマルチモーダルの配列として扱うと、そのような配列だけの質問は空になり、検索もされず、DB にも保存されない（`audit.log` にだけ残る）。マルチモーダルの配列の文は `_strip_images(payload)` が取り出す。`type` が `"text"` の部分の `text`（と、ただの文字列の部分）を `\n` でつなぎ、画像とほかの部分は捨て、文が残らなければ `""` を返す。文字列はそのまま返す。`--save-antigravity-turn` / `--save-claude-turn` も、`last_assistant_message` が配列のときにこれを使う。
 
-- **保存拒否と資格情報**: 監査の行・検索・DB より前に、`n3memorycore_free_antigravity/exclusion.py`（標準ライブラリと `paths` だけを使う）が、次の場合にそのターンを除く。(a) 発言が日本語・英語の明示的な保存拒否（`この会話の保存はやめてください`、`覚えないでください`、直線・曲線どちらのアポストロフィの `Please don’t save this reply`、`off the record`。Unicode の改行で区切られた指示も含む）。保存に触れるだけの質問や、保存先・方法が続く作業の依頼は拒否にしない（`この関数は結果を保存しないで返すように直して`、`一時ファイルには保存しないで、標準出力に出してください。`、`Don't save it to disk, just print the result.`、`Never store it in plain text.`、`Why does the hook never save the reply when the server is down?`）。英語で `this` / `it` だけを対象にするのは文末で終わるときに限る。(b) 発言、またはイベントの文字列（入れ子のオブジェクトのキーと値の組も）に資格情報がある。秘密鍵の見出し、サービスのトークン（`sk-…`、`ghp_…`、`github_pat_…`、`AKIA…`、`AIza…`）、Bearer トークン、`api_key`・`access_token`・`secret`・`password`・`パスワード` などに秘密らしい値を代入する形（引用符付きの JSON のキー、バッククォートで囲んだ値、全角コロン `：` による `パスワード：Xk9mQ2vLp` を含む）。英語キー名の直前には語の区切りを求め、`max_token = 128000` のような別識別子を誤検出しない。**秘密らしい値**は、6 文字以上で、数字か記号を含むか、語の中で大文字と小文字が混ざるか、16 文字以上のものである。英字だけの普通の語（すべて小文字、すべて大文字、先頭だけ大文字）で 16 文字未満の値や、コードの式（関数呼び出し `get_token()`・`os.getcwd()`、添字や型注釈 `response.json()["token"]`・`Optional[str]`、属性参照）は秘密としない（`the password: required field is missing`、`api_key: string in the OpenAPI schema` は記録する）。実装についての依頼（`この関数は結果を保存しないで返すように直して`）、環境変数の参照、`xxxxxx` のようなダミー値、`API key: 環境変数から読みます` は資格情報にしない。`ok` などの短文は記録する。
+- **保存拒否と資格情報**: 監査の行・検索・DB より前に、`n3memorycore_free_antigravity/exclusion.py`（標準ライブラリと `paths` だけを使う）が、次の場合にそのターンを除く。(a) 発言が日本語・英語の明示的な保存拒否（`この会話の保存はやめてください`、`覚えないでください`、直線・曲線どちらのアポストロフィの `Please don’t save this reply`、`off the record`）。**保存拒否は行区切り（Unicode 改行含む）と文区切り（日本語の `。！？`、英語の `.!?` + 空白）の文単位で評価する**。日本語の実装依頼の除外（関数・ファイル・ログ等のコード主語と「保存しないで」の組）は**同一節内（句点・感嘆符・疑問符・読点・改行を越えない範囲）に限定**し、会話・返答そのものを指す独立した明示的拒否を優先する（例: `このファイルの説明です。この会話は保存しないでください。` や同じ内容の改行版は拒否として除外する）。一方、保存に触れるだけの質問や、保存先・方法が続く純粋な作業依頼は拒否にしない（`この関数は結果を保存しないで返すように直して`、`このファイルには保存しないで、標準出力に出してください。`、`一時ファイルには保存しないで、標準出力に出してください。`、`Don't save it to disk, just print the result.`、`Never store it in plain text.`、`Why does the hook never save the reply when the server is down?`）。英語で `this` / `it` だけを対象にするのは文末で終わるときに限る。(b) 発言、またはイベントの文字列（入れ子のオブジェクトのキーと値の組も）に資格情報がある。秘密鍵の見出し、サービスのトークン（`sk-…`、`ghp_…`、`github_pat_…`、`AKIA…`、`AIza…`）、Bearer トークン、`api_key`・`access_token`・`secret`・`password`・`パスワード` などに秘密らしい値を代入する形（引用符付きの JSON のキー、バッククォートで囲んだ値、全角コロン `：` による `パスワード：Xk9mQ2vLp` を含む）。英語キー名の直前には語の区切りを求め、`max_token = 128000` のような別識別子を誤検出しない。**秘密らしい値**は、6 文字以上で、数字か記号を含むか、語の中で大文字と小文字が混ざるか、16 文字以上のものである。英字だけの普通の語（すべて小文字、すべて大文字、先頭だけ大文字）で 16 文字未満の値や、コードの式（関数呼び出し `get_token()`・`os.getcwd()`、添字や型注釈 `response.json()["token"]`・`Optional[str]`、属性参照）は秘密としない（`the password: required field is missing`、`api_key: string in the OpenAPI schema` は記録する）。実装についての依頼（`この関数は結果を保存しないで返すように直して`）、環境変数の参照、`xxxxxx` のようなダミー値、`API key: 環境変数から読みます` は資格情報にしない。`ok` などの短文は記録する。
   - 拒否・資格情報の発言: `--hook-submit` は監査の行を書かず（`n3mc-free-antigravity-hook` のエントリポイントが Step 0 より前に同じ規則で調べる）、検索も保存もせず、除外を記録する（下記）。通知 `This turn was excluded from memory (a save refusal or a credential was detected).` をつけたプレースホルダーを出し、本文は出さない。
   - **エントリポイントと `--hook-submit` は同じ規則**: どちらも `exclusion.py` の同じ関数で利用者の文を取り出す。`_extract_text()`（文字列、テキスト部分の配列、その配列の JSON 文字列）のあと、先頭の `<system-reminder>` の塊を除く。保存拒否と資格情報は、その文で調べる。イベントのほかの文字列に資格情報があるときも今のターンを除く。ただし `last_assistant_message` は前のターンの応答なので、そこにだけ資格情報があるときは、その応答だけを除き（下の補完の項目）、今の発言は検索し保存する。エントリポイントが文字列の `prompt` だけを調べると、テキスト部分の配列で送られた保存拒否が `audit.log` に残る。`--hook-submit` が発言だけを調べると、イベントのほかの場所の資格情報で監査の行は止まるのに、そのターンは検索され保存される。
   - **除外の記録**: 応答はあとで別のプロセスに届くので、除外はディスクに残す。新しい `turn_id` は `skip-` で始める（`skip-<UUID4>`。この `turn_id` で保存するものはない）。`turn_id_<session>.txt` には同じフォルダの一時ファイルと `os.replace` で書き、書けなかったときは前の `turn_id` がそのまま残るようにする。空のファイル `.memory/skip_<sha256(session_id + NUL + turn_id)>` も作る。`turn_id` が `skip-` で始まるか、`skip_` ファイルがあれば除外なので、どちらか一方が残れば足りる。`turn_id` のファイルを書けないときは、ファイルは前のターンを指したままなので、その `turn_id`（ないときは空の `turn_id`）の `skip_` ファイルも作る。これで Stop のフックと次の補完が、拒否したターンの応答を除く。書き込みに失敗したときは、本文を含めない `audit.log` の行 `{"stage": "exclusion_write_failed", "turn_id_written": …, "marker_written": …, "previous_turn_marked": …}` を書く。何も記録できなかったときは、通知 `The exclusion of this turn could not be recorded (the data folder could not be written), so its reply may still be saved. Check that the N3MC data folder is writable.` を加える。
@@ -1627,17 +1634,22 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
 
 ### 検索結果の絞り込みと並べ替え
 
-`hybrid_search` はスコアを計算したあと、次の順で結果を整える。`min_score`（0.2）だけでは、無関係な記録も cos 類似度 0.80〜0.85 で候補に残り、差し込みが長く・関係の薄いものになる。
+`hybrid_search` は FTS クエリ構築時に、他の語が残る場合に限り一般的な英語機能語（`the`, `is`, `of`, `what`, `who` 等のストップワード）を除外し（日本語のひらがな除外と同じ方針）、ベクトル利用可能かつ非 `small_db` 時の `keyword_relevance` 正規化分母を `max(bm25_norm_scale, max_abs)`（規定値 `8.0`。ベクトル利用不可時は `1.0`）とする。スコアを計算したあと、次の順で結果を整える。
 
-1. **ベクトル候補の下限**: cos_sim が `vector_min_cos`（0.85）未満のベクトル候補は捨てる（FTS にもヒットしていれば、`cos_sim = 0.0` の FTS のみヒットとして残る）。
+1. **ベクトル候補の下限・言語横断補正・背景差・ハイブリッド併用**:
+   - ベクトル検索が利用不可（モデル未ロード等）のときは、FTS ヒットのみで手順 2 へ進む。
+   - ベクトル検索が利用可能なとき、クエリと記録本文（`fts_index_text`）で CJK 文字の有無が異なる言語横断ペアには `eff_min_cos = max(0.0, vector_min_cos - cross_lang_cos_delta)`（既定 `0.815 - 0.015 = 0.80`）、同言語には `vector_min_cos`（既定 `0.815`）を適用する。
+   - ベクトル検索結果から `turn_id` ごとの最大 `cos_sim` を取り、10 ターン以上の候補があるときは 5 位ターンの `cos_sim` を背景基準 `baseline_cos` とする（10 ターン未満なら `0.0`）。`cos_sim < 0.85` かつ `baseline_cos > 0` の候補には、異方性による平坦ノイズを除くため `cos_sim - baseline_cos >= vector_min_margin`（既定 `0.015`）を要求する。
+   - 次のいずれかを満たす候補は `(actual_cos, kw_val)` のまま手順 2 へ通す: (i) `actual_cos >= eff_min_cos` かつ `margin_ok`、(ii) ベクトルと FTS の併用一致（`actual_cos >= hybrid_min_cos`（`0.795`）かつ生 `-bm25 >= hybrid_min_bm25`（`7.0`）かつ `margin_ok`）。
+   - 上記を満たさない候補は、強い固有語一致（`small_db` または生 `-bm25 >= fts_only_min_bm25`（`12.0`）、かつ `actual_cos >= fts_only_min_cos`（`0.75`）またはベクトル未取得）のときだけ `cos_sim = 0.0` の FTS 単独ヒットとして手順 2 へ通し、それ以外は弱い候補（手順 7）へ降格する。
 2. **スコア計算と `min_score`**: `score` と `filter_score` を計算する（§3「バイアス係数」。`filter_score` には `time_decay` も `b_session` も掛けない）。**`filter_score`** が `min_score` 未満の結果を捨てる。残りを `score` の順に並べる。
    - **2b. 返答との近さで並べ直す（`reply_sim_rerank_enabled` が true のときだけ。既定は false）**: `turn_id` のある結果ごとに、その往復の `[assistant` / `[claude` の行の保存済みの埋め込みを平均し、質問の埋め込みとのコサインを取る。`score = (1 − α) × score ÷ 1 位の score + α × max(0, (コサイン − reply_sim_floor) ÷ reply_sim_span)`（α = `reply_sim_alpha`）として並べ直す。保存済みのベクトルだけを使い（モデルは呼ばない）、SQL は全往復で 1 回。エラーのとき、または質問を埋め込めなかったときは、結果を変えない。`filter_score` は変えない。理由: 往復の中でいちばん点の高い分割は質問のことが多く、言い回しが似ているだけの別の質問が 1 位を取ってしまう。N3MC-Pro（ラベル付きの質問 138 問）で α 0.3 にすると MRR が 0.029 上がった（95% 区間 +0.009〜+0.049）。伸びは主に 1 位。代わりに起きること: `score` が 0〜1 付近の目盛りになる。25 字以下の短い質問では、順位はほとんど動かない。
 3. **同じ内容の版の並べ替え（`_order_versions_newest_first`、`version_order_enabled` が true のとき）**: 設定を作り直すと、古い版と新しい版の両方が出て、古い版が上に来ることがある。Q-A の差し込みは上から `pair_max_chars` まで入れるので、古い版しか入らないおそれがある。そこで:
-   - 結果の各 turn_id について、その往復の「最初の `[assistant` / `[claude` の行で、content が `version_min_chars`（100）字以上のもの」の埋め込み（`memories_vec` に保存済みのもの）を代表とする。代表のない往復・turn_id のない結果は対象外。
-   - **別の turn_id どうし**で代表の cos 類似度が `version_sim_threshold`（0.98）以上なら同じ内容の版とみなし、グループにする（推移的に結ぶ）。
+   - 結果の各 turn_id について、その往復の「最初の `[assistant` / `[claude` の行で、content が `version_min_chars`（40）字以上のもの」の埋め込み（`memories_vec` に保存済みのもの）を代表とする。代表のない往復・turn_id のない結果は対象外。
+   - **別の turn_id どうし**で代表の cos 類似度が `version_sim_threshold`（0.92）以上なら同じ内容の版とみなし、グループにする（推移的に結ぶ）。
    - 各グループの中で、往復を新しい順（その往復の最初の行の `(timestamp, id)` の降順。`id` は UUIDv7 なので同じ秒でも順が決まる）に並べ直す。**結果の位置とその位置のスコアはそのまま残し**（`filter_score` も `score` と同じく位置に残る）、その位置に入る行だけを入れ替える（新しい版がグループの最高スコアを受け継ぐ）。同じ往復の行どうしの順は変えない。
    - 並べ替えた行には `_version_group` の印を付ける。**記録は消さない。**
-   - 0.98 の根拠（multilingual-e5-base で測定）: 同じ設定の新旧 1.0、形が同じで中身の違う設定 0.88〜0.91、1 つの返答の中の違う項目は最大 0.95。**質問の文だけでは比べない**（「X の設定を作成して」と「Y の設定を作成して」は 0.985 になるため）。
+   - 0.92 / 40 字の根拠（multilingual-e5-base で測定）: 長文の改訂は 0.98〜0.99、40〜80 字の短い事実訂正（ログ保存期間・ホスト名変更など）は 0.92〜0.96 になる。37 字以下の超短文定型報告は `version_min_chars = 40` で対象外にする。**質問の文だけでは比べない**（「X の設定を作成して」と「Y の設定を作成して」は 0.985 になるため）。
    - 限界: 書き出しだけ同じ往復も版とみなされうる。全文を書き直さない新版（代表の分割が変わらない）は検出しない。
 4. **相対の足切り**: **`filter_score`** が、最も高い `filter_score` の `relative_min_score_ratio`（0.6）倍未満の結果を捨てる。ただし `_version_group` の印の付いた行は落とさない（古い版も残す）。手順 3 は位置の間で行を動かし、各位置は自分の `score` を保つ。`filter_score` も同じように位置とともに動く。
 5. **完全に同じ content の集約（`_collapse_identical_content`）**: content が完全に同じ結果は、いちばん上の位置に 1 件だけ残す。残す行の**順位の値**（`score`、`filter_score`、`cos_sim`、`keyword_relevance`、`_version_group`）はその位置の行のままにし、**それ以外のすべての値**（`id`、`timestamp`、`turn_id`、`rowid`、`session_id`、`agent_name` など）は**新しい記録**（`timestamp` が新しい。同じなら `id` が大きい）の行から取る。理由: 一部の値だけを移すと、行の `id` は新しい記録なのに `session_id` や `agent_name` は古い記録のものになり、差し込みの出典と、`id` で引いた記録が食い違う。
@@ -1948,7 +1960,7 @@ python -m pytest tests/ -v --ignore=tests/test_api.py -k "not TestEmbedding"
 
 > **⚠️ Evidence Report との関係**: 自動テストの不合格は §6 の ⭐⭐⭐⭐⭐ 評価をブロックしない。Evidence Report が実装完了の唯一の合否基準である。自動テストは開発者が任意で実行する補助的な回帰テストであり、初回実装時に無限の修正・再試行ループを引き起こしてはならない。
 
-> **記憶装置の設計（事実）**：保存した記録を自動で置き換えたり、まとめたり、消したりしない。§1 の「一生モノの資産」のための設計である。Free には記録を消すコマンドはない（1 件の削除 `/delete` は Pro の機能で、Free は 403 を返す）。ほぼ同じ文面の新しい版（別の往復どうしで、cos 類似度が `version_sim_threshold` の 0.98 以上）は、検索で古い版より先に並ぶ（§5「検索結果の絞り込みと並べ替え」の手順 3）。言い換えた更新は版として扱わないので、どちらが新しいかは `saved` の時刻で見分ける。
+> **記憶装置の設計（事実）**：保存した記録を自動で置き換えたり、まとめたり、消したりしない。§1 の「一生モノの資産」のための設計である。Free には記録を消すコマンドはない（1 件の削除 `/delete` は Pro の機能で、Free は 403 を返す）。ほぼ同じ文面の新しい版（別の往復どうしで、cos 類似度が `version_sim_threshold` の 0.92 以上、40 字以上）は、検索で古い版より先に並ぶ（§5「検索結果の絞り込みと並べ替え」の手順 3）。言い換えた更新は版として扱わないので、どちらが新しいかは `saved` の時刻で見分ける。
 
 ---
 

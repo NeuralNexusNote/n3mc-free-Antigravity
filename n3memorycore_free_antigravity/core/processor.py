@@ -357,6 +357,7 @@ def keyword_relevance(
     max_abs: float,
     threshold: float,
     small_db: bool = False,
+    norm_scale: float = 1.0,
 ) -> float:
     """FTS5 BM25 スコアを [0.0, 1.0] に正規化する。"""
     abs_val = -float(bm25)
@@ -368,7 +369,7 @@ def keyword_relevance(
         return min(1.0, abs_val / float(max_abs))
     if abs_val < float(threshold):
         return 0.0
-    denom = max(1.0, float(max_abs))
+    denom = max(float(norm_scale), float(max_abs))
     return min(1.0, abs_val / denom)
 
 
@@ -475,6 +476,16 @@ def _reply_sim_rerank(
     return new_items
 
 
+_CJK_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+
+
+def _is_cross_script(query: str, content: str) -> bool:
+    """クエリと記録本文で CJK 文字の有無が異なる（言語横断）かを判定する。"""
+    return bool(_CJK_SCRIPT_RE.search(query or "")) != bool(
+        _CJK_SCRIPT_RE.search(fts_index_text(content))
+    )
+
+
 def _order_versions_newest_first(
     conn: Any,
     items: List[Dict[str, Any]],
@@ -483,8 +494,8 @@ def _order_versions_newest_first(
     """手順 3: 同じ内容の新しい版を上に並べる（記録は消さない）。"""
     if len(items) < 2:
         return items
-    threshold = float(cfg.get("version_sim_threshold", 0.98))
-    min_chars = int(cfg.get("version_min_chars", 100))
+    threshold = float(cfg.get("version_sim_threshold", 0.92))
+    min_chars = int(cfg.get("version_min_chars", 40))
 
     turn_ids = sorted({it["turn_id"] for it in items if it.get("turn_id")})
     if len(turn_ids) < 2:
@@ -681,8 +692,15 @@ def hybrid_search(
     limit = int(cfg.get("search_result_limit", 20))
     half_life = float(cfg.get("half_life_days", 90))
     bm25_thresh = float(cfg.get("bm25_min_threshold", 0.1))
+    bm25_norm_scale = float(cfg.get("bm25_norm_scale", 8.0))
     min_score = float(cfg.get("min_score", 0.2))
-    vector_min_cos = float(cfg.get("vector_min_cos", 0.85))
+    vector_min_cos = float(cfg.get("vector_min_cos", 0.815))
+    cross_lang_cos_delta = float(cfg.get("cross_lang_cos_delta", 0.015))
+    vector_min_margin = float(cfg.get("vector_min_margin", 0.015))
+    hybrid_min_cos = float(cfg.get("hybrid_min_cos", 0.795))
+    hybrid_min_bm25 = float(cfg.get("hybrid_min_bm25", 7.0))
+    fts_only_min_bm25 = float(cfg.get("fts_only_min_bm25", 12.0))
+    fts_only_min_cos = float(cfg.get("fts_only_min_cos", 0.75))
     rel_ratio = float(cfg.get("relative_min_score_ratio", 0.6))
     min_results = int(cfg.get("min_results", 3))
     pair_top_n = int(cfg.get("pair_top_n", 3))
@@ -706,6 +724,20 @@ def hybrid_search(
         query_vec = None
         vec_rows = []
 
+    # ベクトル背景基準（10 ターン以上の候補があるとき 5 位ターンの cos_sim）
+    baseline_cos = 0.0
+    if vec_rows and vector_min_margin > 0.0:
+        turn_cos: List[float] = []
+        seen_turn_ids: set[str] = set()
+        for r in vec_rows:
+            tid = r.get("turn_id") or r["id"]
+            if tid in seen_turn_ids:
+                continue
+            seen_turn_ids.add(tid)
+            turn_cos.append(cosine_sim_from_l2(r["distance"]))
+        if len(turn_cos) >= 10:
+            baseline_cos = turn_cos[4]
+
     # 2. FTS 検索（trigram + bigram、それぞれ例外耐性あり）
     fts_rows: List[Dict[str, Any]] = []
     try:
@@ -727,24 +759,31 @@ def hybrid_search(
     records_by_id: Dict[str, Dict[str, Any]] = {}
     raw_cos_by_id: Dict[str, float] = {}
     kw_rel_by_id: Dict[str, float] = {}
+    raw_bm25_by_id: Dict[str, float] = {}
 
     for r in vec_rows:
         rid = r["id"]
         records_by_id[rid] = r
         raw_cos_by_id[rid] = cosine_sim_from_l2(r["distance"])
 
+    eff_norm_scale = 1.0 if (small_db or query_vec is None) else max(1.0, bm25_norm_scale)
+
     for r in fts_rows:
         rid = r["id"]
         if rid not in records_by_id:
             records_by_id[rid] = r
-        rel = keyword_relevance(r["bm25"], fts_max_abs, bm25_thresh, small_db=small_db)
+        ab = -float(r["bm25"])
+        raw_bm25_by_id[rid] = max(raw_bm25_by_id.get(rid, 0.0), ab)
+        rel = keyword_relevance(r["bm25"], fts_max_abs, bm25_thresh, small_db=small_db, norm_scale=eff_norm_scale)
         kw_rel_by_id[rid] = max(kw_rel_by_id.get(rid, 0.0), rel)
 
     for r in bi_rows:
         rid = r["id"]
         if rid not in records_by_id:
             records_by_id[rid] = r
-        rel = keyword_relevance(r["bm25"], bi_max_abs, bm25_thresh, small_db=small_db)
+        ab = -float(r["bm25"])
+        raw_bm25_by_id[rid] = max(raw_bm25_by_id.get(rid, 0.0), ab)
+        rel = keyword_relevance(r["bm25"], bi_max_abs, bm25_thresh, small_db=small_db, norm_scale=eff_norm_scale)
         kw_rel_by_id[rid] = max(kw_rel_by_id.get(rid, 0.0), rel)
 
     if not records_by_id:
@@ -752,7 +791,7 @@ def hybrid_search(
 
     now = datetime.datetime.now(datetime.timezone.utc)
 
-    # 手順 1 & 2: vector_min_cos・スコア計算・min_score
+    # 手順 1 & 2: vector_min_cos（言語横断補正・背景差・ハイブリッド併用）・スコア計算・min_score
     strong: List[Dict[str, Any]] = []
     weak_pool: Dict[str, Dict[str, Any]] = {}
 
@@ -778,27 +817,59 @@ def hybrid_search(
     for rid, rec in records_by_id.items():
         actual_cos = raw_cos_by_id.get(rid, 0.0)
         kw_val = kw_rel_by_id.get(rid, 0.0)
+        raw_bm25 = raw_bm25_by_id.get(rid, 0.0)
         has_fts = rid in kw_rel_by_id and kw_val > 0.0
 
-        # 手順 1: vector_min_cos 判定
-        if rid in raw_cos_by_id and actual_cos < vector_min_cos:
-            if has_fts:
-                # FTS にもヒットしていれば cos_sim=0.0 として強い候補側で評価
-                item = _make_item(rec, 0.0, kw_val)
-                if item["filter_score"] >= min_score:
-                    strong.append(item)
-                else:
-                    # 弱い候補としては実際の cos_sim を使う
-                    weak_pool[rid] = _make_item(rec, actual_cos, kw_val)
+        # ベクトル検索が利用不可（モデル未ロード等）のときは FTS のみで従来どおり評価
+        if query_vec is None:
+            item = _make_item(rec, 0.0, kw_val)
+            if item["filter_score"] >= min_score:
+                strong.append(item)
             else:
-                weak_pool[rid] = _make_item(rec, actual_cos, kw_val)
+                weak_pool[rid] = item
             continue
 
-        item = _make_item(rec, actual_cos, kw_val)
-        if item["filter_score"] >= min_score:
-            strong.append(item)
+        # 手順 1: ベクトル閾値（言語横断補正）+ 背景差（margin）+ ハイブリッド併用
+        eff_min_cos = (
+            max(0.0, vector_min_cos - cross_lang_cos_delta)
+            if _is_cross_script(q_text, rec["content"])
+            else vector_min_cos
+        )
+        margin_ok = (
+            baseline_cos == 0.0
+            or actual_cos >= 0.85
+            or (actual_cos - baseline_cos) >= vector_min_margin
+        )
+        vec_pass = (rid in raw_cos_by_id) and (actual_cos >= eff_min_cos) and margin_ok
+        hybrid_pass = (
+            (rid in raw_cos_by_id)
+            and (actual_cos >= hybrid_min_cos)
+            and (raw_bm25 >= hybrid_min_bm25)
+            and margin_ok
+        )
+
+        if vec_pass or hybrid_pass:
+            item = _make_item(rec, actual_cos, kw_val)
+            if item["filter_score"] >= min_score:
+                strong.append(item)
+            else:
+                weak_pool[rid] = item
+            continue
+
+        # ベクトル条件を満たさない場合、強い固有語一致（高 BM25 かつ極端に無関係でない）のみ FTS 単独昇格を許可
+        fts_only_pass = (
+            has_fts
+            and (small_db or raw_bm25 >= fts_only_min_bm25)
+            and (actual_cos >= fts_only_min_cos or rid not in raw_cos_by_id)
+        )
+        if fts_only_pass:
+            item = _make_item(rec, 0.0, kw_val)
+            if item["filter_score"] >= min_score:
+                strong.append(item)
+            else:
+                weak_pool[rid] = _make_item(rec, actual_cos, kw_val)
         else:
-            weak_pool[rid] = item
+            weak_pool[rid] = _make_item(rec, actual_cos, kw_val)
 
     # score 降順（同点は timestamp, id 降順）
     strong.sort(key=lambda x: (x["score"], x["timestamp"], x["id"]), reverse=True)

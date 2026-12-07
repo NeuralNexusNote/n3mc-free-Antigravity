@@ -25,6 +25,20 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`_ensure_behavior_md`), preventing false hand-edited notices.
 - **Specifications (EN / JP) and READMEs updated** to match actual Antigravity hook payloads (`PreInvocation` /
   `Stop`), `injectSteps` output, `hooks.json` paths, and `antigravity` labels.
+- **Sentence-level save refusal evaluation (`exclusion.is_save_refusal`)**: Japanese implementation-request
+  exclusion (`_JA_CODE_SUBJECT_RE`) is now scoped within the same clause (never crossing sentence boundaries,
+  commas, or line breaks), and independent explicit refusals (e.g. `このファイルの説明です。この会話は保存しないでください。`)
+  take priority while pure implementation requests remain saved.
+- **Turn-ID write failure isolation (`cmd_hook_submit` / `cmd_save_turn`)**: when `_write_turn_id` fails, the turn
+  is not finalized (`turn_key` is kept unchanged and `turn_pending` is retained), `Stop` never adopts a stale
+  `turn_id` file (it retries confirming `pending["turn_id"]`, or skips saving with a body-free notice if
+  unrecoverable), and next-turn rescue pairs replies with the unconfirmed `pending["turn_id"]`.
+- **Hybrid search & version-ordering tuning (`core/database.py`, `core/processor.py`, `DEFAULT_CONFIG`)**:
+  added English stopword filtering in FTS query construction, BM25 normalization floor (`bm25_norm_scale: 8.0`),
+  tuned `vector_min_cos` (`0.815`) with cross-script offset (`cross_lang_cos_delta: 0.015`), baseline margin check
+  (`vector_min_margin: 0.015`), combined vector+FTS pass (`hybrid_min_cos: 0.795`, `hybrid_min_bm25: 7.0`),
+  stricter FTS-only promotion (`fts_only_min_bm25: 12.0`, `fts_only_min_cos: 0.75`), and shorter-revision version
+  ordering (`version_sim_threshold: 0.92`, `version_min_chars: 40`).
 
 ### Docs
 - Specifications (EN / JP): the restart request in §6 now goes at the very end of the completion report with nothing

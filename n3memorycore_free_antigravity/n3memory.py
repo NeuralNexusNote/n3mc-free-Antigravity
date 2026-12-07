@@ -109,17 +109,24 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "embed_model": "intfloat/multilingual-e5-base",
     "half_life_days": 90,
     "bm25_min_threshold": 0.1,
+    "bm25_norm_scale": 8.0,
     "search_result_limit": 20,
     "min_score": 0.2,
     "search_query_max_chars": 2000,
-    "vector_min_cos": 0.85,
+    "vector_min_cos": 0.815,
+    "cross_lang_cos_delta": 0.015,
+    "vector_min_margin": 0.015,
+    "hybrid_min_cos": 0.795,
+    "hybrid_min_bm25": 7.0,
+    "fts_only_min_bm25": 12.0,
+    "fts_only_min_cos": 0.75,
     "relative_min_score_ratio": 0.6,
     "min_results": 3,
     "pair_top_n": 3,
     "pair_max_chars": 3000,
     "version_order_enabled": True,
-    "version_sim_threshold": 0.98,
-    "version_min_chars": 100,
+    "version_sim_threshold": 0.92,
+    "version_min_chars": 40,
     "reply_sim_rerank_enabled": False,
     "reply_sim_alpha": 0.3,
     "reply_sim_floor": 0.80,
@@ -427,13 +434,17 @@ def _config_value_ok(key: str, value: Any) -> bool:
         return _is_strict_int(value) and value >= 1
     if key == "min_results":
         return _is_strict_int(value) and value >= 0
-    if key in ("half_life_days", "reply_sim_span"):
+    if key in ("half_life_days", "reply_sim_span", "bm25_norm_scale"):
         return _is_strict_number(value) and float(value) > 0.0
-    if key == "bm25_min_threshold":
+    if key in ("bm25_min_threshold", "hybrid_min_bm25", "fts_only_min_bm25"):
         return _is_strict_number(value) and float(value) >= 0.0
     if key in (
         "min_score",
         "vector_min_cos",
+        "cross_lang_cos_delta",
+        "vector_min_margin",
+        "hybrid_min_cos",
+        "fts_only_min_cos",
         "relative_min_score_ratio",
         "version_sim_threshold",
         "reply_sim_alpha",
@@ -2101,11 +2112,12 @@ def _read_turn_pending(session_id: Optional[str]) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _write_turn_pending(session_id: Optional[str], data: Dict[str, Any]) -> None:
+def _write_turn_pending(session_id: Optional[str], data: Dict[str, Any]) -> bool:
     try:
         _atomic_write_text(_turn_pending_path(session_id), json.dumps(data, ensure_ascii=False))
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _delete_turn_pending(session_id: Optional[str]) -> None:
@@ -2345,6 +2357,8 @@ def _record_turn_exclusion(session_id: Optional[str], prev_turn_id: Optional[str
     skip_tid = f"skip-{uuid.uuid4()}"
     tid_ok = _write_turn_id(session_id, skip_tid)
     marker_ok = exclusion.write_skip_marker(session_id, skip_tid, memory_dir=MEMORY_DIR)
+    if tid_ok:
+        _delete_turn_pending(session_id)
     prev_marked = False
     if not tid_ok:
         prev_marked = exclusion.write_skip_marker(session_id, prev_turn_id or "", memory_dir=MEMORY_DIR)
@@ -3318,18 +3332,30 @@ def cmd_hook_submit() -> int:
             print(f"N3MC: /repair in --hook-submit failed: {exc}", file=sys.stderr)
 
     # 再試行チェック（turn_pending_<session>.txt）
-    pending = _read_turn_pending(session_id) if is_ag else None
-    if is_ag and pending and pending.get("turn_key") == cur_key and pending.get("turn_id"):
-        new_turn_id = str(pending["turn_id"])
+    pending = _read_turn_pending(session_id)
+    pending_tid_existing = (
+        str(pending["turn_id"]) if isinstance(pending, dict) and pending.get("turn_id") else None
+    )
+    if is_ag and pending and pending.get("turn_key") == cur_key and pending_tid_existing:
+        new_turn_id = pending_tid_existing
         prev_tid_for_rescue = pending.get("prev_turn_id")
+        pending_written = True
     else:
         new_turn_id = str(uuid.uuid4())
-        prev_tid_for_rescue = prev_turn_id_before
-        if is_ag and cur_key:
-            _write_turn_pending(
-                session_id,
-                {"turn_id": new_turn_id, "turn_key": cur_key, "prev_turn_id": prev_tid_for_rescue},
-            )
+        # 前ターンの turn_id 更新が未完了のまま残っていれば、前回応答の補完保存先にはその未完了 turn_id を使う
+        if pending_tid_existing and pending_tid_existing != prev_turn_id_before:
+            prev_tid_for_rescue = pending_tid_existing
+        else:
+            prev_tid_for_rescue = prev_turn_id_before
+        pending_written = _write_turn_pending(
+            session_id,
+            {
+                "turn_id": new_turn_id,
+                "turn_key": cur_key,
+                "prev_turn_id": prev_tid_for_rescue,
+                "turn_id_written": False,
+            },
+        )
 
     # 2. 前回応答の補完保存
     prev_reply: Optional[str] = None
@@ -3389,25 +3415,61 @@ def cmd_hook_submit() -> int:
         )
 
     # 4. 新しい turn_id を書き込み、ユーザー発言を保存（画像のみのときも turn_id は更新）
-    if _write_turn_id(session_id, new_turn_id):
+    turn_id_written = _write_turn_id(session_id, new_turn_id)
+    if turn_id_written:
         exclusion.clear_empty_turn_skip_marker(session_id, memory_dir=MEMORY_DIR)
-    if user_text and user_text.strip():
-        _, f_cnt = _save_chunked_message(
-            user_text,
-            "user",
-            cfg,
-            server_ok=server_ok,
-            agent_name=agent_name,
-            session_id=session_id,
-            turn_id=new_turn_id,
-        )
-        total_failed += f_cnt
-
-    # 完了時のターンキー確定（全チャンク成功または接続先停止での早期終了時）
-    if is_ag and cur_key:
+        _clear_notice("turn_id_write_failed")
+        if user_text and user_text.strip():
+            _, f_cnt = _save_chunked_message(
+                user_text,
+                "user",
+                cfg,
+                server_ok=server_ok,
+                agent_name=agent_name,
+                session_id=session_id,
+                turn_id=new_turn_id,
+            )
+            total_failed += f_cnt
+        # 完了時のターンキー確定（永続 turn_id が確定し、全チャンク成功または接続先停止での早期終了時のみ）
         if total_failed == 0 or (_is_connect_mode(cfg) and not server_ok):
-            _write_turn_key(session_id, cur_key)
+            if is_ag and cur_key:
+                _write_turn_key(session_id, cur_key)
             _delete_turn_pending(session_id)
+    else:
+        # 永続 turn_id の書き込みに失敗したため完了扱いを避け、再試行可能な pending を保持する
+        _append_audit_record(
+            {
+                "ts": _utc_now_iso(),
+                "hook": "PreInvocation",
+                "stage": "turn_id_write_failed",
+                "pending_written": pending_written,
+            }
+        )
+        if pending_written:
+            # pending に新 turn_id が残っているため、ユーザー発言は新 turn_id で保存し、Stop/再試行で復旧可能にする
+            if user_text and user_text.strip():
+                _, f_cnt = _save_chunked_message(
+                    user_text,
+                    "user",
+                    cfg,
+                    server_ok=server_ok,
+                    agent_name=agent_name,
+                    session_id=session_id,
+                    turn_id=new_turn_id,
+                )
+                total_failed += f_cnt
+            notice_msg = (
+                "The current turn ID file could not be updated; completion was deferred so the next reply "
+                "will not be attached to an earlier turn. Check that the N3MC data folder is writable."
+            )
+        else:
+            # pending も書けない場合は復旧不能なため、ユーザー発言の保存を見送り本文なしで通知する
+            notice_msg = (
+                "Could not save this turn because the turn ID could not be persisted (the data folder "
+                "could not be written). Check that the N3MC data folder is writable."
+            )
+        _notify("turn_id_write_failed", notice_msg)
+        rendered = f"> Note: {notice_msg}\n\n{rendered}"
 
     _emit_preinvocation_output(rendered, is_ag)
     return 0
@@ -3431,9 +3493,20 @@ def cmd_save_turn() -> int:
     if not isinstance(session_id, str) or not session_id:
         session_id = None
 
-    # 重要: turn_id は設定読み込みと ensure_server より前に読む（§4.5）
+    # 重要: turn_id と pending は設定読み込みと ensure_server より前に読む（§4.5）
     # 仮 UUID の発番は除外判定の後に行う（空 turn_id マーカーとの照合を正確にするため）
     raw_turn_id = _read_turn_id(session_id)
+    pending = _read_turn_pending(session_id)
+    pending_tid = (
+        str(pending["turn_id"]) if isinstance(pending, dict) and pending.get("turn_id") else None
+    )
+    is_unconfirmed_pending = bool(
+        pending_tid
+        and (
+            pending_tid != raw_turn_id
+            or (isinstance(pending, dict) and pending.get("turn_id_written") is False)
+        )
+    )
 
     # 応答本文の抽出
     reply_text: Optional[str] = None
@@ -3452,8 +3525,11 @@ def cmd_save_turn() -> int:
     # 除外チェック（既存 skip マーカー or 保存拒否/資格情報）
     if exclusion.is_turn_excluded(session_id, raw_turn_id, memory_dir=MEMORY_DIR):
         return 0
+    if is_unconfirmed_pending and exclusion.is_turn_excluded(session_id, pending_tid, memory_dir=MEMORY_DIR):
+        return 0
+    effective_tid_for_excl = pending_tid if is_unconfirmed_pending else raw_turn_id
     if exclusion.stop_event_excluded(payload, assistant_text=reply_text):
-        if not exclusion.write_skip_marker(session_id, raw_turn_id or "", memory_dir=MEMORY_DIR):
+        if not exclusion.write_skip_marker(session_id, effective_tid_for_excl or "", memory_dir=MEMORY_DIR):
             _append_audit_record(
                 {
                     "ts": _utc_now_iso(),
@@ -3474,7 +3550,28 @@ def cmd_save_turn() -> int:
     if not reply_text or not reply_text.strip():
         return 0
 
-    turn_id = raw_turn_id or str(uuid.uuid4())
+    if is_unconfirmed_pending:
+        # 前回の PreInvocation で永続 turn_id の書き込みが未完了だった場合、古い raw_turn_id は絶対に採用しない
+        if not _write_turn_id(session_id, pending_tid):
+            _append_audit_record(
+                {
+                    "ts": _utc_now_iso(),
+                    "hook": "Stop",
+                    "stage": "turn_id_write_failed",
+                }
+            )
+            _notify(
+                "turn_id_write_failed",
+                "Could not confirm the current turn ID (the data folder could not be written); "
+                "the reply was not saved to avoid attaching it to an earlier turn. "
+                "Check that the N3MC data folder is writable.",
+            )
+            return 1
+        exclusion.clear_empty_turn_skip_marker(session_id, memory_dir=MEMORY_DIR)
+        _clear_notice("turn_id_write_failed")
+        turn_id = pending_tid
+    else:
+        turn_id = raw_turn_id or str(uuid.uuid4())
 
     cfg = _load_config()
     server_ok = ensure_server(cfg)
@@ -3487,6 +3584,11 @@ def cmd_save_turn() -> int:
         session_id=session_id,
         turn_id=turn_id,
     )
+    if fail_cnt == 0 and is_unconfirmed_pending:
+        pending_key = pending.get("turn_key") if isinstance(pending, dict) else None
+        if is_ag and isinstance(pending_key, str) and pending_key:
+            _write_turn_key(session_id, pending_key)
+        _delete_turn_pending(session_id)
     return 0 if fail_cnt == 0 else 1
 
 

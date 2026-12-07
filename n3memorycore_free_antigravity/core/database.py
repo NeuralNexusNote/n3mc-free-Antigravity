@@ -23,6 +23,20 @@ _FTS_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _CJK_CHAR_RE = re.compile(r"[\u3005-\u3007\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]")
 _CJK_RUN_RE = re.compile(r"[\u3005-\u3007\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]+")
 _HIRAGANA_ONLY_RE = re.compile(r"^[\u3040-\u309f\u30fc]+$")
+_EN_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+        "of", "to", "in", "for", "on", "at", "by", "from", "with", "about", "as", "into",
+        "or", "and", "but", "not", "no", "if", "so", "than", "then",
+        "it", "its", "this", "that", "these", "those",
+        "we", "our", "us", "you", "your", "they", "their", "them", "he", "she", "his", "her", "my", "me",
+        "what", "which", "who", "whom", "whose", "when", "where", "why", "how",
+        "do", "does", "did", "have", "has", "had",
+        "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+        "any", "some", "all", "many", "much", "more", "most", "other", "else", "something",
+        "get", "got", "use", "used", "using", "make", "made",
+    }
+)
 _VEC_DIM_RE = re.compile(r"float\s*\[\s*(\d+)\s*\]", re.IGNORECASE)
 
 
@@ -42,7 +56,10 @@ def _build_fts_query(query: str) -> str:
     terms: List[str] = []
     seen: set[str] = set()
     cleaned = _FTS_PUNCT_RE.sub(" ", _FTS_CTRL_RE.sub(" ", query or ""))
-    for word in cleaned.split():
+    words = cleaned.split()
+    non_stop = [w for w in words if w.lower() not in _EN_STOPWORDS]
+    target_words = non_stop if non_stop else words
+    for word in target_words:
         if len(word) > 3 and _CJK_CHAR_RE.search(word):
             grams = [word[i : i + 3] for i in range(len(word) - 2)]
             grams = [g for g in grams if not _HIRAGANA_ONLY_RE.match(g)]
@@ -118,9 +135,15 @@ def extract_bigram_tokens(query: str, max_terms: Optional[int] = _FTS_MAX_TERMS)
             seen.add(t)
             deduped.append(t)
 
-    # ひらがなだけの語は、他の語が残るなら捨てる
-    non_hira = [t for t in deduped if not _HIRAGANA_ONLY_RE.match(t)]
-    chosen = non_hira if non_hira else deduped
+    # ひらがなだけの語と英語機能語は、他の語が残るなら捨てる
+    filtered = [
+        t
+        for t in deduped
+        if not _HIRAGANA_ONLY_RE.match(t) and t.lower() not in _EN_STOPWORDS
+    ]
+    if not filtered:
+        filtered = [t for t in deduped if not _HIRAGANA_ONLY_RE.match(t)]
+    chosen = filtered if filtered else deduped
     if max_terms is not None:
         return chosen[:max_terms]
     return chosen

@@ -7,9 +7,11 @@ import hashlib
 import inspect
 import io
 import json
+import math
 import os
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 try:
@@ -1038,3 +1040,271 @@ class TestLayer5CoverageAdditions:
             c.close()
         baks = list(Path(n3memory.MEMORY_DIR).glob("n3memory.db.corrupt-*.bak"))
         assert len(baks) == 2
+
+
+class TestReview4ee5b17Fixes:
+    """2026-12-07 4ee5b17 レビュー指摘（課題1〜3）の受入・回帰テスト。"""
+
+    def test_sentence_level_save_refusal_and_implementation_request(self):
+        from n3memorycore_free_antigravity import exclusion
+
+        # 文をまたいだ実装語（ファイルの）が独立した明示的拒否を打ち消さないこと
+        assert exclusion.is_save_refusal("このファイルの説明です。この会話は保存しないでください。") is True
+        assert exclusion.is_save_refusal("このファイルの説明です。\nこの会話は保存しないでください。") is True
+        assert exclusion.is_save_refusal("このファイルの説明です。保存しないでください。") is True
+        assert exclusion.is_save_refusal("このファイルには保存しないで、この会話は保存しないでください。") is True
+        # 純粋な実装依頼は引き続き通常保存（False）
+        assert exclusion.is_save_refusal("このファイルには保存しないで、標準出力に出してください。") is False
+        assert exclusion.is_save_refusal("この関数の結果は保存しないでください。") is False
+        # 英語の文単位評価
+        assert exclusion.is_save_refusal("Why does this function never save? Do not save this conversation.") is True
+        assert exclusion.is_save_refusal("Why does this function never save this?") is False
+
+    def test_sentence_level_refusal_end_to_end_db_audit_rescue_and_next_turn(self, monkeypatch):
+        from n3memorycore_free_antigravity import exclusion, n3mc_hook, n3mc_stop_hook
+        from n3memorycore_free_antigravity.core.database import get_connection
+
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg: False)
+
+        def run_pre_and_stop(user_text: str, reply_text: str, step: int, prev_reply: str | None = None):
+            pre_payload = {"conversationId": "refusal-e2e", "lastUserInput": user_text, "initialNumSteps": step}
+            if prev_reply is not None:
+                pre_payload["last_assistant_message"] = prev_reply
+            raw_pre = json.dumps(pre_payload, ensure_ascii=False)
+            # フック入口の監査判定と CLI を両方通す
+            if not exclusion.current_event_excluded(pre_payload):
+                # 前回応答のみ除外なら audit から last_assistant_message を除く挙動も検証
+                audit_payload = dict(pre_payload)
+                prev_tid = n3mc_hook._read_prev_turn_id("refusal-e2e")
+                if prev_reply and exclusion.is_turn_excluded("refusal-e2e", prev_tid, memory_dir=n3memory.MEMORY_DIR):
+                    audit_payload.pop("last_assistant_message", None)
+                n3mc_hook._write_audit(json.dumps(audit_payload, ensure_ascii=False), audit_payload)
+            monkeypatch.setattr(sys, "stdin", io.StringIO(raw_pre))
+            assert n3memory.cmd_hook_submit() == 0
+
+            stop_payload = {"conversationId": "refusal-e2e", "last_assistant_message": reply_text}
+            raw_stop = json.dumps(stop_payload, ensure_ascii=False)
+            cur_tid = n3mc_stop_hook._read_current_turn_id("refusal-e2e")
+            if not (
+                exclusion.is_turn_excluded("refusal-e2e", cur_tid, memory_dir=n3memory.MEMORY_DIR)
+                or exclusion.stop_event_excluded(stop_payload, assistant_text=reply_text)
+            ):
+                n3mc_stop_hook._write_audit(raw_stop, stop_payload)
+            monkeypatch.setattr(sys, "stdin", io.StringIO(raw_stop))
+            assert n3memory.cmd_save_turn() == 0
+
+        # 1. 同行での保存拒否
+        run_pre_and_stop(
+            "このファイルの説明です。この会話は保存しないでください。",
+            "除外したい秘密返答ALPHA",
+            step=1,
+        )
+        # 2. 次の通常ターン（前回応答の補完保存入力に除外返答が来ても残らないこと）
+        run_pre_and_stop(
+            "次の通常質問BETAです。",
+            "次の通常返答BETAです。",
+            step=2,
+            prev_reply="除外したい秘密返答ALPHA",
+        )
+        # 3. 改行版での保存拒否
+        run_pre_and_stop(
+            "このファイルの説明です。\nこの会話は保存しないでください。",
+            "除外したい秘密返答GAMMA",
+            step=3,
+        )
+        # 4. 実装依頼は通常保存されること
+        run_pre_and_stop(
+            "このファイルには保存しないで、標準出力に出してください。",
+            "承知しました。標準出力に出力しますDELTA。",
+            step=4,
+            prev_reply="除外したい秘密返答GAMMA",
+        )
+
+        conn = get_connection(n3memory.DB_PATH)
+        contents = [r["content"] for r in conn.execute("SELECT content FROM memories ORDER BY rowid").fetchall()]
+        conn.close()
+
+        joined = "\n".join(contents)
+        assert "この会話は保存しないでください" not in joined
+        assert "除外したい秘密返答ALPHA" not in joined
+        assert "除外したい秘密返答GAMMA" not in joined
+        assert "次の通常質問BETAです。" in joined
+        assert "次の通常返答BETAです。" in joined
+        assert "このファイルには保存しないで、標準出力に出してください。" in joined
+        assert "承知しました。標準出力に出力しますDELTA。" in joined
+
+        if Path(n3memory.AUDIT_LOG).exists():
+            audit_text = Path(n3memory.AUDIT_LOG).read_text(encoding="utf-8")
+            assert "除外したい秘密返答ALPHA" not in audit_text
+            assert "除外したい秘密返答GAMMA" not in audit_text
+
+    def test_turn_id_write_failure_stop_retry_and_next_turn(self, monkeypatch, capsys):
+        from n3memorycore_free_antigravity.core.database import get_connection
+
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg: False)
+
+        def call_pre(text: str, step: int) -> int:
+            payload = {"conversationId": "tid-fail-sess", "lastUserInput": text, "initialNumSteps": step}
+            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload, ensure_ascii=False)))
+            return n3memory.cmd_hook_submit()
+
+        def call_stop(text: str) -> int:
+            payload = {"conversationId": "tid-fail-sess", "last_assistant_message": text}
+            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload, ensure_ascii=False)))
+            return n3memory.cmd_save_turn()
+
+        # 1往復目（正常）
+        assert call_pre("最初の質問ONEです。", 1) == 0
+        assert call_stop("最初の回答ONEです。") == 0
+        tid1 = n3memory._read_turn_id("tid-fail-sess")
+        assert tid1 is not None
+
+        # 2往復目 PreInvocation: _write_turn_id のみ一時失敗
+        orig_write_tid = n3memory._write_turn_id
+        monkeypatch.setattr(n3memory, "_write_turn_id", lambda sid, tid: False)
+        assert call_pre("二番目の質問TWOです。", 2) == 0
+        # 完了扱いになっておらず pending が残っていること
+        pending = n3memory._read_turn_pending("tid-fail-sess")
+        assert pending is not None and pending.get("turn_id") and pending["turn_id"] != tid1
+        tid2 = pending["turn_id"]
+
+        # 2往復目 Stop（1回目: まだ _write_turn_id が失敗中）→ 古い tid1 に絶対入れない
+        assert call_stop("二番目の回答TWOです。") == 1
+        conn = get_connection(n3memory.DB_PATH)
+        rows_after_fail = conn.execute("SELECT content, turn_id FROM memories ORDER BY rowid").fetchall()
+        conn.close()
+        assert all("二番目の回答TWOです。" not in r["content"] for r in rows_after_fail)
+        # 通知に本文が含まれていないこと
+        notices = n3memory._take_notices()
+        assert any("turn ID" in n for n in notices)
+        assert all("二番目の質問TWO" not in n and "二番目の回答TWO" not in n for n in notices)
+
+        # 障害復旧後に Stop を再送 → tid2 に保存され、再々送でも重複しない
+        monkeypatch.setattr(n3memory, "_write_turn_id", orig_write_tid)
+        assert call_stop("二番目の回答TWOです。") == 0
+        assert call_stop("二番目の回答TWOです。") == 0
+        assert n3memory._read_turn_id("tid-fail-sess") == tid2
+        assert n3memory._read_turn_pending("tid-fail-sess") is None
+
+        # 3往復目（通常ターン）
+        assert call_pre("三番目の質問THREEです。", 3) == 0
+        assert call_stop("三番目の回答THREEです。") == 0
+        tid3 = n3memory._read_turn_id("tid-fail-sess")
+        assert tid3 not in (None, tid1, tid2)
+
+        # DB の全行が 3 往復 × 2 行 = 6 行で重複なし・正しい turn_id に属すること
+        conn = get_connection(n3memory.DB_PATH)
+        rows = [(r["content"], r["turn_id"]) for r in conn.execute("SELECT content, turn_id FROM memories ORDER BY rowid")]
+        assert rows == [
+            ("[user] 最初の質問ONEです。", tid1),
+            ("[assistant] 最初の回答ONEです。", tid1),
+            ("[user] 二番目の質問TWOです。", tid2),
+            ("[assistant] 二番目の回答TWOです。", tid2),
+            ("[user] 三番目の質問THREEです。", tid3),
+            ("[assistant] 三番目の回答THREEです。", tid3),
+        ]
+
+        # --show-turn と検索の往復表示（pairs）が一致すること
+        capsys.readouterr()
+        assert n3memory.cmd_show_turn(tid2) == 0
+        show_out = capsys.readouterr().out
+        assert "二番目の質問TWOです。" in show_out
+        assert "二番目の回答TWOです。" in show_out
+        assert "最初の回答ONEです。" not in show_out
+
+        # ベクトル無効（FTS フォールバック）でも pairs が tid2 の正しい往復を返すこと
+        monkeypatch.setattr(processor, "embed_query", lambda q: (_ for _ in ()).throw(RuntimeError("no model")))
+        res = hybrid_search(conn, "二番目の質問TWO", dict(n3memory.DEFAULT_CONFIG))
+        conn.close()
+        assert tid2 in res["pairs"]
+        pair_texts = [p["content"] for p in res["pairs"][tid2]]
+        assert pair_texts == ["[user] 二番目の質問TWOです。", "[assistant] 二番目の回答TWOです。"]
+
+    def test_turn_id_and_pending_both_fail_notifies_without_body(self, monkeypatch, capsys):
+        from n3memorycore_free_antigravity.core.database import get_connection
+
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg: False)
+        monkeypatch.setattr(n3memory, "_write_turn_id", lambda sid, tid: False)
+        monkeypatch.setattr(n3memory, "_write_turn_pending", lambda sid, data: False)
+
+        secret_body = "復旧不能テスト本文XYZ999"
+        payload = {"conversationId": "both-fail", "lastUserInput": secret_body, "initialNumSteps": 1}
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload, ensure_ascii=False)))
+        capsys.readouterr()
+        assert n3memory.cmd_hook_submit() == 0
+        out = capsys.readouterr().out
+        assert "Could not save this turn" in out
+        assert secret_body not in out
+
+        if Path(n3memory.DB_PATH).exists():
+            conn = get_connection(n3memory.DB_PATH)
+            init_db(conn)
+            rows = conn.execute("SELECT content FROM memories").fetchall()
+            conn.close()
+            assert rows == []
+
+    def test_english_stopwords_dropped_from_fts_queries(self):
+        from n3memorycore_free_antigravity.core.database import _build_fts_query, extract_bigram_tokens
+
+        q_tri = _build_fts_query("Who is the CEO of the company?")
+        assert '"CEO"' in q_tri and '"company"' in q_tri
+        assert '"the"' not in q_tri and '"Who"' not in q_tri
+        toks = extract_bigram_tokens("What is the staging hostname?")
+        assert "staging" in toks and "hostname" in toks
+        assert "the" not in toks and "What" not in toks
+        # ストップワードのみのクエリは空にしない
+        assert _build_fts_query("the and") != ""
+
+    def test_short_version_pair_ordered_newest_first(self, db_conn, monkeypatch):
+        # 50 文字前後の短い新旧バージョン（cos ~0.95）でも新版が上位になること
+        v_old = [0.95, math.sqrt(1.0 - 0.95 ** 2)] + [0.0] * 766
+        v_new = [1.0, 0.0] + [0.0] * 766
+        v_q = [0.96, math.sqrt(1.0 - 0.96 ** 2)] + [0.0] * 766
+        insert_memory(
+            db_conn, str(uuid7()),
+            "[assistant] ログの保存期間は 400 日にします。監査で 1 年分を求められるためです。",
+            "2026-01-01T00:00:00+00:00", "o1", v_old, turn_id="t-old",
+        )
+        insert_memory(
+            db_conn, str(uuid7()),
+            "[assistant] ログの保存期間は 400 日から 3 年に変更しました。法務の指示です。",
+            "2026-02-01T00:00:00+00:00", "o1", v_new, turn_id="t-new",
+        )
+        monkeypatch.setattr(processor, "embed_query", lambda q: v_q)
+        res = hybrid_search(db_conn, "ログ保存期間", dict(n3memory.DEFAULT_CONFIG))
+        strong = [r for r in res["results"] if not r["weak"]]
+        assert len(strong) >= 2
+        assert strong[0]["turn_id"] == "t-new"
+        assert strong[1]["turn_id"] == "t-old"
+
+    def test_cross_script_offset_and_margin_filter(self, db_conn, monkeypatch):
+        # 10 ターン以上の DB で背景ノイズ（margin 不足）を落とし、言語横断スパイクを通すこと
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        q_vec = [1.0] + [0.0] * 767
+
+        def vec_with_cos(c: float):
+            return [c, math.sqrt(max(0.0, 1.0 - c * c))] + [0.0] * 766
+
+        # 背景 10 ターン（cos = 0.78）
+        for i in range(10):
+            insert_memory(db_conn, str(uuid7()), f"[assistant] background item {i}", now, "o1", vec_with_cos(0.78), turn_id=f"bg-{i}")
+        # 言語横断（英語質問 → 日本語記録）で cos=0.805（0.815 - 0.015 = 0.80 以上、margin = 0.025 >= 0.015）
+        insert_memory(db_conn, str(uuid7()), "[assistant] 送料は5000円以上で無料になります。", now, "o1", vec_with_cos(0.805), turn_id="cross-hit")
+
+        monkeypatch.setattr(processor, "embed_query", lambda q: q_vec)
+        res = hybrid_search(db_conn, "When is shipping free?", dict(n3memory.DEFAULT_CONFIG, min_results=0))
+        strong = [r for r in res["results"] if not r["weak"]]
+        assert [r["turn_id"] for r in strong] == ["cross-hit"]
+
+        # 背景がすべて 0.805 付近で平坦（margin = 0.005 < 0.015）なら強い一致は 0 件に降格されること
+        db_conn.execute("DELETE FROM memories")
+        db_conn.execute("DELETE FROM memories_vec")
+        db_conn.execute("DELETE FROM memories_fts")
+        db_conn.execute("DELETE FROM memories_fts_bi")
+        db_conn.commit()
+        for i in range(10):
+            insert_memory(db_conn, str(uuid7()), f"[assistant] flat background {i}", now, "o1", vec_with_cos(0.815), turn_id=f"flat-{i}")
+        insert_memory(db_conn, str(uuid7()), "[assistant] flat top item", now, "o1", vec_with_cos(0.820), turn_id="flat-top")
+        res2 = hybrid_search(db_conn, "unrelated query", dict(n3memory.DEFAULT_CONFIG, min_results=0))
+        strong2 = [r for r in res2["results"] if not r["weak"]]
+        assert strong2 == []

@@ -128,54 +128,73 @@ _EN_QUESTION_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 行内を文単位に分割（日本語の句点・感嘆符・疑問符、英語の .!? + 空白）
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？])|(?<=[.!?])\s+")
+
 # 日本語: 実装依頼（関数・コード・結果・ファイル・ログ・ブラウザ等）の除外判定用
+# 句点・感嘆符・疑問符・読点・改行を越えない同一節内のみに限定する
 _JA_CODE_SUBJECT_RE = re.compile(
     r"(?:この|その|該当の?)?(?:関数|メソッド|クラス|コード|スクリプト|処理|結果|ファイル|データ|値|ログ|変数|配列|オブジェクト|ブラウザ|トークン)"
-    r"(?:は|には|を|に|の).*(?:保存|記録|記憶)しないで"
+    r"(?:は|には|を|に|の)[^。！？!?、,\r\n\u0085\u2028\u2029]*(?:保存|記録|記憶)しないで"
 )
 
-_JA_REFUSAL_PATTERNS = [
-    # 対象が会話・返答そのものである明示的な拒否
+# 独立した明示的な保存拒否（会話・返答そのものを指す表現・オフレコ）
+_JA_EXPLICIT_REFUSAL_PATTERNS = [
     re.compile(
         r"(?:この(?:会話|やり取り|やりとり|ターン|発言|メッセージ|返答|回答|内容|話)|これ|今回|今の(?:話|会話|やり取り))"
         r"(?:の|は|を)?(?:保存|記憶|記録)(?:は|を)?"
         r"(?:しないで(?:ください|ほしい|ね|よ)?|やめて(?:ください)?|止めて(?:ください)?|不要|なし|禁止)"
         + _JA_EXPLICIT_REFUSAL_END
     ),
-    # 対象を書かずに言い切る表現（文頭または句点直後から始まり、文末で終わる）
+    re.compile(r"オフレコ(?:で|にして|お願い)"),
+]
+
+# 対象を書かずに言い切る表現（文頭から始まり、文末で終わる）
+_JA_IMPLICIT_REFUSAL_PATTERNS = [
     re.compile(
-        r"(?:^|[。！!？?\r\n\u0085\u2028\u2029]\s*)"
+        r"^\s*"
         r"(?:(?:記憶に|メモリに)残さないで|覚えないで|記憶しないで|記録しないで|保存しないで)"
         r"(?:ください|ほしい|ね|よ)?"
         + _JA_REFUSAL_END
     ),
-    re.compile(r"オフレコ(?:で|にして|お願い)"),
 ]
+
+# 後方互換のための統合リスト
+_JA_REFUSAL_PATTERNS = _JA_EXPLICIT_REFUSAL_PATTERNS + _JA_IMPLICIT_REFUSAL_PATTERNS
+
+
+def _iter_sentences(text: str) -> Iterable[str]:
+    """テキストを行区切り（Unicode 改行含む）と文区切りで文単位に分割する。"""
+    for line in _UNICODE_LINEBREAK_RE.split(text):
+        line = line.strip()
+        if not line:
+            continue
+        for sent in _SENTENCE_SPLIT_RE.split(line):
+            sent = sent.strip()
+            if sent:
+                yield sent
 
 
 def is_save_refusal(text: str) -> bool:
-    """日本語・英語の明示的な保存拒否かを判定する。質問やコード実装依頼は False。"""
+    """日本語・英語の明示的な保存拒否かを文単位で判定する。質問やコード実装依頼は False。"""
     if not text or not text.strip():
         return False
-    # Unicode 改行でセグメント化して判定
-    segments = [seg.strip() for seg in _UNICODE_LINEBREAK_RE.split(text) if seg.strip()]
-    for seg in segments:
-        # 疑問文（質問）は保存拒否ではない
-        if seg.endswith("?") or seg.endswith("？"):
-            if _EN_QUESTION_PREFIX_RE.match(seg):
-                continue
-        # 英語パターン
-        for pat in _EN_REFUSAL_PATTERNS:
-            if pat.search(seg):
-                # 疑問文の途中に "why does ... never save ..." がある場合は除外
-                if seg.endswith("?") and _EN_QUESTION_PREFIX_RE.match(seg):
-                    continue
+    for sent in _iter_sentences(text):
+        # 英語の疑問文（質問）は英語拒否パターンをスキップ
+        is_en_question = (sent.endswith("?") or sent.endswith("？")) and bool(_EN_QUESTION_PREFIX_RE.match(sent))
+        if not is_en_question:
+            for pat in _EN_REFUSAL_PATTERNS:
+                if pat.search(sent):
+                    return True
+        # 日本語: 独立した明示的拒否は実装依頼より優先する
+        for pat in _JA_EXPLICIT_REFUSAL_PATTERNS:
+            if pat.search(sent):
                 return True
-        # 日本語パターン（関数・結果などの実装依頼は除外）
-        if _JA_CODE_SUBJECT_RE.search(seg):
+        # 同一節内の実装依頼（関数・ファイル・結果等）は対象省略拒否から除外
+        if _JA_CODE_SUBJECT_RE.search(sent):
             continue
-        for pat in _JA_REFUSAL_PATTERNS:
-            if pat.search(seg):
+        for pat in _JA_IMPLICIT_REFUSAL_PATTERNS:
+            if pat.search(sent):
                 return True
     return False
 
