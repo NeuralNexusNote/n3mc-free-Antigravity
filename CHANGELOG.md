@@ -39,6 +39,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`vector_min_margin: 0.015`), combined vector+FTS pass (`hybrid_min_cos: 0.795`, `hybrid_min_bm25: 7.0`),
   stricter FTS-only promotion (`fts_only_min_bm25: 12.0`, `fts_only_min_cos: 0.75`), and shorter-revision version
   ordering (`version_sim_threshold: 0.92`, `version_min_chars: 40`).
+- **CPU-only fact evidence verification (`fact_evidence_gate_enabled`, specification §5 step 5b)**:
+  demotes related-only records that lack support for an unregistered fact's explicit identifier, expected value
+  shape, or subject–attribute pair from `## Top matches` to `## Possibly related (weak matches — may be unrelated)`
+  (and excludes them from supplementary Q-A exchanges) without extra models or CLI/hook schema changes.
 
 ### Docs
 - Specifications (EN / JP): the restart request in §6 now goes at the very end of the completion report with nothing

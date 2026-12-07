@@ -133,6 +133,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "reply_sim_span": 0.15,
     "weak_related_bonus": 0.025,
     "pair_dedupe_enabled": True,
+    "fact_evidence_gate_enabled": True,
 }
 
 HEALTH_TIMEOUT = 5.0

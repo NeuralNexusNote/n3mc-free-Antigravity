@@ -571,7 +571,8 @@ PRAGMA wal_autocheckpoint = 1000;
   "reply_sim_floor":      0.80,
   "reply_sim_span":       0.15,
   "weak_related_bonus":   0.025,
-  "pair_dedupe_enabled":  true
+  "pair_dedupe_enabled":  true,
+  "fact_evidence_gate_enabled": true
 }
 ```
 
@@ -588,6 +589,7 @@ PRAGMA wal_autocheckpoint = 1000;
 - `reply_sim_rerank_enabled` / `reply_sim_alpha` / `reply_sim_floor` / `reply_sim_span`: 返答との近さで並べ直す処理（§5「検索結果の絞り込みと並べ方」の 2b）。既定は off。`0.80` と `0.15` は `multilingual-e5-base` で測った値で、埋め込みのモデルを替えるとコサインの分布が変わるので、測り直す。
 - `weak_related_bonus`: 弱い候補を補うときの関連語の加点の重み（規定値 `0.025`、§5「検索結果の絞り込みと並べ替え」の手順 7）。`0` で加点しない。
 - `pair_dedupe_enabled`: Top matches に出した分割を、Q-A の往復でもう一度出さない（§5「Q-A ペアリング契約」5）。
+- `fact_evidence_gate_enabled`: 短文の事実質問に対し、尋ねられた識別子・値型・主題と属性の裏づけを欠く関連記録を強い一致（Top matches）から弱い候補へ降格する CPU 根拠検証（規定値 `true`、§5「検索結果の絞り込みと並べ替え」の手順 5b）。`false` で無効化。
 - v1.3.x の `dedup_threshold` と `context_char_limit` は**廃止**。既存の `config.json` に残っていても読まれない（消さなくてよい）。
 - 値は引用符を付けずに書く（`"vector_min_cos": 0.83`）。型が違う値や許される範囲外の値は無視される（§3.5「許される値」）。
 - `config.json` を書き換えると `code_version` が変わり、次のコマンドでサーバーが自動で起動し直して新しい値が効く。
@@ -1653,6 +1655,7 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
    - 限界: 書き出しだけ同じ往復も版とみなされうる。全文を書き直さない新版（代表の分割が変わらない）は検出しない。
 4. **相対の足切り**: **`filter_score`** が、最も高い `filter_score` の `relative_min_score_ratio`（0.6）倍未満の結果を捨てる。ただし `_version_group` の印の付いた行は落とさない（古い版も残す）。手順 3 は位置の間で行を動かし、各位置は自分の `score` を保つ。`filter_score` も同じように位置とともに動く。
 5. **完全に同じ content の集約（`_collapse_identical_content`）**: content が完全に同じ結果は、いちばん上の位置に 1 件だけ残す。残す行の**順位の値**（`score`、`filter_score`、`cos_sim`、`keyword_relevance`、`_version_group`）はその位置の行のままにし、**それ以外のすべての値**（`id`、`timestamp`、`turn_id`、`rowid`、`session_id`、`agent_name` など）は**新しい記録**（`timestamp` が新しい。同じなら `id` が大きい）の行から取る。理由: 一部の値だけを移すと、行の `id` は新しい記録なのに `session_id` や `agent_name` は古い記録のものになり、差し込みの出典と、`id` で引いた記録が食い違う。
+   - **5b. 事実質問に対する CPU 根拠検証（`_filter_unsupported_fact_hits`、`fact_evidence_gate_enabled` が true のとき）**: 200 字以下・単一行の直接的な事実質問（疑問詞・疑問終助詞・`を教えて` などを含み、作業・実装依頼でないもの）について、強い候補の各往復（`turn_id` の全兄弟行と保存済み埋め込みを 1 回の SQL で取得。追加モデルは呼ばない）が回答根拠を持つか検証する。`[assistant` / `[claude` 行の非疑問文と、`[user` 行のうち述語を持つ平叙文だけを主張文（`assertion_text`）とし、次のいずれかに反する候補は強い一致から外して実際の `(cos_sim, keyword_relevance)` を持つ弱い候補（手順 7 のプール）へ降格する（これにより手順 8 の `pairs` からも外れる）: (i) 引用符内の語、大文字小文字混在・英数字の技術識別子、同一文字体系での大文字略語・文中固有名詞（`OS`・`AWS`・`GCP`・`DB`・`URL`・`CDN` は具体製品・リージョン・ホスト名等での充足を認める）が往復全文にない、または対立環境・OS（`iOS` vs `Android`、`ステージング/staging` vs `本番/production`、`インバウンド` vs `アウトバウンド`）の逆側しか書かれていない、(ii) 手順質問でない直接の値質問（時刻 `何時/what time`、金額 `いくら/how much`、割合 `何%`、文字数 `何文字`、ピクセル数 `何px`、ファイルサイズ上限、曜日 `何曜日/which weekday`、電話番号、メールアドレス、日数・回数・人数・世代数）で主張文に対応する値表現がない、(iii) 同一文字体系の『主題 の 属性』や英語の `Which/What <属性>`・所有格 `<主題>'s <属性>` で、返答ベクトル類似度 `reply_cos` が高い言い換え域（`0.855`、名前・人物質問は `0.865`）に届かないまま「主題だけ一致して属性の語幹・値がない」または「属性語または値型だけ一致して純粋名詞の主題が一致しない（`reply_cos < 0.85`）」状態にある。SQL エラー時は結果を変えない。
 6. **turn_id ごとの 2 件の上限**（上記「Top-K のチャンク重複対策」）と `search_result_limit`。
 7. **弱い候補による最低件数の補充**: 手順 6 の後に残った結果が `min(min_results, search_result_limit)` 件に満たないとき、**この検索で取得したが手順 1・2・4 で落ちた候補**から、足りない分を足す。
    - 弱い候補になるのは、手順 1 の `vector_min_cos` で落ちたベクトル候補（**実際の `cos_sim` で計算する**。FTS のみヒットとしての `0.0` ではない）と、`min_score`（手順 2）・相対の足切り（手順 4）で落ちた結果。手順 1 で落ちて FTS にもヒットした記録は、実際の `cos_sim` と `keyword_relevance` を持つ 1 件の候補とする。`filter_score` が `1e-6` 未満（類似度もキーワードも寄与なし。float32 のベクトルの L2 → cos の変換では、直交するベクトルでも約 `1e-7` が残るので、ちょうど `0` とは比べない）の候補は足さない。`since` / `until` の範囲は普通の結果と同じく効く（弱い候補も同じ絞り込み済みの検索から来る）。

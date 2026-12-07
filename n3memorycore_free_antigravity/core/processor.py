@@ -11,6 +11,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .database import (
+    _EN_STOPWORDS,
     check_exact_duplicate,
     count_memories,
     delete_memory,
@@ -674,6 +675,698 @@ def _compute_weak_related_bonuses(
     return bonuses
 
 
+# --- 手順 5b: 未登録事実への関連記録誤提示を抑止する CPU 根拠検証 ---
+
+_JA_ACTION_REQ_RE = re.compile(
+    r"(?:して|やって|作って|書いて|直して|修正して|追加して|削除して|変更して|更新して|実装して|"
+    r"試して|確認して|見て|整理して|まとめて|反映して)"
+    r"(?:ください|もらえ|くれ|ほしい|いただけ|[。！!]?$)|"
+    r"(?:しても|やっても)(?:いい|よい|大丈夫)(?:ですか|[？?])"
+)
+_EN_ACTION_REQ_RE = re.compile(
+    r"^\s*(?:please\b|(?:can|could|would|will)\s+you\b|let'?s\b|"
+    r"(?:summarise|summarize|update|fix|create|write|add|remove|delete|implement|refactor)\b)",
+    re.IGNORECASE,
+)
+_JA_FACT_QUESTION_RE = re.compile(
+    r"(?:何|なに|なんの|なぜ|なんで|どうして|いつ|どこ|どれ|どの|どっち|どちら|"
+    r"誰|だれ|いくら|いくつ|どのくらい|どれくらい)|"
+    r"[？?]$|(?:ですか|ますか|ましたか|でしたか|だっけ|っけ|かな|かしら)[。！!]?$|"
+    r"を教えて(?:ください)?[。！!]?$"
+)
+_EN_FACT_QUESTION_RE = re.compile(
+    r"^\s*(?:(?:what|which|who|whom|whose|when|where|why|how)\b|"
+    r"(?:is|are|was|were|do|does|did|has|have|had|can|could|should|would)\b.+\?\s*$)",
+    re.IGNORECASE,
+)
+_PROCEDURAL_QUERY_RE = re.compile(
+    r"(?:手順|やり方|直し方|設定方法|変更方法|\bhow\s+to\b)",
+    re.IGNORECASE,
+)
+_EVIDENCE_SENT_SPLIT_RE = re.compile(r"(?<=[。！？!?])|(?<=\.)\s+|\r?\n")
+_DECLARATIVE_USER_RE = re.compile(
+    r"(?:です|ます|でした|ました|である|だ[。！!]|にした|にします|に決めた|に決めました|を採用)[。！!]?$|"
+    r"\b(?:is|are|was|were|chose|uses?|runs?|keeps?|allows?|moved)\b",
+    re.IGNORECASE,
+)
+_QUOTED_IDENT_RE = re.compile(
+    r"「([^」]{2,40})」|『([^』]{2,40})』|`([^`]{2,40})`|(?<![A-Za-z0-9])\"([^\"]{2,40})\"(?![A-Za-z0-9])"
+)
+_MIXED_CASE_IDENT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Z]{2,}[a-z]+[A-Za-z0-9]*)(?![A-Za-z0-9])"
+)
+_ALNUM_IDENT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:v\d+(?:\.\d+)+|[A-Za-z]{2,}\d+[A-Za-z0-9]*|\d+[A-Za-z]{2,}[A-Za-z0-9]*)(?![A-Za-z0-9])"
+)
+_UNIT_TOKEN_RE = re.compile(
+    r"^\d+(?:px|pt|em|rem|ms|sec|s|min|m|hr|hrs|h|b|kb|mb|gb|tb|kib|mib|gib|tib|hz|fps|am|pm|st|nd|rd|th)$",
+    re.IGNORECASE,
+)
+_UPPER_ACRONYM_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,6}(?![A-Za-z0-9])")
+_UPPER_SKIP = frozenset(
+    {
+        "WHAT", "WHICH", "WHO", "WHOM", "WHOSE", "WHEN", "WHERE", "WHY", "HOW",
+        "AND", "OR", "NOT", "THE", "FOR", "ARE", "WAS", "WERE", "DID", "DOES", "CAN",
+    }
+)
+_MID_PROPER_NOUN_RE = re.compile(r"\b[A-Z][a-z]{2,}\b")
+_EN_PROPER_SKIP = frozenset(
+    {
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+        "January", "February", "March", "April", "May", "June", "July", "August",
+        "September", "October", "November", "December",
+    }
+)
+_CATEGORY_INSTANCE_PATTERNS: Dict[str, re.Pattern[str]] = {
+    "os": re.compile(
+        r"\b(?:os|windows(?:-\w+)?|linux|ubuntu|debian|macos|darwin|centos|rhel|alpine|android|ios)\b",
+        re.IGNORECASE,
+    ),
+    "aws": re.compile(
+        r"\b(?:aws|amazon|s3|ec2|ecs|eks|rds|lambda|cloudfront|dynamodb|route\s*53|iam|"
+        r"[a-z]{2}-(?:north|south|east|west|central)[a-z]*-\d)\b",
+        re.IGNORECASE,
+    ),
+    "gcp": re.compile(
+        r"\b(?:gcp|google\s+cloud|bigquery|gke|gcs|cloud\s+run|firestore)\b",
+        re.IGNORECASE,
+    ),
+    "db": re.compile(
+        r"\b(?:db|database|postgres\w*|mysql|mariadb|sqlite\w*|redis|mongodb|dynamodb|oracle)\b|データベース",
+        re.IGNORECASE,
+    ),
+    "url": re.compile(r"https?://|\b[a-z0-9-]+(?:\.[a-z0-9-]+){2,}\b", re.IGNORECASE),
+    "uri": re.compile(r"https?://|\b[a-z0-9-]+(?:\.[a-z0-9-]+){2,}\b", re.IGNORECASE),
+    "cdn": re.compile(r"\b(?:cdn|cloudfront|cloudflare|fastly|akamai)\b", re.IGNORECASE),
+}
+_CONTRASTING_PAIRS: Tuple[Tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (re.compile(r"\bios\b", re.IGNORECASE), re.compile(r"\bandroid\b", re.IGNORECASE)),
+    (
+        re.compile(r"\binbound\b|インバウンド", re.IGNORECASE),
+        re.compile(r"\boutbound\b|アウトバウンド", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"ステージング|\bstaging\b|\bstg\b", re.IGNORECASE),
+        re.compile(r"本番|\bprod(?:uction)?\b", re.IGNORECASE),
+    ),
+)
+
+_TYPED_FACT_RULES: Tuple[Tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    # 時刻（何時 / what time）
+    (
+        re.compile(
+            r"何時(?!間|代|期)|"
+            r"(?:開始|終了|開館|閉館|開店|閉店|開場|閉場|集合|出発|到着|チェックイン|チェックアウト|バックアップ)"
+            r"(?:の)?(?:時刻|時間)(?:は|って何時|を教えて)|"
+            r"\bwhat\s+time\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\d{1,2}\s*[:：]\s*\d{2}|(?:\d+|[一二三四五六七八九十〇零]+)\s*時(?!間|代|点|期)|"
+            r"\b\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?)\b|正午|深夜|午前|午後|\b(?:noon|midnight)\b|"
+            r"24\s*時間|未定|\bundecided\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # 金額・料金・予算（いくら / how much）
+    (
+        re.compile(
+            r"いくら|何円|何ドル|"
+            r"(?:料金|価格|費用|単価|予算|参加費|会費|月額|年額|家賃|運賃)(?:は[？?]?$|はいくら|って何円|を教えて)|"
+            r"\bhow\s+much\b[^?\n]{0,80}\b(?:cost|price|fee|budget|rent|fare|spend|pay|allow|can)\b|"
+            r"\bwhat(?:'s|\s+is|\s+was)\s+the\s+(?:[a-z]+\s+){0,2}(?:price|fee|cost|budget)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"[$€£¥￥]\s*\d|"
+            r"[\d一二三四五六七八九十百千万億.,]+\s*(?:万?\s*円|ドル|ユーロ|ポンド|yen\b|dollars?\b|euros?\b|pounds?\b)|"
+            r"\b(?:USD|JPY|EUR|GBP)\s*\d|\d\s*(?:USD|JPY|EUR|GBP)\b|"
+            r"無料|無償|タダ|\bfree\b|\bno\s+charge\b|未定|\bundecided\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # 割合・税率（何% / 消費税率 / what percentage）
+    (
+        re.compile(
+            r"何\s*[％%]|何パーセント|(?:消費税率|税率|割引率|還元率)(?:は[？?]?$|を教えて)|\bwhat\s+percentage\b",
+            re.IGNORECASE,
+        ),
+        re.compile(r"\d+(?:\.\d+)?\s*(?:[％%]|パーセント|percent\b|割)|0\.\d+|未定|\bundecided\b", re.IGNORECASE),
+    ),
+    # 文字数（何文字 / how many characters / password length）
+    (
+        re.compile(
+            r"何文字|\bhow\s+many\s+characters\b|\bhow\s+long\b[^?\n]{0,40}\bpassword\b",
+            re.IGNORECASE,
+        ),
+        re.compile(r"(?:\d+|[一二三四五六七八九十百]+)\s*(?:文字|字|characters?|chars?)\b", re.IGNORECASE),
+    ),
+    # ピクセル数（何ピクセル / 何px）
+    (
+        re.compile(r"何\s*(?:ピクセル|px)\b|\bhow\s+many\s+pixels\b", re.IGNORECASE),
+        re.compile(r"\d+\s*(?:px|ピクセル|pixels?)\b", re.IGNORECASE),
+    ),
+    # ファイルサイズ上限（ファイル...サイズ / biggest file / maximum upload size）
+    (
+        re.compile(
+            r"ファイル[^？?\n]{0,16}サイズ|(?:上限|最大)サイズ[^？?\n]{0,12}ファイル|"
+            r"\bbiggest\s+file\b|\bmax(?:imum)?\s+(?:file|upload)\s+size\b",
+            re.IGNORECASE,
+        ),
+        re.compile(r"\d+(?:\.\d+)?\s*(?:[KMGT]i?B|bytes?|バイト)\b|無制限|\bunlimited\b", re.IGNORECASE),
+    ),
+    # 曜日（何曜日 / which weekday）
+    (
+        re.compile(
+            r"何曜日|いけない曜日|\b(?:which|what)\s+(?:weekday|day\s+of\s+the\s+week)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"[月火水木金土日]曜|\b(?:mon|tue|tues|wed|wednes|thu|thur|thurs|fri|sat|satur|sun)(?:day)?s?\b|"
+            r"毎日|平日|週末|\b(?:daily|weekdays?|weekends?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # 電話番号
+    (
+        re.compile(
+            r"(?:電話番号|連絡先番号|内線番号)(?:は[？?]?$|を教えて)|\b(?:phone|telephone|extension)\s+number\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"(?<!\d)\+?(?:\d[ ()\-‐‑–—]{0,2}){3,14}\d(?!\d)|"
+            r"(?:電話|連絡先|内線).*(?:なし|未登録|非公開|ありません)|\b(?:unlisted|none)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # メールアドレス
+    (
+        re.compile(r"メールアドレス(?:は[？?]?$|を教えて)|\be-?mail\s+address\b", re.IGNORECASE),
+        re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|メールアドレス.*(?:なし|未登録|ありません)", re.IGNORECASE),
+    ),
+    # 日数・回数・人数・世代数
+    (
+        re.compile(
+            r"何日間?|何回|何人(?:ですか|いますか|まで|[？?]|$)|"
+            r"\bhow\s+many\s+(?:days|generations|calls|requests|people|staff|employees|members|times)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"(?:\d+|[一二三四五六七八九十百千万]+)\s*"
+            r"(?:日|日間|営業日|週間|週|か月|ヶ月|カ月|月|年|回|度|リクエスト|件|人|名|世代|"
+            r"generations?|days?|weeks?|months?|years?|calls?|requests?|people|staff|employees|members|times)|"
+            r"ひとり|ふたり|毎日|毎週|毎月|無制限|\bunlimited\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_JA_TEMPORAL_OR_DEICTIC = frozenset(
+    {
+        "今日", "明日", "昨日", "今週", "来週", "先週", "今月", "来月", "先月",
+        "今年", "来年", "昨年", "去年", "毎日", "毎週", "毎月", "毎年",
+        "現在", "今", "次", "前回", "今回", "私", "僕", "俺", "自分", "うち", "弊社", "当社", "社内",
+        "未登録",
+    }
+)
+_JA_INTERROGATIVE_SEGS = frozenset({"どこ", "どの", "何", "なに", "なん", "誰", "だれ", "いつ", "どれ", "どちら"})
+_JA_META_ATTRS = frozenset(
+    {
+        "名前", "氏名", "名称", "呼び名", "ルール", "決まり", "設定", "方法", "やり方", "手順",
+        "書き方", "付け方", "使い方", "扱い", "意味", "理由", "内容", "詳細", "情報", "一覧",
+        "種類", "値", "測定値", "番号", "型番", "時刻", "時間", "日程", "スケジュール", "場所",
+        "先", "こと", "もの",
+    }
+)
+_JA_CLAUSAL_END_RE = re.compile(
+    r"(?:する|なる|いる|ある|れる|られる|せる|させる|できる|ない|たい|た|だ|いく|くる|おく|みる)$"
+)
+_JA_CLAUSE_PARTICLE_RE = re.compile(r"[がをにでへと]")
+_JA_KANJI_RUN_RE = re.compile(r"[\u3400-\u9fff\u3005-\u3007]+")
+_JA_KATA_RUN_RE = re.compile(r"[\u30a0-\u30ffー]{2,}")
+_JA_ASCII_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]+")
+_JA_GENERIC_KANJI_1 = frozenset({"物", "事", "者", "人", "方", "所", "先", "側", "用", "化", "性", "的"})
+_JA_KANJI_3_SUFFIX = frozenset(
+    {"録", "者", "層", "率", "額", "費", "料", "代", "室", "店", "社", "局", "部", "課", "長", "員", "名", "値", "税"}
+)
+_JA_GENERIC_PREFIX_2 = frozenset({"利用", "使用", "基本", "現在", "標準", "通常", "初期", "最大", "最小", "上限", "下限"})
+_JA_FACET_VALUE_PATTERNS: Tuple[Tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (re.compile(r"年齢"), re.compile(r"\d+\s*(?:代|歳|才)")),
+    (
+        re.compile(r"頻度"),
+        re.compile(r"毎日|毎週|毎月|毎年|四半期|半期|週に|月に|年に|日に|(?:\d+|[一二三四五六七八九十]+)(?:回|度)"),
+    ),
+    (re.compile(r"ポート"), re.compile(r"\b\d{2,5}\b")),
+    (re.compile(r"期限|締切|申込|申し込み"), re.compile(r"\d{1,2}\s*月\s*\d{1,2}\s*日|\d+\s*日")),
+)
+
+_EN_META_WORDS = frozenset(
+    {
+        "name", "named", "names", "called", "call", "rule", "rules", "setting", "settings",
+        "policy", "policies", "info", "information", "detail", "details", "value", "values",
+        "tool", "tools", "service", "services", "system", "option", "options", "kind", "type",
+        "way", "method", "format", "thing", "one", "person", "people",
+        "pick", "picked", "chose", "choose", "carry", "carries", "manage", "manages",
+        "serve", "serves", "hold", "holds", "handle", "handles", "store", "stores",
+        "include", "includes", "support", "supported", "minimum", "maximum",
+        "biggest", "largest", "smallest", "current", "currently", "large", "small",
+    }
+)
+_EN_VALUE_NOUN_PATTERNS: Dict[str, re.Pattern[str]] = {
+    "hostname": re.compile(r"\b(?:hostname|host|domain)\b|\b[a-z0-9-]+(?:\.[a-z0-9-]+){2,}\b", re.IGNORECASE),
+    "domain": re.compile(r"\b(?:domain|hostname)\b|\b[a-z0-9-]+(?:\.[a-z0-9-]+){2,}\b", re.IGNORECASE),
+    "region": re.compile(
+        r"\bregion\b|\b[a-z]{2}-(?:north|south|east|west|central)[a-z]*-\d\b",
+        re.IGNORECASE,
+    ),
+    "rate": re.compile(r"\brate\b|\b0\.\d+\b|\d+(?:\.\d+)?\s*%", re.IGNORECASE),
+    "port": re.compile(r"\bport\b|\b:\d{2,5}\b", re.IGNORECASE),
+    "carrier": re.compile(
+        r"\b(?:carrier|courier|ship(?:s|ped|ping|ments?)?|deliver(?:s|ed|y|ies)?|freight|dhl|fedex|ups)\b",
+        re.IGNORECASE,
+    ),
+    "courier": re.compile(
+        r"\b(?:carrier|courier|ship(?:s|ped|ping|ments?)?|deliver(?:s|ed|y|ies)?|freight|dhl|fedex|ups)\b",
+        re.IGNORECASE,
+    ),
+    "color": re.compile(
+        r"\b(?:colou?rs?|red|blue|green|yellow|orange|purple|pink|brown|black|white|gr[ae]y|"
+        r"navy|teal|cyan|magenta|gold|silver|ivory|beige|sand|coral|amber|indigo|violet|crimson|emerald)\b|"
+        r"#[0-9a-f]{3,6}\b",
+        re.IGNORECASE,
+    ),
+    "colors": re.compile(
+        r"\b(?:colou?rs?|red|blue|green|yellow|orange|purple|pink|brown|black|white|gr[ae]y|"
+        r"navy|teal|cyan|magenta|gold|silver|ivory|beige|sand|coral|amber|indigo|violet|crimson|emerald)\b|"
+        r"#[0-9a-f]{3,6}\b",
+        re.IGNORECASE,
+    ),
+}
+_EN_WHICH_HEAD_RE = re.compile(
+    r"^\s*(?:which|what)\s+(?:(?:minimum|maximum|current|default|primary|main|official|shipping|delivery|cloud)\s+)*"
+    r"([A-Za-z][A-Za-z0-9_-]{1,24})\b",
+    re.IGNORECASE,
+)
+_EN_POSSESSIVE_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9_-]+(?:\s+[A-Za-z][A-Za-z0-9_-]+)?)'s\s+([^?.!]+)",
+    re.IGNORECASE,
+)
+
+
+def _is_fact_question(query: str) -> bool:
+    """短文の直接的な事実質問かどうかを判定する（作業依頼・キーワード検索は除外）。"""
+    q = (query or "").strip()
+    if not q or "\n" in q or "\r" in q or len(q) > 200:
+        return False
+    if _CJK_SCRIPT_RE.search(q):
+        if _JA_ACTION_REQ_RE.search(q):
+            return False
+        return bool(_JA_FACT_QUESTION_RE.search(q))
+    if _EN_ACTION_REQ_RE.search(q):
+        return False
+    return bool(_EN_FACT_QUESTION_RE.search(q))
+
+
+def _ascii_ident_matches(ident: str, full_lower: str, full_words: Sequence[str]) -> bool:
+    il = ident.lower()
+    cat_pat = _CATEGORY_INSTANCE_PATTERNS.get(il)
+    if cat_pat is not None and cat_pat.search(full_lower):
+        return True
+    if len(il) <= 3:
+        for w in full_words:
+            if w == il or il in re.split(r"[._-]", w):
+                return True
+        return False
+    if il in full_lower:
+        return True
+    if len(il) >= 5:
+        stem = il[:5]
+        for w in full_words:
+            if w.startswith(stem) or (len(w) >= 5 and il.startswith(w)):
+                return True
+    return False
+
+
+def _ja_segment_stems(seg: str) -> List[str]:
+    """日本語の名詞句セグメントから照合用の語幹候補を抽出する。"""
+    s = seg.strip()
+    s = re.sub(r"^(?:お|ご)", "", s)
+    s = re.sub(r"(?:さん|様|氏|殿|ちゃん|くん)$", "", s)
+    stems: List[str] = []
+    for m in _JA_ASCII_RUN_RE.finditer(s):
+        stems.append(m.group(0).lower())
+    for m in _JA_KATA_RUN_RE.finditer(s):
+        stems.append(m.group(0).lower())
+    for m in _JA_KANJI_RUN_RE.finditer(s):
+        k = m.group(0)
+        if len(k) == 1:
+            if k not in _JA_GENERIC_KANJI_1:
+                stems.append(k)
+        elif len(k) == 2:
+            stems.append(k)
+        elif len(k) == 3:
+            stems.append(k)
+            if k[2] in _JA_KANJI_3_SUFFIX:
+                stems.append(k[:2])
+        else:
+            stems.append(k)
+            if k[:2] not in _JA_GENERIC_PREFIX_2:
+                stems.append(k[:2])
+            else:
+                stems.append(k[-2:])
+    return stems
+
+
+def _ja_segment_matches(seg: str, text: str) -> bool:
+    tl = text.lower()
+    for pat_q, pat_v in _JA_FACET_VALUE_PATTERNS:
+        if pat_q.search(seg) and pat_v.search(text):
+            return True
+    stems = _ja_segment_stems(seg)
+    if not stems:
+        return True
+    return any(st in tl for st in stems)
+
+
+def _extract_ja_entity_facet_segments(query: str) -> Tuple[List[str], bool]:
+    """日本語の『主題 の 属性』質問から実質セグメント列と名前・人物質問フラグを返す。"""
+    q = re.sub(r"[？?。！!]+$", "", query.strip()).strip()
+    asks_name_or_who = bool(re.search(r"の(?:名前|氏名|名称)|誰|だれ", q))
+
+    m_teach = re.search(r"^(.+?)を教えて(?:ください)?$", q)
+    if m_teach:
+        topic = m_teach.group(1).strip()
+    else:
+        q_clean = re.sub(r"(?:ですか|ますか|でしたか|ましたか|だっけ|っけ|かな|かしら)$", "", q).strip()
+        # 主題提示の「は」「って」「とは」で主題部を切り出す
+        m_top = re.match(r"^(.+?)(?:とは|って|は)(.*)$", q_clean)
+        if not m_top:
+            return ([], asks_name_or_who)
+        topic = m_top.group(1).strip()
+
+    if "の" not in topic:
+        return ([], asks_name_or_who)
+
+    raw_parts = [p.strip() for p in topic.split("の") if p.strip()]
+    if len(raw_parts) < 2:
+        return ([], asks_name_or_who)
+
+    # 連体修飾ではなく準体助詞・節を含む「の」（〜するの、〜で避けるべき…）は対象外
+    for idx, part in enumerate(raw_parts[:-1]):
+        if _JA_CLAUSAL_END_RE.search(part) or _JA_CLAUSE_PARTICLE_RE.search(part):
+            return ([], asks_name_or_who)
+    if _JA_CLAUSE_PARTICLE_RE.search(raw_parts[-1]):
+        return ([], asks_name_or_who)
+
+    segs = [
+        p
+        for p in raw_parts
+        if p not in _JA_TEMPORAL_OR_DEICTIC and p not in _JA_INTERROGATIVE_SEGS
+    ]
+    while len(segs) >= 2 and segs[-1] in _JA_META_ATTRS:
+        segs.pop()
+    return (segs, asks_name_or_who)
+
+
+def _en_word_matches(word: str, text_lower: str, text_words: Sequence[str], assertion_text: str) -> bool:
+    wl = word.lower()
+    val_pat = _EN_VALUE_NOUN_PATTERNS.get(wl)
+    if val_pat is not None and (val_pat.search(assertion_text) or val_pat.search(text_lower)):
+        return True
+    cat_pat = _CATEGORY_INSTANCE_PATTERNS.get(wl)
+    if cat_pat is not None and cat_pat.search(text_lower):
+        return True
+    if wl in text_lower:
+        return True
+    if len(wl) >= 4:
+        plen = 4 if len(wl) <= 5 else 5
+        stem = wl[:plen]
+        for tw in text_words:
+            if tw.startswith(stem) or (len(tw) >= 4 and wl.startswith(tw[:4])):
+                return True
+    return False
+
+
+def _filter_unsupported_fact_hits(
+    conn: Any,
+    q_text: str,
+    strong: List[Dict[str, Any]],
+    weak_pool: Dict[str, Dict[str, Any]],
+    records_by_id: Dict[str, Dict[str, Any]],
+    raw_cos_by_id: Dict[str, float],
+    kw_rel_by_id: Dict[str, float],
+    query_vec: Optional[Sequence[float]],
+    make_item_fn: Any,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """手順 5b: 事実質問に対し、尋ねられた識別子・属性・値型の根拠を欠く候補を弱い候補へ降格する。"""
+    if not strong or not _is_fact_question(q_text):
+        return strong
+
+    # 強い候補に含まれる turn_id の兄弟行と埋め込みを 1 回の SQL で取得
+    turn_ids = sorted({it["turn_id"] for it in strong if it.get("turn_id")})
+    rows_by_turn: Dict[str, List[Dict[str, Any]]] = {}
+    if turn_ids:
+        try:
+            placeholders = ",".join("?" for _ in turn_ids)
+            fetched = conn.execute(
+                f"""
+                SELECT m.rowid, m.id, m.content, m.timestamp, m.turn_id, mv.embedding
+                FROM memories AS m
+                LEFT JOIN memories_vec AS mv ON mv.rowid = m.rowid
+                WHERE m.turn_id IN ({placeholders})
+                ORDER BY m.rowid ASC
+                """,
+                turn_ids,
+            ).fetchall()
+            for r in fetched:
+                ts = r["timestamp"]
+                if since and ts < since:
+                    continue
+                if until and ts > until:
+                    continue
+                rows_by_turn.setdefault(r["turn_id"], []).append(
+                    {
+                        "rowid": r["rowid"],
+                        "id": r["id"],
+                        "content": r["content"],
+                        "timestamp": ts,
+                        "turn_id": r["turn_id"],
+                        "embedding": r["embedding"],
+                    }
+                )
+        except Exception:
+            return strong
+
+    # クエリ側の明示識別子抽出
+    quoted_idents: List[str] = []
+    for m in _QUOTED_IDENT_RE.finditer(q_text):
+        val = next((g for g in m.groups() if g), "")
+        if val:
+            quoted_idents.append(val.strip())
+
+    universal_ascii_idents: List[str] = []
+    for m in _MIXED_CASE_IDENT_RE.finditer(q_text):
+        universal_ascii_idents.append(m.group(0))
+    for m in _ALNUM_IDENT_RE.finditer(q_text):
+        tok = m.group(0)
+        if not _UNIT_TOKEN_RE.match(tok):
+            universal_ascii_idents.append(tok)
+
+    q_has_cjk = bool(_CJK_SCRIPT_RE.search(q_text))
+    if q_has_cjk:
+        for m in _MID_PROPER_NOUN_RE.finditer(q_text):
+            tok = m.group(0)
+            if tok not in _EN_PROPER_SKIP and tok.lower() not in _EN_STOPWORDS:
+                universal_ascii_idents.append(tok)
+    same_script_ascii_idents: List[str] = []
+    for m in _UPPER_ACRONYM_RE.finditer(q_text):
+        tok = m.group(0)
+        if tok not in _UPPER_SKIP:
+            same_script_ascii_idents.append(tok)
+    if not q_has_cjk:
+        first_space = q_text.strip().find(" ")
+        tail_q = q_text.strip()[first_space + 1 :] if first_space != -1 else ""
+        for m in _MID_PROPER_NOUN_RE.finditer(tail_q):
+            tok = m.group(0)
+            if tok not in _EN_PROPER_SKIP and tok.lower() not in _EN_STOPWORDS:
+                same_script_ascii_idents.append(tok)
+
+    is_procedural = bool(_PROCEDURAL_QUERY_RE.search(q_text))
+    active_typed_rules = (
+        []
+        if is_procedural
+        else [val_re for q_re, val_re in _TYPED_FACT_RULES if q_re.search(q_text)]
+    )
+
+    ja_segs, ja_asks_name_or_who = _extract_ja_entity_facet_segments(q_text) if q_has_cjk else ([], False)
+
+    en_substantive: List[str] = []
+    en_which_head: Optional[str] = None
+    en_poss_pair: Optional[Tuple[List[str], List[str]]] = None
+    if not q_has_cjk:
+        for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", q_text):
+            wl = w.lower()
+            if wl not in _EN_STOPWORDS and wl not in _EN_META_WORDS:
+                if wl not in en_substantive:
+                    en_substantive.append(wl)
+        m_wh = _EN_WHICH_HEAD_RE.search(q_text)
+        if m_wh:
+            cand_h = m_wh.group(1).lower()
+            if cand_h not in _EN_STOPWORDS and cand_h not in _EN_META_WORDS:
+                en_which_head = cand_h
+        m_poss = _EN_POSSESSIVE_RE.search(q_text)
+        if m_poss:
+            owner_w = [
+                w.lower()
+                for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", m_poss.group(1))
+                if w.lower() not in _EN_STOPWORDS
+            ]
+            facet_w = [
+                w.lower()
+                for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", m_poss.group(2))
+                if w.lower() not in _EN_STOPWORDS and w.lower() not in _EN_META_WORDS
+            ]
+            if owner_w and facet_w:
+                en_poss_pair = (owner_w, facet_w)
+
+    turn_decision_cache: Dict[str, bool] = {}
+
+    def _is_supported(item: Dict[str, Any]) -> bool:
+        tid = item.get("turn_id")
+        cache_key = f"turn:{tid}" if tid else f"id:{item['id']}"
+        if cache_key in turn_decision_cache:
+            return turn_decision_cache[cache_key]
+
+        turn_rows = rows_by_turn.get(tid) if tid and tid in rows_by_turn else [item]
+        full_parts: List[str] = []
+        assert_parts: List[str] = []
+        reply_cos_vals: List[float] = []
+
+        has_assistant_row = any(_is_assistant_content(r["content"]) for r in turn_rows)
+
+        for r in turn_rows:
+            raw_c = r["content"]
+            clean_c = fts_index_text(raw_c)
+            full_parts.append(clean_c)
+            is_asst = _is_assistant_content(raw_c)
+            is_user = raw_c.startswith("[user")
+
+            if query_vec is not None and (is_asst or not has_assistant_row):
+                blob = r.get("embedding")
+                if blob is not None:
+                    reply_cos_vals.append(_cos_vecs(query_vec, deserialize_vector(blob)))
+                elif r["id"] in raw_cos_by_id:
+                    reply_cos_vals.append(raw_cos_by_id[r["id"]])
+
+            for sent in _EVIDENCE_SENT_SPLIT_RE.split(clean_c):
+                s_strip = sent.strip()
+                if not s_strip or s_strip.endswith(("?", "？")):
+                    continue
+                if is_asst or not is_user or _DECLARATIVE_USER_RE.search(s_strip):
+                    assert_parts.append(s_strip)
+
+        full_text = " ".join(full_parts)
+        assertion_text = " ".join(assert_parts)
+        full_lower = full_text.lower()
+        full_words = re.findall(r"[a-z0-9][a-z0-9._-]*", full_lower)
+        max_reply_cos = max(reply_cos_vals) if reply_cos_vals else float(item.get("cos_sim", 0.0))
+        cross_script = _is_cross_script(q_text, full_text)
+
+        # 1. 引用識別子・技術識別子・対立環境チェック
+        for qi in quoted_idents:
+            if qi.lower() not in full_lower:
+                turn_decision_cache[cache_key] = False
+                return False
+
+        for ident in universal_ascii_idents:
+            if not _ascii_ident_matches(ident, full_lower, full_words):
+                turn_decision_cache[cache_key] = False
+                return False
+
+        if not cross_script:
+            for ident in same_script_ascii_idents:
+                if not _ascii_ident_matches(ident, full_lower, full_words):
+                    turn_decision_cache[cache_key] = False
+                    return False
+
+        for pat_a, pat_b in _CONTRASTING_PAIRS:
+            q_a, q_b = bool(pat_a.search(q_text)), bool(pat_b.search(q_text))
+            if q_a and not q_b:
+                if pat_b.search(full_text) and not pat_a.search(full_text):
+                    turn_decision_cache[cache_key] = False
+                    return False
+            elif q_b and not q_a:
+                if pat_a.search(full_text) and not pat_b.search(full_text):
+                    turn_decision_cache[cache_key] = False
+                    return False
+
+        # 2. 値型が定まる事実質問の値存在チェック（質問文ではなく平叙の主張文で照合）
+        for val_re in active_typed_rules:
+            if not assertion_text or not val_re.search(assertion_text):
+                turn_decision_cache[cache_key] = False
+                return False
+
+        # 3. 同一文字体系での主題・属性（エンティティ・ファセット）裏づけチェック
+        if not cross_script:
+            if q_has_cjk and len(ja_segs) >= 2:
+                subjects = ja_segs[:-1]
+                facet = ja_segs[-1]
+                subj_hit = any(_ja_segment_matches(s, full_text) for s in subjects)
+                facet_ok = bool(assertion_text) and _ja_segment_matches(facet, assertion_text)
+                facet_lex_in_full = any(st in full_lower for st in _ja_segment_stems(facet))
+                cos_cap = 0.865 if ja_asks_name_or_who else 0.855
+                if subj_hit and not facet_ok and max_reply_cos < cos_cap:
+                    # 主題のみ一致し、尋ねられた属性が主張文に存在しない
+                    turn_decision_cache[cache_key] = False
+                    return False
+                if not subj_hit and (facet_lex_in_full or bool(active_typed_rules)) and max_reply_cos < 0.85:
+                    # 属性語または値型だけ一致し、純粋名詞の主題がまったく一致しない別対象の記録
+                    pure_noun_subj = all(not re.search(r"[\u3040-\u309f]", s) for s in subjects)
+                    if pure_noun_subj:
+                        turn_decision_cache[cache_key] = False
+                        return False
+            elif not q_has_cjk and en_substantive:
+                assert_lower = assertion_text.lower()
+                assert_words = re.findall(r"[a-z0-9][a-z0-9._-]*", assert_lower)
+                if en_which_head and max_reply_cos < 0.855:
+                    if not _en_word_matches(en_which_head, full_lower, full_words, assertion_text):
+                        turn_decision_cache[cache_key] = False
+                        return False
+                if en_poss_pair and max_reply_cos < 0.855:
+                    owner_w, facet_w = en_poss_pair
+                    if any(_en_word_matches(ow, full_lower, full_words, assertion_text) for ow in owner_w):
+                        if not any(_en_word_matches(fw, assert_lower, assert_words, assertion_text) for fw in facet_w):
+                            turn_decision_cache[cache_key] = False
+                            return False
+                if len(en_substantive) >= 2 and max_reply_cos < 0.855:
+                    matched_en = [
+                        w
+                        for w in en_substantive
+                        if _en_word_matches(w, full_lower, full_words, assertion_text)
+                    ]
+                    if not matched_en:
+                        turn_decision_cache[cache_key] = False
+                        return False
+
+        turn_decision_cache[cache_key] = True
+        return True
+
+    kept_strong: List[Dict[str, Any]] = []
+    for it in strong:
+        if _is_supported(it):
+            kept_strong.append(it)
+        else:
+            rid = it["id"]
+            rec = records_by_id.get(rid)
+            if rec is not None:
+                weak_pool[rid] = make_item_fn(rec, raw_cos_by_id.get(rid, 0.0), kw_rel_by_id.get(rid, 0.0))
+            else:
+                weak_pool[rid] = it
+    return kept_strong
+
+
 def hybrid_search(
     conn: Any,
     query: str,
@@ -708,6 +1401,7 @@ def hybrid_search(
     version_order_enabled = bool(cfg.get("version_order_enabled", True))
     reply_sim_enabled = bool(cfg.get("reply_sim_rerank_enabled", False))
     weak_related_bonus = float(cfg.get("weak_related_bonus", 0.025))
+    fact_evidence_gate = bool(cfg.get("fact_evidence_gate_enabled", True))
 
     k = min(4095, max(1, 3 * limit))
     total_records = count_memories(conn)
@@ -900,6 +1594,22 @@ def hybrid_search(
 
     # 手順 5: 完全に同じ content の集約
     strong = _collapse_identical_content(strong)
+
+    # 手順 5b: 未登録事実への関連記録誤提示を抑止する CPU 根拠検証
+    if fact_evidence_gate and strong:
+        strong = _filter_unsupported_fact_hits(
+            conn,
+            q_text,
+            strong,
+            weak_pool,
+            records_by_id,
+            raw_cos_by_id,
+            kw_rel_by_id,
+            query_vec,
+            _make_item,
+            since=since,
+            until=until,
+        )
 
     # 手順 6: turn_id ごと最大 2 件 & search_result_limit
     final_results: List[Dict[str, Any]] = []

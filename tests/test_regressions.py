@@ -1308,3 +1308,116 @@ class TestReview4ee5b17Fixes:
         res2 = hybrid_search(db_conn, "unrelated query", dict(n3memory.DEFAULT_CONFIG, min_results=0))
         strong2 = [r for r in res2["results"] if not r["weak"]]
         assert strong2 == []
+
+
+class TestFactEvidenceGate:
+    """手順 5b: 未登録事実への関連記録誤提示を抑止する CPU 根拠検証の回帰テスト（モデル不要）。"""
+
+    @staticmethod
+    def _vec_with_cos(c: float):
+        return [c, math.sqrt(max(0.0, 1.0 - c * c))] + [0.0] * 766
+
+    def test_entity_matched_unregistered_attribute_demoted_then_promoted_when_saved(self, db_conn, monkeypatch):
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        q_vec = [1.0] + [0.0] * 767
+        v_rel = self._vec_with_cos(0.84)
+        monkeypatch.setattr(processor, "embed_query", lambda q: q_vec)
+
+        # 山猫書店の定休日だけが登録されている状態
+        insert_memory(db_conn, str(uuid7()), "[user] 山猫書店の定休日は？", now, "o1", v_rel, turn_id="t-holiday")
+        insert_memory(db_conn, str(uuid7()), "[assistant] 山猫書店は毎週月曜日が定休日です。", now, "o1", v_rel, turn_id="t-holiday")
+
+        # 登録済みの定休日を聞けば強い一致に入る
+        r_ok = hybrid_search(db_conn, "山猫書店の定休日は何曜日？", dict(n3memory.DEFAULT_CONFIG))
+        assert [r["turn_id"] for r in r_ok["results"] if not r["weak"]] == ["t-holiday", "t-holiday"]
+        assert "t-holiday" in r_ok["pairs"]
+
+        # 未登録の店長名を聞いたときは強い一致 0 件（弱い候補にのみ残り、pairs には入らない）
+        r_unreg = hybrid_search(db_conn, "山猫書店の店長の氏名は？", dict(n3memory.DEFAULT_CONFIG))
+        assert [r for r in r_unreg["results"] if not r["weak"]] == []
+        assert any(r["weak"] and r["turn_id"] == "t-holiday" for r in r_unreg["results"])
+        assert r_unreg["pairs"] == {}
+        rendered = processor.render_memory_context("山猫書店の店長の氏名は？", r_unreg)
+        assert "## Top matches" not in rendered
+        assert "## Possibly related" in rendered
+
+        # 店長名を新規保存した後は同じ質問で強い一致に入る
+        insert_memory(db_conn, str(uuid7()), "[user] 山猫書店の店長を登録", now, "o1", v_rel, turn_id="t-mgr")
+        insert_memory(db_conn, str(uuid7()), "[assistant] 山猫書店の店長の氏名は佐藤健一さんです。", now, "o1", v_rel, turn_id="t-mgr")
+        r_after = hybrid_search(db_conn, "山猫書店の店長の氏名は？", dict(n3memory.DEFAULT_CONFIG))
+        strong_after = [r["turn_id"] for r in r_after["results"] if not r["weak"]]
+        assert "t-mgr" in strong_after
+        assert "t-holiday" not in strong_after
+
+    def test_typed_values_and_user_hypothetical_question_excluded(self, db_conn, monkeypatch):
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        q_vec = [1.0] + [0.0] * 767
+        v_rel = self._vec_with_cos(0.84)
+        monkeypatch.setattr(processor, "embed_query", lambda q: q_vec)
+
+        # 会場・定員の記録と、ユーザー発言側の疑問文中の仮定金額（「参加費は5000円ですか？」）
+        insert_memory(db_conn, str(uuid7()), "[user] オーロラ研修の参加費は5000円ですか？", now, "o1", v_rel, turn_id="t-venue")
+        insert_memory(
+            db_conn, str(uuid7()),
+            "[assistant] オーロラ研修は市民会館の第3会議室で開催し、定員は24名です。",
+            now, "o1", v_rel, turn_id="t-venue",
+        )
+        # 別対象の時刻記録
+        insert_memory(db_conn, str(uuid7()), "[assistant] 夜間バックアップは毎日 03:30 に実行します。", now, "o1", self._vec_with_cos(0.83), turn_id="t-bak")
+
+        # 参加費の主張文がないため強い一致は 0 件
+        r_fee = hybrid_search(db_conn, "オーロラ研修の参加費はいくら？", dict(n3memory.DEFAULT_CONFIG))
+        assert [r for r in r_fee["results"] if not r["weak"]] == []
+
+        # 別対象の時刻（夜間バックアップ 03:30）は未登録の旅館チェックイン時刻の根拠にしない
+        r_time = hybrid_search(db_conn, "虹色旅館のチェックイン時刻は？", dict(n3memory.DEFAULT_CONFIG))
+        assert [r for r in r_time["results"] if not r["weak"]] == []
+        # 本来のバックアップ時刻への質問には強い一致で返す
+        r_bak = hybrid_search(db_conn, "バックアップは何時に動く？", dict(n3memory.DEFAULT_CONFIG))
+        assert [r["turn_id"] for r in r_bak["results"] if not r["weak"]] == ["t-bak"]
+
+    def test_identifier_and_contrasting_environment_and_config_toggle(self, db_conn, monkeypatch):
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        q_vec = [1.0] + [0.0] * 767
+        v_hi = self._vec_with_cos(0.88)
+        monkeypatch.setattr(processor, "embed_query", lambda q: q_vec)
+
+        insert_memory(
+            db_conn, str(uuid7()),
+            "[assistant] The mobile app's minimum supported Android version is 10.",
+            now, "o1", v_hi, turn_id="t-android",
+        )
+        insert_memory(
+            db_conn, str(uuid7()),
+            "[assistant] In production, Sentry traces are sampled at 0.2; in staging every trace is kept.",
+            now, "o1", v_hi, turn_id="t-sentry",
+        )
+        insert_memory(
+            db_conn, str(uuid7()),
+            "[assistant] 本番環境の Redis ポートは 6379 です。",
+            now, "o1", v_hi, turn_id="t-prod-redis",
+        )
+
+        # iOS vs Android、未登録の DSN、ステージング vs 本番 はいずれも強い一致から降格
+        for q in (
+            "What is the minimum iOS version?",
+            "What is the Sentry DSN for staging?",
+            "ステージング環境の Redis ポートは何番？",
+        ):
+            res = hybrid_search(db_conn, q, dict(n3memory.DEFAULT_CONFIG))
+            assert [r for r in res["results"] if not r["weak"]] == [], f"Expected 0 strong for {q}"
+
+        # fact_evidence_gate_enabled=False なら従来どおり強い一致に残る
+        res_off = hybrid_search(
+            db_conn,
+            "What is the minimum iOS version?",
+            dict(n3memory.DEFAULT_CONFIG, fact_evidence_gate_enabled=False),
+        )
+        assert len([r for r in res_off["results"] if not r["weak"]]) >= 1
+
+        # config 型検証: 真偽値以外は無効
+        assert n3memory._config_value_ok("fact_evidence_gate_enabled", True) is True
+        assert n3memory._config_value_ok("fact_evidence_gate_enabled", False) is True
+        assert n3memory._config_value_ok("fact_evidence_gate_enabled", "true") is False
+        assert n3memory._config_value_ok("fact_evidence_gate_enabled", 1) is False
+
