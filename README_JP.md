@@ -184,7 +184,7 @@ Obsidian の保管庫などの Markdown のノートを、Antigravity に読み�
 | 自分の言葉で探したい | 言い回しが違っても、関係のある過去の会話を見つける | `intfloat/multilingual-e5-base` のベクトル検索（日本語・英語・中国語・韓国語など約 100 言語）と、キーワード検索 |
 | 翌日、続きから始めたい | セッションをまたいでも、プロジェクトのフォルダが違っても、記憶が残る | すべてのフォルダで 1 つの DB。今の会話の記録を先に並べる |
 | データを手元に置きたい | 記憶を自分の PC のファイルに保存し、クラウドのサービスには置かない | SQLite。AI モデルに送られるのは、そのターンに呼び出した記憶だけで、メッセージと一緒に送られる（[詳しく](#記憶はあなたの-pc-に残ります)） |
-| トークンを節約したい | 検索はローカルの埋め込みで行い（AI のトークンは使わない）、関係のある記録だけを差し込む | 差し込む塊には上限がある（`top_matches_max`、`min_results`） |
+| トークンを節約したい | 検索はローカルの埋め込みで行い（AI のトークンは使わない）、関係のある記録だけを差し込む | 差し込む塊には上限がある（`search_result_limit`、`min_results`、`pair_max_chars`） |
 | 複数のエージェントで 1 つの記憶を使いたい | 記録ごとに、書いたエージェントを残す | `agent_name`・`local_id`。エージェント自身の記憶を先に並べる機能は Pro 版のもの |
 | あとで上の版に移りたい | Pro が引き継げる DB を作る | 同じ指示書から作った DB は互換。Pro は `n3mc-pro --migrate-from-free` で Free の DB を読む |
 
@@ -354,23 +354,18 @@ cat ~/.n3mc-free-antigravity/.memory/audit.log | tail -3
 
 ### 検索の設定
 
-記憶の呼び出し方は、`~/.n3mc-free-antigravity/config.json` の設定で調整できます。主な設定の名前と意味は、指示書に書いてあります。
-
-このコードは、**指示書にない検索の設定**も有効にしています。無関係な記録を減らし、記録と違う言語で聞いた質問でも見つけやすくするためのものです。指示書から生成したコードには、これらの設定はありません。
+記憶の呼び出し方は、`~/.n3mc-free-antigravity/config.json` の設定で調整できます。設定と既定値はすべて指示書（`N3MemoryCore_v1.9.5_Free_JP.md` §3 `config.json`）どおりです。
 
 | 設定 | 既定 | 働き |
 |---|---|---|
-| `vector_min_cos` | 0.82(指示書は 0.85) | ベクトルで一致とみなす cos の下限 |
-| `fts_stopwords` | true | 英語の機能語(`the`、`is`、`of` など)をキーワード検索の語にしない |
-| `kw_only_min_terms` | 3 | キーワードだけで見つかった記録は、質問の語をこの数だけ含むときに採る(質問の語がそれより少ないときは、そのすべて) |
-| `top_matches_max` | 5 | Top matches の件数の上限 |
-| `top_matches_session_max` | 2 | Top matches のうち、今のセッション(すでに Antigravity の文脈にある)の記録の上限。残りはほかのセッションの記録で、足りずに空いた枠は今のセッションの記録で埋める |
-| `cross_lang_min_cos` | 0.80 | 質問と違う言語の記録のうち、最も近いものを Top matches に入れられる |
-| `semantic_rescue_min_cos` / `semantic_rescue_margin` | 0.80 / 0.02 | 最も近い往復が、ほかよりはっきり近いときは Top matches に入れる |
-
-指示書どおりの検索にするには、`vector_min_cos` を 0.85、`fts_stopwords` を false、ほかの設定を 0 にします。前の版が書いた `config.json` では、`vector_min_cos` は書いてある値のままです。
-
-同じ文を 2 回差し込まない設定(`pair_dedupe_enabled`)は、指示書にあります。
+| `vector_min_cos` | `0.85` | ベクトルで一致とみなす cos 類似度の下限 |
+| `min_score` | `0.2` | 残す一致の `filter_score` の下限 |
+| `relative_min_score_ratio` | `0.6` | 最上位の `filter_score` に対する相対足切り倍率 |
+| `search_result_limit` | `20` | 検索が返す最大件数 |
+| `min_results` | `3` | 下限を通った結果が少ないときに弱い候補で補う最低件数（`0` で無効） |
+| `weak_related_bonus` | `0.025` | 弱い候補を並べるときの関連語 IDF 加点の重み（`0` で無効） |
+| `pair_top_n` / `pair_max_chars` | `3` / `3000` | 補足として差し込む Q-A 往復の上限件数と合計文字数 |
+| `pair_dedupe_enabled` | `true` | Top matches に出たチャンクを Q-A 往復で二重に差し込まない |
 
 ### バックアップと復元
 

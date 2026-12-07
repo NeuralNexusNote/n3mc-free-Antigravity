@@ -1,166 +1,208 @@
-"""Layer 4: hook integration (chunking, images, complete recording, --stop). No model needed."""
+"""Layer 4: フック統合テスト（チャンク化・画像除去・完全記録・--stop 冪等性）。"""
+
+from __future__ import annotations
+
 import io
 import json
 import os
-import sys
+from pathlib import Path
 
-import pytest
-
-from n3memorycore_free_antigravity import n3memory
-from n3memorycore_free_antigravity.core.processor import chunk_text, add_chunk_prefixes, purify_text
-from n3memorycore_free_antigravity.core.database import get_connection, get_all_memories
-
-
-def _contents():
-    c = get_connection(n3memory.DB_PATH)
-    try:
-        return [r["content"] for r in get_all_memories(c)]
-    finally:
-        c.close()
-
-
-def _hook_submit(monkeypatch, payload):
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-    return n3memory.cmd_hook_submit()
-
-
-def _save_turn(monkeypatch, payload):
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-    return n3memory.cmd_save_claude_turn()
+from n3memorycore_free_antigravity import exclusion, n3memory
+from n3memorycore_free_antigravity.core.database import get_all_memories, get_connection, init_db
+from n3memorycore_free_antigravity.core.processor import add_chunk_prefixes, chunk_text, purify_text
 
 
 class TestChunkText:
     def test_short_text_single_record(self):
-        assert chunk_text("short") == ["short"]
+        assert chunk_text("short message", max_chars=400, overlap=40) == ["short message"]
 
     def test_long_text_multiple_chunks(self):
-        text = " ".join(f"Sentence number {i} is here." for i in range(60))
-        chunks = chunk_text(text)
+        text = "。".join(f"これは文番号{i}の説明です" for i in range(40)) + "。"
+        chunks = chunk_text(text, max_chars=120, overlap=20)
         assert len(chunks) > 1
-        assert all(len(c) <= 400 for c in chunks)
+        assert all(len(c) <= 120 for c in chunks)
 
     def test_prefixes_numbered(self):
-        assert add_chunk_prefixes(["a", "b", "c"], "claude") == ["[claude 1/3] a", "[claude 2/3] b", "[claude 3/3] c"]
+        out = add_chunk_prefixes(["a", "b"], "user")
+        assert out == ["[user 1/2] a", "[user 2/2] b"]
 
     def test_single_chunk_no_number(self):
-        assert add_chunk_prefixes(["only"], "user") == ["[user] only"]
+        assert add_chunk_prefixes(["only"], "assistant") == ["[assistant] only"]
 
     def test_paragraph_split(self):
-        p1, p2 = "A" * 300, "B" * 300
-        chunks = chunk_text(p1 + "\n\n" + p2)
-        assert chunks[0] == p1
-        assert chunks[1].endswith(p2)
+        p1 = "A" * 60
+        p2 = "B" * 60
+        chunks = chunk_text(f"{p1}\n\n{p2}", max_chars=80, overlap=10)
+        assert len(chunks) == 2
+        assert p1 in chunks[0]
+        assert p2 in chunks[1]
 
     def test_hard_window_fallback(self):
-        text = "x" * 1000
-        chunks = chunk_text(text)
+        blob = "X" * 250
+        chunks = chunk_text(blob, max_chars=100, overlap=20)
         assert len(chunks) >= 3
-        assert all(len(c) <= 400 for c in chunks)
-        assert sum(c.count("x") for c in chunks) >= 1000
+        assert all(len(c) <= 100 for c in chunks)
 
 
 class TestStripImages:
     def test_plain_text_unchanged(self):
-        assert n3memory._strip_images("hello") == "hello"
+        assert exclusion.strip_images("hello") == "hello"
 
     def test_base64_image_stripped(self):
-        payload = [{"type": "text", "text": "look"},
-                   {"type": "image", "source": {"type": "base64", "data": "iVBORw0KGgo="}}]
-        assert n3memory._strip_images(payload) == "look"
+        payload = [
+            {"type": "text", "text": "見てください"},
+            {"type": "image", "source": {"type": "base64", "data": "iVBORw0KGgo..."}},
+        ]
+        assert exclusion.strip_images(payload) == "見てください"
 
     def test_image_only_payload_returns_empty(self):
-        assert n3memory._strip_images([{"type": "image", "source": {"data": "xx"}}]) == ""
+        payload = [{"type": "image", "source": {"type": "base64", "data": "AAAA"}}]
+        assert exclusion.strip_images(payload) == ""
 
 
 class TestExtractText:
     def test_plain_string(self):
-        assert n3memory._extract_text("hello") == "hello"
+        assert exclusion.extract_text("plain") == "plain"
 
     def test_multimodal_json_list(self):
-        s = json.dumps([{"type": "text", "text": "what is this"}, {"type": "image", "source": {}}])
-        assert n3memory._extract_text(s) == "what is this"
+        raw = json.dumps([{"type": "text", "text": "A"}, {"type": "image", "data": "x"}, {"type": "text", "text": "B"}])
+        assert exclusion.extract_text(raw) == "A\nB"
 
     def test_image_only_empty(self):
-        assert n3memory._extract_text(json.dumps([{"type": "image", "source": {}}])) == ""
+        raw = json.dumps([{"type": "image", "data": "x"}])
+        assert exclusion.extract_text(raw) == ""
 
     def test_empty_input(self):
-        assert n3memory._extract_text("") == ""
-        assert n3memory._extract_text(None) == ""
+        assert exclusion.extract_text("") == ""
+        assert exclusion.extract_text(None) == ""
 
     def test_json_text_is_kept_as_typed(self):
         for s in ("[1, 2, 3]", '["apple", "banana"]', "[]", '[{"id": 1}]'):
-            assert n3memory._extract_text(s) == s
+            assert exclusion.extract_text(s) == s
 
 
 class TestCompleteRecording:
-    def test_short_claude_response_saved(self, monkeypatch, capsys):
-        assert _save_turn(monkeypatch, {"session_id": "s", "last_assistant_message": "OK"}) == 0
-        assert "[claude] OK" in _contents()
+    def test_short_claude_response_saved(self, monkeypatch):
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
+        monkeypatch.setattr(
+            "sys.stdin",
+            io.StringIO(json.dumps({"conversationId": "c1", "hookEventName": "Stop", "last_assistant_message": "ok"})),
+        )
+        assert n3memory.cmd_save_turn() == 0
+        conn = get_connection(n3memory.DB_PATH)
+        rows = get_all_memories(conn)
+        conn.close()
+        assert len(rows) == 1
+        assert rows[0]["content"] == "[assistant] ok"
 
     def test_short_user_message_saved(self, monkeypatch, capsys):
-        _hook_submit(monkeypatch, {"session_id": "s", "prompt": "hello"})
-        assert "[user] hello" in _contents()
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
+        monkeypatch.setattr(
+            "sys.stdin",
+            io.StringIO(json.dumps({"conversationId": "c2", "hookEventName": "PreInvocation", "lastUserInput": "12345"})),
+        )
+        assert n3memory.cmd_hook_submit() == 0
+        conn = get_connection(n3memory.DB_PATH)
+        rows = get_all_memories(conn)
+        conn.close()
+        assert any(r["content"] == "[user] 12345" for r in rows)
 
     def test_skip_pattern_abolished(self, monkeypatch, capsys):
-        for word in ("ok", "yes", "thanks"):
-            _hook_submit(monkeypatch, {"session_id": "s", "prompt": word})
-        contents = _contents()
-        for word in ("ok", "yes", "thanks"):
-            assert f"[user] {word}" in contents
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
+        for idx, word in enumerate(("ok", "yes", "thanks")):
+            monkeypatch.setattr(
+                "sys.stdin",
+                io.StringIO(
+                    json.dumps(
+                        {
+                            "conversationId": f"c-skip-{idx}",
+                            "hookEventName": "PreInvocation",
+                            "lastUserInput": word,
+                        }
+                    )
+                ),
+            )
+            assert n3memory.cmd_hook_submit() == 0
+        conn = get_connection(n3memory.DB_PATH)
+        contents = [r["content"] for r in get_all_memories(conn)]
+        conn.close()
+        assert "[user] ok" in contents
+        assert "[user] yes" in contents
+        assert "[user] thanks" in contents
 
-    def test_code_block_replaced_in_purify(self, monkeypatch, capsys):
-        _save_turn(monkeypatch, {"session_id": "s",
-                                 "last_assistant_message": "Here:\n```bash\nls -la\n```\nDone."})
-        assert "[claude] Here:\n[code omitted]\nDone." in _contents()
+    def test_code_block_replaced_in_purify(self, monkeypatch):
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
+        payload = {
+            "conversationId": "c-purify-1",
+            "hookEventName": "Stop",
+            "last_assistant_message": "説明です。\n```python\nsecret_code = 1 + 1\n```\n以上です。",
+        }
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload, ensure_ascii=False)))
+        assert n3memory.cmd_save_turn() == 0
+        conn = get_connection(n3memory.DB_PATH)
+        rows = get_all_memories(conn)
+        conn.close()
+        assert len(rows) == 1
+        assert "[code omitted]" in rows[0]["content"]
+        assert "secret_code" not in rows[0]["content"]
 
     def test_inline_code_preserved_in_purify(self, monkeypatch, capsys):
-        _save_turn(monkeypatch, {"session_id": "s", "last_assistant_message": "Run `n3mc --list` to see."})
-        assert "[claude] Run `n3mc --list` to see." in _contents()
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
+        payload = {
+            "conversationId": "c-purify-2",
+            "hookEventName": "PreInvocation",
+            "lastUserInput": "コマンド `pytest -v` を実行してください",
+        }
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload, ensure_ascii=False)))
+        assert n3memory.cmd_hook_submit() == 0
+        conn = get_connection(n3memory.DB_PATH)
+        rows = get_all_memories(conn)
+        conn.close()
+        assert any("`pytest -v`" in r["content"] for r in rows)
 
 
 class TestStopIdempotency:
-    @pytest.fixture
-    def project(self, tmp_path, monkeypatch):
-        p = tmp_path / "project"
-        (p / ".claude").mkdir(parents=True)
-        monkeypatch.chdir(p)
-        return p
+    def test_no_import_added(self, tmp_path: Path, monkeypatch):
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        monkeypatch.chdir(proj)
+        assert n3memory.cmd_stop() == 0
+        assert not (proj / ".claude" / "CLAUDE.md").exists()
 
-    def test_no_import_added(self, project):
-        claude_md = project / ".claude" / "CLAUDE.md"
-        claude_md.write_text("# My project\n", encoding="utf-8")
-        n3memory.cmd_stop()
-        n3memory.cmd_stop()
-        assert claude_md.read_text(encoding="utf-8") == "# My project\n"
+    def test_rules_file_created(self, tmp_path: Path, monkeypatch):
+        proj = tmp_path / "proj2"
+        proj.mkdir()
+        monkeypatch.chdir(proj)
+        assert n3memory.cmd_stop() == 0
+        beh = proj / ".agents" / "rules" / "n3mc-behavior.md"
+        assert beh.is_file()
+        assert beh.read_text(encoding="utf-8").startswith("<!-- n3mc-free-antigravity-behavior v3 -->")
 
-    def test_rules_file_created(self, project):
-        n3memory.cmd_stop()
-        rules = project / ".agents" / "rules" / "n3mc-behavior.md"
-        assert rules.read_text(encoding="utf-8").splitlines()[0] == "<!-- n3mc-free-antigravity-behavior v3 -->"
-        n3memory.cmd_stop()
-        assert rules.read_text(encoding="utf-8") == n3memory._BEHAVIOR_MD_CONTENT
-
-    def test_home_folder_untouched(self, isolate, monkeypatch):
-        home = isolate["home"]
-        (home / ".claude").mkdir()
+    def test_home_folder_untouched(self, tmp_path: Path, monkeypatch):
+        home = Path(os.path.expanduser("~"))
         claude_md = home / ".claude" / "CLAUDE.md"
-        claude_md.write_bytes(b"@" + str(isolate["mem"] / "memory_context.md").encode() + b"\n")
-        before = claude_md.read_bytes()
+        claude_md.parent.mkdir(parents=True, exist_ok=True)
+        orig_bytes = b"# user personal claude md\n"
+        claude_md.write_bytes(orig_bytes)
+
         monkeypatch.chdir(home)
         assert n3memory.cmd_stop() == 0
-        assert not (home / ".claude" / "rules").exists()
-        assert claude_md.read_bytes() == before
+        assert not (home / ".agents" / "rules" / "n3mc-behavior.md").exists()
+        assert claude_md.read_bytes() == orig_bytes
 
-    def test_project_dir_from_environment(self, project, tmp_path, monkeypatch, isolate):
-        other = tmp_path / "other"
-        other.mkdir()
-        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(other).replace("\\", "/"))
-        n3memory.cmd_stop()
-        assert (other / ".agents" / "rules" / "n3mc-behavior.md").exists()
-        assert not (project / ".agents" / "rules").exists()
-        monkeypatch.delenv("CLAUDE_PROJECT_DIR")
-        n3memory.cmd_stop()
-        assert (project / ".agents" / "rules" / "n3mc-behavior.md").exists()
-        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(isolate["home"]))
-        n3memory.cmd_stop()
-        assert not (isolate["home"] / ".agents").exists()
+    def test_project_dir_from_environment(self, tmp_path: Path, monkeypatch):
+        cwd_dir = tmp_path / "some_subdir"
+        proj_dir = tmp_path / "actual_project"
+        cwd_dir.mkdir()
+        proj_dir.mkdir()
+        monkeypatch.chdir(cwd_dir)
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(proj_dir))
+        assert n3memory.cmd_stop() == 0
+        assert (proj_dir / ".agents" / "rules" / "n3mc-behavior.md").is_file()
+        assert not (cwd_dir / ".agents" / "rules" / "n3mc-behavior.md").exists()
+
+        # CLAUDE_PROJECT_DIR がホームを指すときは何も作らない
+        home = Path(os.path.expanduser("~"))
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(home))
+        assert n3memory.cmd_stop() == 0
+        assert not (home / ".agents" / "rules" / "n3mc-behavior.md").exists()

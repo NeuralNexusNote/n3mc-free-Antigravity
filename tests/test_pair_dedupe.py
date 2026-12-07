@@ -1,35 +1,83 @@
-"""No chunk twice (pair_dedupe_enabled) and the newest record's values in a collapsed row (step 5)."""
-from n3memorycore_free_antigravity.core import processor
+"""Layer 5: 往復の重複省略・同一 content 集約のテスト（モデル不要）。"""
+
+from __future__ import annotations
+
+from n3memorycore_free_antigravity.core.processor import (
+    _collapse_identical_content,
+    render_memory_context,
+)
 
 
-def _row(i, content, score, filter_score=None):
-    return {"id": "id%d" % i, "content": content, "score": score, "filter_score": filter_score or score,
-            "timestamp": "2026-01-01T00:00:00+00:00"}
+def test_pair_dedupe_enabled_and_disabled():
+    data = {
+        "results": [
+            {
+                "id": "rec-1",
+                "content": "[user] 質問です",
+                "score": 0.91,
+                "timestamp": "2026-11-13T01:00:00+00:00",
+                "turn_id": "turn-1",
+                "agent_name": "antigravity",
+                "weak": False,
+            }
+        ],
+        "pairs": {
+            "turn-1": [
+                {"id": "rec-1", "content": "[user] 質問です", "timestamp": "2026-11-13T01:00:00+00:00"},
+                {"id": "rec-2", "content": "[assistant] 回答です", "timestamp": "2026-11-13T01:00:05+00:00"},
+            ]
+        },
+        "pairs_omitted": {},
+    }
+
+    md_dedup = render_memory_context("質問", data, dedupe_pairs=True)
+    assert "_(shown above as [1])_" in md_dedup
+    assert "[assistant] 回答です" in md_dedup
+    assert md_dedup.count("[user] 質問です") == 1
+
+    md_full = render_memory_context("質問", data, dedupe_pairs=False)
+    assert "_(shown above as [1])_" not in md_full
+    assert md_full.count("[user] 質問です") == 2
 
 
-# --- pair_dedupe_enabled ---------------------------------------------------------------------------------------
-
-def test_a_top_match_chunk_is_not_printed_again_in_the_exchange():
-    data = {"results": [dict(_row(1, "[user] question", 1.0), turn_id="t1", weak=False)],
-            "pairs": {"t1": [{"id": "id1", "content": "[user] question", "timestamp": "2026-01-01T00:00:00+00:00"},
-                             {"id": "id9", "content": "[assistant] answer", "timestamp": "2026-01-01T00:00:00+00:00"}]}}
-    on = processor.render_memory_context("q", data, dedupe_pairs=True)
-    off = processor.render_memory_context("q", data)
-    assert on.count("[user] question") == 1 and "_(shown above as [1])_" in on and "[assistant] answer" in on
-    assert off.count("[user] question") == 2
-
-
-# --- step 5: the collapsed row carries the newest record's values -----------------------------------------------
-
-def test_collapsed_row_takes_every_value_from_the_newest_record():
-    old = {"id": "a", "content": "same", "timestamp": "2026-01-01T00:00:00+00:00", "turn_id": "t1",
-           "session_id": "s1", "agent_name": "x", "rowid": 1, "score": 0.9, "filter_score": 0.8, "cos_sim": 0.9,
-           "keyword_relevance": 0.1}
-    new = {"id": "b", "content": "same", "timestamp": "2026-02-01T00:00:00+00:00", "turn_id": "t2",
-           "session_id": "s2", "agent_name": "y", "rowid": 2, "score": 0.5, "filter_score": 0.4, "cos_sim": 0.5,
-           "keyword_relevance": 0.0}
-    out = processor._collapse_identical_content([old, new])
-    assert len(out) == 1
-    r = out[0]
-    assert (r["id"], r["turn_id"], r["session_id"], r["agent_name"], r["rowid"]) == ("b", "t2", "s2", "y", 2)
-    assert (r["score"], r["filter_score"], r["cos_sim"], r["keyword_relevance"]) == (0.9, 0.8, 0.9, 0.1)
+def test_collapse_identical_content_preserves_rank_and_takes_newest_metadata():
+    older_top = {
+        "id": "id-old",
+        "rowid": 1,
+        "content": "同じ内容のテキスト",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "turn_id": "turn-old",
+        "session_id": "sess-old",
+        "agent_name": "claude-code",
+        "score": 0.95,
+        "filter_score": 0.96,
+        "cos_sim": 0.98,
+        "keyword_relevance": 0.91,
+    }
+    newer_lower = {
+        "id": "id-new",
+        "rowid": 9,
+        "content": "同じ内容のテキスト",
+        "timestamp": "2026-06-01T00:00:00+00:00",
+        "turn_id": "turn-new",
+        "session_id": "sess-new",
+        "agent_name": "antigravity",
+        "score": 0.60,
+        "filter_score": 0.70,
+        "cos_sim": 0.80,
+        "keyword_relevance": 0.40,
+    }
+    collapsed = _collapse_identical_content([older_top, newer_lower])
+    assert len(collapsed) == 1
+    row = collapsed[0]
+    # 順位の値は上の位置のまま
+    assert row["score"] == 0.95
+    assert row["filter_score"] == 0.96
+    assert row["cos_sim"] == 0.98
+    assert row["keyword_relevance"] == 0.91
+    # それ以外は新しい記録から
+    assert row["id"] == "id-new"
+    assert row["rowid"] == 9
+    assert row["turn_id"] == "turn-new"
+    assert row["session_id"] == "sess-new"
+    assert row["agent_name"] == "antigravity"

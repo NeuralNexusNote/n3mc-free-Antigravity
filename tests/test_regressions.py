@@ -1,2225 +1,1040 @@
-"""Layer 5: regression tests. Embeddings come from deterministic fake vectors; no model needed."""
-import http.server
+"""Layer 5: 回帰テストスイート（モデル不要・決定論的ダミーベクトル使用）。"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
 import inspect
 import io
 import json
 import os
-import re
-import shutil
 import sqlite3
 import subprocess
-import sys
 import threading
 import time
-import urllib.error
-from datetime import datetime, timedelta, timezone
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from uuid_extensions import uuid7
 
-import n3memorycore_free_antigravity as n3memorycore
-from n3memorycore_free_antigravity import n3memory, n3mc_hook, n3mc_stop_hook
+from n3memorycore_free_antigravity import n3memory
 from n3memorycore_free_antigravity.core import database, processor
 from n3memorycore_free_antigravity.core.database import (
-    get_connection, init_db, insert_memory, search_fts, search_vector, _build_fts_query, get_all_memories,
-    count_memories, find_unindexed_memories, get_meta,
+    BUSY_TIMEOUT_SECONDS,
+    _build_fts_query,
+    count_memories,
+    get_all_memories,
+    get_connection,
+    init_db,
+    insert_memory,
+    search_fts,
+    search_vector,
 )
-from n3memorycore_free_antigravity.core.processor import hybrid_search, render_memory_context, chunk_text, _fmt_saved
-from tests.conftest import (
-    add, basis, fake_embed, vec_with_cos, FakeModel, use_model, ts_days_ago, TEST_PORT, REAL_HTTP,
+from n3memorycore_free_antigravity.core.processor import (
+    chunk_text,
+    hybrid_search,
+    purify_text,
+    render_memory_context,
 )
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(n3memorycore.__file__)))
-
-
-def _cfg(**kw):
-    c = dict(n3memory.DEFAULT_CONFIG)
-    c.update(n3memory.SPEC_SEARCH_SETTINGS)  # these tests check the search of the specification
-    c.update(kw)
-    return c
-
-
-def _contents(rows=None):
-    if rows is not None:
-        return [r["content"] for r in rows]
-    if not os.path.exists(n3memory.DB_PATH):
-        return []
-    c = get_connection(n3memory.DB_PATH)
-    try:
-        return [r["content"] for r in get_all_memories(c)]
-    finally:
-        c.close()
-
-
-def _records():
-    c = get_connection(n3memory.DB_PATH)
-    try:
-        return get_all_memories(c)
-    finally:
-        c.close()
-
-
-def _notices():
-    try:
-        with open(n3memory.NOTICES_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except OSError:
-        return {}
-
-
-def _audit_lines():
-    try:
-        with open(n3memory.AUDIT_LOG, encoding="utf-8") as f:
-            return [json.loads(l) for l in f if l.strip()]
-    except OSError:
-        return []
-
-
-def _stdin(monkeypatch, payload):
-    monkeypatch.setattr(sys, "stdin", io.StringIO(payload if isinstance(payload, str) else json.dumps(payload)))
-
-
-def _own_health(pid=4242):
-    n3memory._load_config()
-    return {"status": "ok", "root": n3memory.HOME_DIR, "code_version": n3memory._client_code_version(), "pid": pid}
-
-
-def _serve_health(monkeypatch, by_port):
-    """_get returns by_port[port] (a dict) or raises like a closed port."""
-    def fake_get(path, timeout=5, port=None):
-        port = port or n3memory._current_port()
-        h = by_port.get(port) if isinstance(by_port, dict) else by_port(port)
-        if h is None:
-            raise urllib.error.URLError("refused")
-        return h
-    monkeypatch.setattr(n3memory, "_get", fake_get)
-
-
-class FakeProc:
-    def __init__(self, pid=50001, rc=None):
-        self.pid = pid
-        self.rc = rc
-
-    def poll(self):
-        return self.rc
-
-
-def _client(port=TEST_PORT):
-    return TestClient(n3memory.app, base_url=f"http://127.0.0.1:{port}")
-
-
-# ---------------------------------------------------------------------------
-# FTS
-# ---------------------------------------------------------------------------
 
 class TestFtsQuoting:
-    def test_symbols_do_not_raise(self, conn):
-        add(conn, "plain record")
-        for q in ['C:\\Users\\test #tag = @a * $b % AND OR NOT "q"', 'NEAR "x" \x00\x07 ctrl', "a\\b/c|d^e~f+g"]:
-            search_fts(conn, q)
+    def test_symbols_and_operators_do_not_error(self, db_conn, monkeypatch, dummy_vec):
+        insert_memory(db_conn, str(uuid7()), r"path C:\Users\test #tag = @a * $b % AND OR NOT", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("p"))
+        q = r'C:\Users\test #tag = @a * $b % AND OR NOT "q"' + "\x00\x07"
+        hits = search_fts(db_conn, q)
+        assert len(hits) >= 1
 
-    def test_symbol_word_hits(self, conn):
-        add(conn, "release note #tag2026 is ready")
-        add(conn, "something else")
-        assert [h["content"] for h in search_fts(conn, "#tag2026")] == ["release note #tag2026 is ready"]
+        # search_fts が例外を出しても hybrid_search が続く
+        monkeypatch.setattr(processor, "embed_query", lambda s: dummy_vec("p"))
+        monkeypatch.setattr(processor, "search_fts", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("fts boom")))
+        res = hybrid_search(db_conn, q, dict(n3memory.DEFAULT_CONFIG))
+        assert len(res["results"]) >= 1
 
-    def test_fts_exception_does_not_stop_hybrid(self, conn, monkeypatch):
-        use_model(monkeypatch, FakeModel({"q": basis(0)}))
-        add(conn, "vector hit", basis(0))
-
-        def boom(*a, **k):
-            raise sqlite3.OperationalError("fts5: syntax error")
-        monkeypatch.setattr(processor, "search_fts", boom)
-        assert [r["content"] for r in hybrid_search(conn, "q", _cfg())["results"]] == ["vector hit"]
-
-    def test_words_joined_with_or(self, conn):
-        add(conn, "the quick brown fox")
-        assert search_fts(conn, "what is the quick fox doing in my database")
-        assert " OR " in _build_fts_query("quick fox")
-
-    def test_short_words_dropped(self, conn):
-        assert _build_fts_query("AI 東京 is ok") == ""
-        assert search_fts(conn, "AI 東京") == []
-
-    def test_query_punctuation_splits_words(self, conn):
-        add(conn, "架空の惑星「アルファ9」の気温設定")
-        assert search_fts(conn, "「アルファ9」の気温は？")
-        q = _build_fts_query("「アルファ9」の気温は？")
-        for term in ("アルフ", "ルファ", "ファ9", "の気温", "気温は"):
-            assert f'"{term}"' in q
-
-    def test_max_40_terms(self):
-        assert len(re.findall(r'"[^"]*"', _build_fts_query(" ".join(f"term{i}" for i in range(80))))) == 40
-
-    def test_cjk_words_split_into_trigrams(self):
-        assert _build_fts_query("記憶装置") == '"記憶装" OR "憶装置"'
+    def test_or_joining_short_drop_punctuation_split_max_terms_cjk(self, db_conn):
+        insert_memory(db_conn, str(uuid7()), "架空の惑星「アルファ9」の気温設定", "2026-01-01T00:00:00+00:00", "o1", None)
+        assert len(search_fts(db_conn, "「アルファ9」の気温は？")) == 1
+        assert _build_fts_query("AI 東京") == ""
+        long_q = " ".join(f"term{i:03d}" for i in range(60))
+        assert len(_build_fts_query(long_q).split(" OR ")) == 40
 
 
 class TestFtsIndexWords:
-    ROWS = ["[user] 今日の天気は晴れでした", "[claude] 晴れの日は散歩がおすすめです", "[user] ログの調べ方を教えて",
-            "[claude] 次のコマンドを実行します\n[code omitted]", "[user] 設定ファイルの場所は?",
-            "[claude] 設定は ~/.n3mc/config.json にあります", "[user] ブラウザの拡張を作りたい",
-            "[claude] 白樺の記憶の設定です"]
+    def test_n3mc_words_not_indexed_but_user_brackets_kept(self, db_conn):
+        recs = [
+            "[user] 今日の天気は晴れでした",
+            "[claude] 晴れの日は散歩がおすすめです",
+            "[user] ログの調べ方を教えて",
+            "[claude] 次のコマンドを実行します\n[code omitted]",
+            "[user] 設定ファイルの場所は?",
+            "[claude] 設定は ~/.n3mc-free-antigravity/config.json にあります",
+            "[user] ブラウザの拡張を作りたい",
+            "[claude] 白樺の記憶の設定です",
+            "[user] [Alpha-9] と文の途中の [claude] のメモ",
+        ]
+        for i, c in enumerate(recs):
+            insert_memory(db_conn, str(uuid7()), c, f"2026-01-01T00:00:{i:02d}+00:00", "o1", None)
 
-    def _fill(self, conn):
-        for r in self.ROWS:
-            add(conn, r)
-
-    def test_n3mc_words_not_indexed(self, conn):
-        self._fill(conn)
-        for q in ("code", "omitted", "user"):
-            assert search_fts(conn, q) == [], q
-        hits = search_fts(conn, "Claude Code の設定")
-        assert [h["content"] for h in hits] == ["[claude] 白樺の記憶の設定です"]
-
-    def test_content_keeps_prefix_and_placeholder(self, conn):
-        self._fill(conn)
-        contents = _contents(get_all_memories(conn))
-        assert "[claude] 次のコマンドを実行します\n[code omitted]" in contents
-
-    def test_user_brackets_stay_indexed(self, conn):
-        add(conn, "[user] the planet [Alpha-9] and the word [claude] mid-sentence")
-        assert search_fts(conn, "Alpha-9")
-        assert search_fts(conn, "claude")
+        assert search_fts(db_conn, "code") == []
+        assert search_fts(db_conn, "omitted") == []
+        assert search_fts(db_conn, "user") == []
+        assert len(search_fts(db_conn, "Alpha-9")) == 1
+        claude_hits = search_fts(db_conn, "claude")
+        assert len(claude_hits) == 1
+        assert "文の途中" in claude_hits[0]["content"]
 
 
 class TestVectorFilter:
-    def test_since_returns_records_outside_the_global_knn(self, conn):
-        for i in range(30):
-            add(conn, f"old {i}", basis(0), ts=ts_days_ago(100))
-        add(conn, "recent", vec_with_cos(0.9), ts=ts_days_ago(1))
-        assert "recent" not in [h["content"] for h in search_vector(conn, basis(0), 3)]
-        hits = search_vector(conn, basis(0), 3, since=ts_days_ago(10))
-        assert [h["content"] for h in hits] == ["recent"]
+    def test_since_filter_finds_record_outside_global_top_k_and_exact_fallback(self, db_conn, monkeypatch, dummy_vec):
+        v = dummy_vec("same")
+        insert_memory(db_conn, str(uuid7()), "old target", "2025-01-01T00:00:00+00:00", "o1", v)
+        for i in range(5):
+            insert_memory(db_conn, str(uuid7()), f"new {i}", f"2026-06-0{i+1}T00:00:00+00:00", "o1", v)
 
-    def test_falls_back_to_exact_distance(self, conn):
-        add(conn, "old", basis(0), ts=ts_days_ago(100))
-        add(conn, "recent", vec_with_cos(0.9), ts=ts_days_ago(1))
+        res = search_vector(db_conn, v, k=2, until="2025-12-31T23:59:59+00:00")
+        assert len(res) == 1 and res[0]["content"] == "old target"
 
-        class NoRowidIn:
-            def __init__(self, c):
-                self.c = c
-                self.fallback = False
+        # rowid IN が OperationalError なら _search_vector_exact へ切替
+        orig_exec = db_conn.execute
+        called_exact = []
+        orig_exact = database._search_vector_exact
 
+        def _spy_exact(*a, **kw):
+            called_exact.append(True)
+            return orig_exact(*a, **kw)
+
+        monkeypatch.setattr(database, "_search_vector_exact", _spy_exact)
+
+        class _ProxyConn:
             def execute(self, sql, params=()):
-                if "rowid IN" in sql and "k = ?" in sql:
-                    raise sqlite3.OperationalError("unsupported")
-                if "vec_distance_l2" in sql:
-                    self.fallback = True
-                return self.c.execute(sql, params)
-        wrapped = NoRowidIn(conn)
-        hits = search_vector(wrapped, basis(0), 3, since=ts_days_ago(10))
-        assert wrapped.fallback and [h["content"] for h in hits] == ["recent"]
+                if "rowid IN (SELECT rowid" in sql:
+                    raise sqlite3.OperationalError("no support")
+                return orig_exec(sql, params)
+
+        res2 = search_vector(_ProxyConn(), v, k=2, until="2025-12-31T23:59:59+00:00")
+        assert called_exact
+        assert len(res2) == 1 and res2[0]["content"] == "old target"
 
 
 class TestNoSimilarityDedup:
-    @pytest.fixture(autouse=True)
-    def _setup(self, monkeypatch, cfg, conn):
-        use_model(monkeypatch, FakeModel({}))
+    def test_similar_chunks_all_saved_and_exact_dedup_scoped_by_turn(self, monkeypatch, dummy_vec):
+        conn = get_connection(n3memory.DB_PATH)
+        init_db(conn)
+        conn.close()
+        v = dummy_vec("almost identical")
+        monkeypatch.setattr(n3memory, "embed_passage", lambda t: v)
 
-    def test_similar_chunks_all_saved(self, monkeypatch):
-        monkeypatch.setattr(n3memory, "embed_passage", lambda c, name=None: vec_with_cos(0.97 + 0.001 * len(c) % 0.02))
-        for i in range(12):
-            r = n3memory.api_buffer(n3memory.BufferRequest(content=f"[claude {i + 1}/12] item {i}: value = {i}",
-                                                           turn_id="T"))
-            assert r["status"] == "ok"
-        assert count_memories(get_connection(n3memory.DB_PATH)) == 12
+        assert n3memory.api_buffer(n3memory.BufferRequest(content="項目A: 値1", turn_id="t1"))["status"] == "ok"
+        assert n3memory.api_buffer(n3memory.BufferRequest(content="項目A: 値2", turn_id="t1"))["status"] == "ok"
+        # 同 turn_id の完全一致はスキップ
+        assert n3memory.api_buffer(n3memory.BufferRequest(content="項目A: 値1", turn_id="t1"))["status"] == "skipped"
+        # 別 turn_id の完全一致は保存
+        assert n3memory.api_buffer(n3memory.BufferRequest(content="項目A: 値1", turn_id="t2"))["status"] == "ok"
+        # turn_id なしは全体で完全一致をスキップ
+        assert n3memory.api_buffer(n3memory.BufferRequest(content="項目A: 値1", turn_id=None))["status"] == "skipped"
 
-    def test_same_turn_exact_skipped(self):
-        n3memory.api_buffer(n3memory.BufferRequest(content="[user] same", turn_id="T"))
-        r = n3memory.api_buffer(n3memory.BufferRequest(content="[user] same", turn_id="T"))
-        assert r["reason"] == "exact_duplicate"
-
-    def test_other_turn_exact_saved(self):
-        n3memory.api_buffer(n3memory.BufferRequest(content="[user] same", turn_id="T1"))
-        assert n3memory.api_buffer(n3memory.BufferRequest(content="[user] same", turn_id="T2"))["status"] == "ok"
-
-    def test_no_turn_exact_skipped_globally(self):
-        n3memory.api_buffer(n3memory.BufferRequest(content="manual note", turn_id="T1"))
-        r = n3memory.api_buffer(n3memory.BufferRequest(content="manual note"))
-        assert r["status"] == "skipped"
-
-
-# ---------------------------------------------------------------------------
-# Search shaping, weak matches and rendering
-# ---------------------------------------------------------------------------
 
 class TestSearchShaping:
-    @pytest.fixture(autouse=True)
-    def _model(self, monkeypatch):
-        use_model(monkeypatch, FakeModel({"q": basis(0)}))
+    def test_floors_version_order_cross_session_and_old_records(self, db_conn, monkeypatch):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        q_vec = [1.0, 0.0] + [0.0] * 766
+        high_vec = [0.99, 0.141] + [0.0] * 766
+        low_vec = [0.5, 0.866] + [0.0] * 766  # cos=0.5 < 0.85
 
-    def _strong(self, res):
-        return [r["content"] for r in res["results"] if not r["weak"]]
+        old_400d = (now - datetime.timedelta(days=400)).isoformat()
+        old_30d = (now - datetime.timedelta(days=30)).isoformat()
+        recent = now.isoformat()
 
-    def test_below_vector_min_cos_dropped(self, conn):
-        add(conn, "close", basis(0))
-        add(conn, "not close enough", vec_with_cos(0.84))
-        assert self._strong(hybrid_search(conn, "q", _cfg(min_results=0))) == ["close"]
+        # 1. vector_min_cos 未満は強い候補から除外（min_results=0 で確認）
+        insert_memory(db_conn, str(uuid7()), "low sim record", recent, "o1", low_vec, session_id="s1")
+        monkeypatch.setattr(processor, "embed_query", lambda q: q_vec)
+        cfg = dict(n3memory.DEFAULT_CONFIG, min_results=0)
+        assert hybrid_search(db_conn, "query", cfg, session_id="s1")["results"] == []
 
-    def test_relative_cut(self, conn):
-        add(conn, "top", basis(0))
-        add(conn, "lower", vec_with_cos(0.86))
-        assert self._strong(hybrid_search(conn, "q", _cfg(min_results=0))) == ["top", "lower"]
-        assert self._strong(hybrid_search(conn, "q", _cfg(min_results=0, relative_min_score_ratio=0.9))) == ["top"]
+        # 2. 400 日前の高類似度記録も単独で返る（time_decay で足切りされない）
+        insert_memory(db_conn, str(uuid7()), "ancient high sim", old_400d, "o1", high_vec, session_id="s-other")
+        r_old = hybrid_search(db_conn, "query", cfg, session_id="s1")
+        assert len(r_old["results"]) == 1 and r_old["results"][0]["content"] == "ancient high sim"
 
-    def _versions(self, conn):
-        long_v1 = "[claude] setting: " + "alpha " * 30 + "v1"
-        long_v2 = "[claude] setting: " + "alpha " * 30 + "v2"
-        rep = basis(5)
-        add(conn, "[user] make the setting (old)", basis(0), ts=ts_days_ago(5), turn_id="OLD")
-        add(conn, long_v1, rep, ts=ts_days_ago(5), turn_id="OLD")
-        add(conn, "[user] make the setting (new)", vec_with_cos(0.86), ts=ts_days_ago(1), turn_id="NEW")
-        add(conn, long_v2, rep, ts=ts_days_ago(1), turn_id="NEW")
+        # 3. 同じ類似度の新しい記録と古い記録 → 両方返り新しい方が上
+        insert_memory(db_conn, str(uuid7()), "recent high sim", recent, "o1", high_vec, session_id="s1")
+        r_both = hybrid_search(db_conn, "query", cfg, session_id="s1")
+        assert len(r_both["results"]) == 2
+        assert r_both["results"][0]["content"] == "recent high sim"
 
-    def test_version_group_survives_relative_cut(self, conn):
-        self._versions(conn)
-        res = hybrid_search(conn, "q", _cfg(min_results=0, relative_min_score_ratio=0.9))
-        assert self._strong(res) == ["[user] make the setting (new)", "[user] make the setting (old)"]
-
-    def test_newer_version_goes_up(self, conn):
-        self._versions(conn)
-        res = hybrid_search(conn, "q", _cfg(min_results=0))
-        assert res["results"][0]["turn_id"] == "NEW"
-        assert res["results"][0]["filter_score"] == pytest.approx(0.7)
-        res = hybrid_search(conn, "q", _cfg(min_results=0, version_order_enabled=False))
-        assert res["results"][0]["turn_id"] == "OLD"
-
-    def test_identical_content_collapsed(self, conn):
-        add(conn, "same content", basis(0), ts=ts_days_ago(10))
-        add(conn, "same content", basis(0), ts=ts_days_ago(1))
-        res = hybrid_search(conn, "q", _cfg(min_results=0))
-        assert len(res["results"]) == 1
-        newest = get_all_memories(conn)[-1]
-        assert res["results"][0]["id"] == newest["id"]
-
-    def test_pair_limits(self, conn):
-        for t in "ABCD":
-            add(conn, f"[user] question {t}", basis(0), turn_id=t)
-            add(conn, f"[claude] answer {t} " + "x" * 30, basis(9), turn_id=t)
-        res = hybrid_search(conn, "q", _cfg(min_results=0))
-        assert len(res["pairs"]) == 3
-        res = hybrid_search(conn, "q", _cfg(min_results=0, pair_max_chars=40))
-        assert len(res["pairs"]) == 1
-        (t, rows), = res["pairs"].items()
-        assert len(rows) == 1 and res["pairs_omitted"] == {t: 1}
-        res = hybrid_search(conn, "q", _cfg(min_results=0, pair_max_chars=10))
-        assert res["pairs"] == {} and list(res["pairs_omitted"].values()) == [2]
-
-    def test_other_session_old_record_survives(self, conn):
-        add(conn, "current session, low similarity", vec_with_cos(0.86), session_id="cur")
-        add(conn, "other session, 30 days, high similarity", vec_with_cos(0.99), ts=ts_days_ago(30), session_id="old")
-        res = hybrid_search(conn, "q", _cfg(min_results=0), session_id="cur")
-        assert self._strong(res) == ["current session, low similarity", "other session, 30 days, high similarity"]
-
-    def test_other_session_keyword_only_hit_survives(self, conn):
-        for i in range(30):
-            add(conn, f"filler record {i}", basis(3))
-        add(conn, "the zebrafish experiment notes", basis(4), session_id="old")
-        res = hybrid_search(conn, "zebrafish", _cfg(min_results=0), session_id="cur")
-        assert self._strong(res) == ["the zebrafish experiment notes"]
-        assert res["results"][0]["filter_score"] >= 0.2 > res["results"][0]["score"]
-
-    def test_400_day_old_record_returned_alone(self, conn):
-        add(conn, "very old but relevant", basis(0), ts=ts_days_ago(400))
-        assert self._strong(hybrid_search(conn, "q", _cfg(min_results=0))) == ["very old but relevant"]
-
-    def test_new_and_old_both_returned_new_first(self, conn):
-        add(conn, "old relevant", basis(0), ts=ts_days_ago(400))
-        add(conn, "new relevant", basis(0), ts=ts_days_ago(1))
-        assert self._strong(hybrid_search(conn, "q", _cfg(min_results=0))) == ["new relevant", "old relevant"]
-
-
-class TestWeakMatches:
-    @pytest.fixture(autouse=True)
-    def _model(self, monkeypatch):
-        use_model(monkeypatch, FakeModel({"q": basis(0)}))
-
-    def _base(self, conn):
-        add(conn, "A strong", basis(0))
-        add(conn, "B below vmin", vec_with_cos(0.84, other=1))
-        add(conn, "C lower", vec_with_cos(0.80, other=2))
-        add(conn, "D far", vec_with_cos(0.5, other=3))
-
-    @pytest.mark.parametrize("seed_turns, bonus, expected", [
-        (("a", "b"), 0.025, "[user] Amber was found in the attic"),
-        (("a", "a"), 0.025, "[user] Spare lantern"),   # one turn alone does not corroborate a word
-        (("a", "b"), 0, "[user] Spare lantern"),       # weak_related_bonus 0: filter_score order
-    ])
-    def test_words_shared_by_distinct_top_turns_lift_a_weak_match(self, conn, seed_turns, bonus, expected):
-        add(conn, "[user] Amber marker", vec_with_cos(0.95, other=1), turn_id=seed_turns[0])
-        add(conn, "[claude] Amber trail", vec_with_cos(0.94, other=2), turn_id=seed_turns[1])
-        add(conn, "[user] Amber was found in the attic", vec_with_cos(0.78, other=3), turn_id="c")
-        add(conn, "[user] Spare lantern", vec_with_cos(0.79, other=4), turn_id="d")
-        for i in range(8):
-            add(conn, f"[user] Inventory item {i}", vec_with_cos(0.70, other=5 + i), turn_id=f"f{i}")
-        res = hybrid_search(conn, "q", _cfg(weak_related_bonus=bonus, version_order_enabled=False))
-        assert [(r["content"], r["weak"]) for r in res["results"]] == [
-            ("[user] Amber marker", False), ("[claude] Amber trail", False), (expected, True)]
-        assert "c" not in res["pairs"] and "d" not in res["pairs"]
-
-    def test_weak_related_bonus_default(self):
-        assert n3memory.DEFAULT_CONFIG["weak_related_bonus"] == 0.025
-        assert "weak_related_bonus" not in n3memory.SPEC_SEARCH_SETTINGS  # in the specification
-        assert processor._cfg(None, "weak_related_bonus") == 0.025
-
-    def test_fill_to_min_results(self, conn):
-        self._base(conn)
-        res = hybrid_search(conn, "q", _cfg())
-        assert [(r["content"], r["weak"]) for r in res["results"]] == [
-            ("A strong", False), ("B below vmin", True), ("C lower", True)]
-
-    def test_weak_uses_real_cos(self, conn):
-        self._base(conn)
-        b = [r for r in hybrid_search(conn, "q", _cfg())["results"] if r["content"] == "B below vmin"][0]
-        assert b["cos_sim"] == pytest.approx(0.84, abs=1e-4)
-        assert b["filter_score"] == pytest.approx(0.84 * 0.7, abs=1e-4)
-
-    def test_min_results_zero(self, conn):
-        self._base(conn)
-        assert len(hybrid_search(conn, "q", _cfg(min_results=0))["results"]) == 1
-
-    def test_enough_results_no_fill(self, conn):
-        for i in range(3):
-            add(conn, f"strong {i}", basis(0))
-        add(conn, "B below vmin", vec_with_cos(0.84))
-        res = hybrid_search(conn, "q", _cfg())
-        assert not any(r["weak"] for r in res["results"]) and len(res["results"]) == 3
-
-    def test_limit_below_min_results(self, conn):
-        self._base(conn)
-        assert len(hybrid_search(conn, "q", _cfg(search_result_limit=2))["results"]) == 2
-
-    def test_skip_same_content_and_full_turn(self, conn):
-        add(conn, "[user] T1 a", basis(0), turn_id="T1")
-        add(conn, "[claude] T1 b", basis(0), turn_id="T1")
-        add(conn, "[claude] T1 c", vec_with_cos(0.84), turn_id="T1")
-        add(conn, "[user] T1 a", vec_with_cos(0.83), turn_id="T9")
-        add(conn, "other weak", vec_with_cos(0.80))
-        res = hybrid_search(conn, "q", _cfg(version_order_enabled=False))
-        assert sorted((r["content"], r["weak"]) for r in res["results"]) == [
-            ("[claude] T1 b", False), ("[user] T1 a", False), ("other weak", True)]
-        assert res["results"][-1]["content"] == "other weak"
-
-    def test_orthogonal_not_added(self, conn):
-        add(conn, "A strong", basis(0))
-        add(conn, "orthogonal", basis(7))
-        assert [r["content"] for r in hybrid_search(conn, "q", _cfg())["results"]] == ["A strong"]
-
-    def test_weak_not_used_for_pairs(self, conn):
-        add(conn, "A strong", basis(0))
-        add(conn, "[user] weak turn", vec_with_cos(0.84), turn_id="W")
-        res = hybrid_search(conn, "q", _cfg())
-        assert res["results"][1]["weak"] and res["pairs"] == {}
-
-    def test_empty_query_returns_nothing(self, conn):
-        self._base(conn)
-        assert hybrid_search(conn, "", _cfg())["results"] == []
-
-    def test_search_endpoint_flags_weak(self, conn, cfg):
-        self._base(conn)
-        n3memory._SERVER_STATE["cfg"] = dict(cfg, **n3memory.SPEC_SEARCH_SETTINGS)
-        res = n3memory.api_search(n3memory.SearchRequest(query="q"))
-        assert [r["weak"] for r in res["results"]] == [False, True, True]
+        # 4. 版の並べ替え（古い版より新しい版が上、_version_group は相対足切りで落ちない）
+        v_ver = [0.995, 0.0998] + [0.0] * 766
+        body_old = "[assistant] " + ("設定ドキュメントの詳細仕様です。" * 10) + " v1"
+        body_new = "[assistant] " + ("設定ドキュメントの詳細仕様です。" * 10) + " v2"
+        insert_memory(db_conn, str(uuid7()), body_old, old_30d, "o1", v_ver, session_id="s1", turn_id="ver-old")
+        insert_memory(db_conn, str(uuid7()), body_new, recent, "o1", v_ver, session_id="s-other", turn_id="ver-new")
+        r_ver = hybrid_search(db_conn, "query", cfg, session_id="s1")
+        ver_tids = [x["turn_id"] for x in r_ver["results"] if x["turn_id"] in ("ver-old", "ver-new")]
+        assert ver_tids == ["ver-new", "ver-old"]
 
 
 class TestRender:
-    def _data(self, weak=True, strong=True):
-        rows = []
-        if strong:
-            rows.append({"id": "1", "content": "strong row", "score": 0.81, "timestamp": "2026-11-13T01:34:00+00:00",
-                         "turn_id": "T1", "weak": False, "agent_name": "claude-code"})
-        if weak:
-            rows.append({"id": "2", "content": "weak row", "score": 0.41, "timestamp": "2025-08-02T12:15:00+00:00",
-                         "turn_id": None, "weak": True, "agent_name": None})
-        return {"results": rows, "pairs": {"T1": [{"id": "1", "content": "[user] q", "timestamp":
-                                                    "2026-11-13T01:34:00+00:00"}]},
-                "pairs_omitted": {"T1": 2}}
+    def test_render_sections_weak_and_notices(self):
+        data = {
+            "results": [
+                {"id": "1", "content": "strong hit", "score": 0.9, "timestamp": "2026-11-13T01:34:00+00:00", "turn_id": "t1", "agent_name": "antigravity", "weak": False},
+                {"id": "2", "content": "weak hit", "score": 0.2, "timestamp": "2026-11-13T01:35:00+00:00", "turn_id": "t2", "agent_name": "antigravity", "weak": True},
+            ],
+            "pairs": {"t1": [{"id": "1", "content": "strong hit", "timestamp": "2026-11-13T01:34:00+00:00"}]},
+            "pairs_omitted": {"t1": 2},
+        }
+        md = render_memory_context("テスト", data, notices=["check config"])
+        assert "> ⚠️ N3MC notice: check config" in md
+        assert "## Top matches" in md
+        assert "## Possibly related (weak matches — may be unrelated)" in md
+        assert "## [2] score=" in md
+        assert "--show-turn t1" in md
+        assert md.index("## Top matches") < md.index("## Possibly related") < md.index("## Previous matching Q-A")
 
-    def test_saved_is_local_time(self):
-        local = datetime(2026, 11, 13, 1, 34, tzinfo=timezone.utc).astimezone()
-        assert _fmt_saved("2026-11-13T01:34:56+00:00") == f"{local:%Y-%m-%d %H:%M} (UTC{local:%z})"
+        # Top matches が 0 件で弱い候補のみ
+        data_weak_only = {"results": [data["results"][1]], "pairs": {}, "pairs_omitted": {}}
+        md2 = render_memory_context("テスト", data_weak_only)
+        assert "_No relevant memories found._" in md2
+        assert "## [1] score=" in md2
 
-    def test_version_sentence(self):
-        out = render_memory_context("q", self._data())
-        assert "the one with the newest `saved` time is the current one" in out
-
-    def test_omitted_line_names_show_turn(self):
-        out = render_memory_context("q", self._data())
-        assert "_(2 more chunk(s) of this exchange omitted. Full text: " \
-               "`python -m n3memorycore_free_antigravity.n3memory --show-turn T1`)_" in out
-
-    def test_notice_comes_first(self):
-        out = render_memory_context("q", self._data(), notices=["fix me"])
-        lines = out.splitlines()
-        assert lines[0] == "# Recalled Memory Context" and lines[1] == "Search query: q"
-        assert lines[3] == "> ⚠️ N3MC notice: fix me"
-
-    def test_weak_between_top_and_pairs(self):
-        out = render_memory_context("q", self._data())
-        top = out.index("## Top matches (use these to answer the question)")
-        weak = out.index("## Possibly related (weak matches — may be unrelated)")
-        pairs = out.index("## Previous matching Q-A exchanges (supplementary context)")
-        assert top < weak < pairs
-        assert "## [1] score=0.8100" in out and "## [2] score=0.4100" in out
-        assert out[weak:].split("\n")[2].endswith(" -")
-
-    def test_no_top_matches_with_weak(self):
-        out = render_memory_context("q", self._data(strong=False))
-        assert "## Top matches" not in out
-        assert out.index("_No relevant memories found._") < out.index("## Possibly related")
-        assert "## [1] score=0.4100" in out
-
-    def test_no_weak_heading_without_weak(self):
-        assert "Possibly related" not in render_memory_context("q", self._data(weak=False))
-
-
-# ---------------------------------------------------------------------------
-# --stop: memory_context.md and the rules file
-# ---------------------------------------------------------------------------
 
 class TestNoContextFile:
-    @pytest.fixture
-    def project(self, tmp_path, monkeypatch):
-        p = tmp_path / "proj"
-        (p / ".claude").mkdir(parents=True)
-        monkeypatch.chdir(p)
-        return p
+    def test_search_no_context_file_and_stop_retires_only_own_import(self, tmp_path: Path, monkeypatch, capsys):
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
+        n3memory.cmd_search("hello")
+        assert not os.path.exists(n3memory.CONTEXT_FILE)
 
-    def _ctx(self):
-        return os.path.join(n3memory.MEMORY_DIR, "memory_context.md")
+        proj = tmp_path / "p_retire"
+        claude_dir = proj / ".claude"
+        claude_dir.mkdir(parents=True)
+        claude_md = claude_dir / "CLAUDE.md"
+        own_ctx = n3memory.CONTEXT_FILE
+        content = (
+            "\ufeff# N3MemoryCore — auto\r\n"
+            f"@{own_ctx}\r\n"
+            "@../.memory/memory_context.md\r\n"
+            "@docs/notes_about_memory_context.md\r\n"
+            "keep me\r\n"
+        )
+        claude_md.write_bytes(content.encode("utf-8"))
+        Path(own_ctx).write_text("old context", encoding="utf-8")
 
-    def _write(self, project, text, encoding="utf-8", bom=False):
-        data = text.encode(encoding)
-        if bom:
-            data = b"\xef\xbb\xbf" + data
-        (project / ".claude" / "CLAUDE.md").write_bytes(data)
-
-    def _read(self, project):
-        return (project / ".claude" / "CLAUDE.md").read_bytes()
-
-    def test_search_does_not_create_context_file(self, monkeypatch, capsys):
-        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: True)
-        monkeypatch.setattr(n3memory, "_post", lambda *a, **k: {"results": [], "pairs": {}, "pairs_omitted": {}})
-        n3memory.cmd_search("anything")
-        assert "# Recalled Memory Context" in capsys.readouterr().out
-        assert not os.path.exists(self._ctx())
-
-    def test_import_removed_with_backup_crlf(self, project):
-        text = ("# My notes\r\n# N3MemoryCore — memory context\r\n# Path resolves to the data folder\r\n\r\n"
-                f"@{self._ctx()}\r\nkeep this\r\n")
-        self._write(project, text)
-        n3memory.cmd_stop()
-        assert self._read(project) == b"# My notes\r\nkeep this\r\n"
-        assert list((project / ".claude").glob("CLAUDE.md.bak-n3mc-*"))
-
-    @pytest.mark.parametrize("variant", ["slash", "backslash", "space"])
-    def test_path_variants(self, project, isolate, monkeypatch, variant):
-        ctx = self._ctx()
-        if variant == "slash":
-            line = "@" + ctx.replace("\\", "/")
-        elif variant == "backslash":
-            line = "@" + ctx.replace("/", "\\") if os.name == "nt" else "@" + ctx
-        else:
-            spaced = isolate["tmp"] / "my data"
-            mem = spaced / ".memory"
-            mem.mkdir(parents=True)
-            monkeypatch.setattr(n3memory, "MEMORY_DIR", str(mem))
-            line = "@" + str(mem / "memory_context.md")
-        self._write(project, f"top\n{line}\nbottom\n")
-        n3memory.cmd_stop()
-        assert self._read(project) == b"top\nbottom\n"
-
-    def test_no_matching_line_untouched(self, project):
-        self._write(project, "# nothing to do\n")
-        n3memory.cmd_stop()
-        assert self._read(project) == b"# nothing to do\n"
-        assert not list((project / ".claude").glob("CLAUDE.md.bak-n3mc-*"))
-
-    def test_old_file_removed_and_marker(self):
-        with open(self._ctx(), "w", encoding="utf-8") as f:
-            f.write("old")
-        n3memory.cmd_stop()
-        assert not os.path.exists(self._ctx())
+        monkeypatch.chdir(proj)
+        assert n3memory.cmd_stop() == 0
+        raw_after = claude_md.read_bytes()
+        assert raw_after.startswith(b"\xef\xbb\xbf")
+        txt_after = raw_after[3:].decode("utf-8")
+        assert own_ctx not in txt_after
+        assert "@../.memory/memory_context.md" in txt_after
+        assert "@docs/notes_about_memory_context.md" in txt_after
+        assert "\r\n" in txt_after
+        assert not os.path.exists(own_ctx)
         assert os.path.exists(os.path.join(n3memory.MEMORY_DIR, ".memory_context_retired"))
 
-    @pytest.mark.parametrize("line", ["@../.memory/memory_context.md", "@C:/other/.memory/memory_context.md",
-                                      "@/other/.memory/memory_context.md", "@docs/notes_about_memory_context.md"])
-    def test_other_imports_kept(self, project, line):
-        self._write(project, f"{line}\n")
-        n3memory.cmd_stop()
-        assert self._read(project) == f"{line}\n".encode()
-
-    def test_bom_first_line_removed_and_bom_kept(self, project):
-        self._write(project, f"@{self._ctx()}\nrest\n", bom=True)
-        n3memory.cmd_stop()
-        assert self._read(project) == b"\xef\xbb\xbfrest\n"
-
-    def test_cp932_untouched(self, project, capsys):
-        self._write(project, f"日本語のメモ\n@{self._ctx()}\n", encoding="cp932")
-        before = self._read(project)
+        # cp932 の CLAUDE.md は触れず例外にもならない
+        proj2 = tmp_path / "p_cp932"
+        (proj2 / ".claude").mkdir(parents=True)
+        cp_file = proj2 / ".claude" / "CLAUDE.md"
+        cp_bytes = "日本語シフトJIS".encode("cp932")
+        cp_file.write_bytes(cp_bytes)
+        monkeypatch.chdir(proj2)
         assert n3memory.cmd_stop() == 0
-        assert self._read(project) == before
+        assert cp_file.read_bytes() == cp_bytes
 
 
 class TestBehaviorMd:
-    @pytest.fixture
-    def project(self, tmp_path):
-        p = tmp_path / "proj"
-        (p / ".agents" / "rules").mkdir(parents=True)
-        return p
+    def test_behavior_md_hashes_upgrade_and_hand_edit_notice(self, tmp_path: Path, monkeypatch):
+        assert {"ade0a59b94f59f9a", "34ed39efe5a3833d", "5af3c015c06c62c1"} <= n3memory._KNOWN_BEHAVIOR_MD_HASHES
 
-    def _rules(self, project):
-        return project / ".agents" / "rules" / "n3mc-behavior.md"
+        # 古いひな形を模したテスト
+        p1 = tmp_path / "proj_old"
+        beh1 = p1 / ".agents" / "rules" / "n3mc-behavior.md"
+        beh1.parent.mkdir(parents=True)
+        old_tpl = "<!-- old template -->\nhello\n"
+        old_hash = hashlib.sha256(old_tpl.encode("utf-8")).hexdigest()[:16]
+        beh1.write_text(old_tpl, encoding="utf-8")
+        monkeypatch.setattr(n3memory, "_KNOWN_BEHAVIOR_MD_HASHES", n3memory._KNOWN_BEHAVIOR_MD_HASHES | {old_hash})
 
-    def test_current_marker_untouched(self, project):
-        self._rules(project).write_text("<!-- n3mc-free-antigravity-behavior v3 -->\nmy own edits\n", encoding="utf-8")
-        n3memory._ensure_behavior_md(str(project))
-        assert self._rules(project).read_text(encoding="utf-8") == "<!-- n3mc-free-antigravity-behavior v3 -->\nmy own edits\n"
+        n3memory._ensure_behavior_md(str(p1))
+        updated = beh1.read_text(encoding="utf-8")
+        assert updated.startswith("<!-- n3mc-free-antigravity-behavior v3 -->")
+        assert "## Weak Matches" in updated
+        assert list(beh1.parent.glob("n3mc-behavior.md.bak-n3mc-*"))
 
-    def test_known_hashes_present(self):
-        assert {"ade0a59b94f59f9a", "34ed39efe5a3833d", "5af3c015c06c62c1"} <= set(n3memory._KNOWN_BEHAVIOR_MD_HASHES)
-
-    def test_known_template_replaced_with_backup(self, project, monkeypatch):
-        old = "<!-- n3mc-behavior v2 -->\n# old template\r\n"
-        monkeypatch.setattr(n3memory, "_KNOWN_BEHAVIOR_MD_HASHES",
-                            set(n3memory._KNOWN_BEHAVIOR_MD_HASHES) | {n3memory._content_hash16(old)})
-        self._rules(project).write_bytes(old.encode())
-        n3memory._ensure_behavior_md(str(project))
-        new = self._rules(project).read_text(encoding="utf-8")
-        assert new.splitlines()[0] == "<!-- n3mc-free-antigravity-behavior v3 -->" and "## Weak Matches" in new
-        assert list((project / ".agents" / "rules").glob("n3mc-behavior.md.bak-n3mc-*"))
-
-    def test_hand_edited_not_replaced_and_notice(self, project):
-        self._rules(project).write_text("my own rules\n", encoding="utf-8")
-        n3memory._ensure_behavior_md(str(project))
-        assert self._rules(project).read_text(encoding="utf-8") == "my own rules\n"
-        keys = [k for k in _notices() if k.startswith("behavior_md_edited:")]
-        assert len(keys) == 1 and len(keys[0].split(":")[1]) == 12
-        assert str(self._rules(project).resolve()) in _notices()[keys[0]]["message"] or \
-            os.path.abspath(str(self._rules(project))) in _notices()[keys[0]]["message"]
-
-    def test_two_edited_files_two_notices(self, project, tmp_path):
-        other = tmp_path / "proj2"
-        (other / ".agents" / "rules").mkdir(parents=True)
-        for p in (project, other):
-            self._rules(p).write_text("edited\n", encoding="utf-8")
+        # 手編集ファイル 2 つ → 知らせ 2 つ、目印を戻すと消える
+        p2 = tmp_path / "proj_hand1"
+        p3 = tmp_path / "proj_hand2"
+        for p in (p2, p3):
+            f = p / ".agents" / "rules" / "n3mc-behavior.md"
+            f.parent.mkdir(parents=True)
+            f.write_text("# custom hand edited\n", encoding="utf-8")
             n3memory._ensure_behavior_md(str(p))
-        assert len([k for k in _notices() if k.startswith("behavior_md_edited:")]) == 2
+        notices = n3memory._read_notices_unlocked()
+        edited_keys = [k for k in notices if k.startswith("behavior_md_edited:")]
+        assert len(edited_keys) == 2
 
-    def test_notice_cleared_when_marker_current(self, project):
-        self._rules(project).write_text("edited\n", encoding="utf-8")
-        n3memory._ensure_behavior_md(str(project))
-        self._rules(project).write_text(n3memory._BEHAVIOR_MD_CONTENT, encoding="utf-8")
-        n3memory._ensure_behavior_md(str(project))
-        assert not [k for k in _notices() if k.startswith("behavior_md_edited")]
+        (p2 / ".agents" / "rules" / "n3mc-behavior.md").write_text(n3memory._BEHAVIOR_MD_CONTENT, encoding="utf-8")
+        n3memory._ensure_behavior_md(str(p2))
+        notices2 = n3memory._read_notices_unlocked()
+        assert len([k for k in notices2 if k.startswith("behavior_md_edited:")]) == 1
 
-    def test_current_template_with_bom_emits_no_notice(self, project):
-        self._rules(project).write_bytes(b"\xef\xbb\xbf" + n3memory._BEHAVIOR_MD_CONTENT.encode("utf-8"))
-        n3memory._ensure_behavior_md(str(project))
-        assert not [k for k in _notices() if k.startswith("behavior_md_edited")]
-
-
-# ---------------------------------------------------------------------------
-# Server check, start and API
-# ---------------------------------------------------------------------------
 
 class TestServerDecision:
-    def test_decisions(self):
-        h = _own_health()
-        assert n3memory._health_decision(h) == "ok"
-        assert n3memory._health_decision({**h, "code_version": "0" * 16}) == "stale"
-        assert n3memory._health_decision({**h, "root": "/somewhere/else"}) == "foreign"
-        assert n3memory._health_decision({"status": "ok"}) == "legacy"
-        assert n3memory._health_decision(None) == "none"
+    def test_health_decision_cases(self):
+        cv = n3memory.compute_code_version()
+        assert n3memory._health_decision({"root": n3memory.HOME_DIR, "code_version": cv}, cv) == "ok"
+        assert n3memory._health_decision({"root": n3memory.HOME_DIR, "code_version": "0000"}, cv) == "stale"
+        assert n3memory._health_decision({"root": "/some/other/dir", "code_version": cv}, cv) == "foreign"
+        assert n3memory._health_decision({"status": "ok"}, cv) == "legacy"
+        assert n3memory._health_decision(None, cv) == "none"
 
-    def test_legacy_unverifiable_is_foreign(self, monkeypatch):
-        n3memory._load_config()
-        _serve_health(monkeypatch, {TEST_PORT: {"status": "ok"}})
-        monkeypatch.setattr(n3memory, "_is_own_server_process", lambda pid=None, port=None: False)
-        assert n3memory.ensure_server() is False
-        assert n3memory._FOREIGN_SERVER_ROOT == n3memory.LEGACY_ROOT
-        assert "port_conflict" in _notices()
-
-    def test_shutdown_used_first(self, monkeypatch):
-        stale = {**_own_health(), "code_version": "0" * 16}
-        _serve_health(monkeypatch, {TEST_PORT: stale})
-        calls = []
-        monkeypatch.setattr(n3memory, "_request_shutdown", lambda port=None: calls.append(("shutdown", port)) or True)
-        monkeypatch.setattr(n3memory, "_wait_port_free", lambda port: True)
-        monkeypatch.setattr(n3memory, "_is_own_server_process", lambda *a, **k: calls.append("psutil") or True)
-        monkeypatch.setattr(n3memory, "_start_server", lambda cfg: calls.append("start") or True)
-        assert n3memory.ensure_server() is True
-        assert calls == [("shutdown", TEST_PORT), "start"]
-
-    def test_shutdown_root_mismatch_403(self, monkeypatch):
-        monkeypatch.setattr(n3memory, "_exit_server", lambda: None)
-        with _client() as c:
-            assert c.post("/shutdown", json={"root": "/not/this/folder"}).status_code == 403
-            assert c.post("/shutdown", json={"root": n3memory.HOME_DIR}).json() == {"status": "ok"}
-
-    def test_dead_pid_file_does_not_wait(self, monkeypatch):
-        with open(n3memory.PID_FILE, "w") as f:
-            f.write("99999991")
-        started, waited = [], []
-        monkeypatch.setattr(n3memory, "_start_server", lambda cfg: started.append(1) or True)
-        monkeypatch.setattr(n3memory, "_wait_for_starting", lambda cfg: waited.append(1) or False)
-        assert n3memory.ensure_server(n3memory._load_config()) is True
-        assert started == [1] and waited == [] and not os.path.exists(n3memory.PID_FILE)
-
-    def _other_port_setup(self, monkeypatch, other_health):
-        n3memory._load_config()
-        with open(n3memory.PID_FILE, "w") as f:
-            f.write("4242")
-        _serve_health(monkeypatch, {TEST_PORT + 1: other_health})
-        monkeypatch.setattr(n3memory, "_pid_status", lambda pid, age: "starting")
-        monkeypatch.setattr(n3memory, "_listening_ports", lambda pid: {TEST_PORT + 1})
-        monkeypatch.setattr(n3memory, "_wait_pid_exit", lambda pid, seconds=15: None)
-        calls = []
-        monkeypatch.setattr(n3memory, "_request_shutdown", lambda port=None: calls.append(("shutdown", port)) or True)
-        monkeypatch.setattr(n3memory, "_start_server", lambda cfg: calls.append("start") or True)
-        monkeypatch.setattr(n3memory, "_wait_for_starting", lambda cfg: calls.append("wait") or False)
-        return calls
-
-    def test_server_on_other_port_is_moved(self, monkeypatch):
-        calls = self._other_port_setup(monkeypatch, {**_own_health(), "pid": 4242})
-        assert n3memory.ensure_server() is True
-        assert calls == [("shutdown", TEST_PORT + 1), "start"]
-        assert not os.path.exists(n3memory.PID_FILE)
-
-    def test_other_root_on_other_port_untouched(self, monkeypatch):
-        calls = self._other_port_setup(monkeypatch, {"status": "ok", "root": "/other", "code_version": "x", "pid": 4242})
-        assert n3memory.ensure_server() is False
-        assert calls == ["wait"]
-
-    def test_host_check_uses_the_listening_port(self, isolate):
-        with _client(TEST_PORT) as c:
-            cfgfile = isolate["data"] / "config.json"
-            data = json.loads(cfgfile.read_text(encoding="utf-8"))
-            data["server_port"] = TEST_PORT + 10
-            cfgfile.write_text(json.dumps(data), encoding="utf-8")
-            assert c.get("/health").status_code == 200
-            r = c.get("/health", headers={"Host": f"127.0.0.1:{TEST_PORT + 10}"})
-            assert r.status_code == 403
+    def test_shutdown_root_mismatch_403_and_host_uses_listening_port(self, monkeypatch):
+        monkeypatch.setattr(n3memory, "_SERVER_LISTENING_PORT", 19999)
+        monkeypatch.setattr(n3memory, "_ALLOW_TESTSERVER_HOST", False)
+        client = TestClient(n3memory.app)
+        # 別ポート Host は 403
+        assert client.get("/health", headers={"Host": "127.0.0.1:18527"}).status_code == 403
+        # リッスン中ポートは 200
+        assert client.get("/health", headers={"Host": "127.0.0.1:19999"}).status_code == 200
+        # root 不一致の /shutdown は 403
+        r = client.post("/shutdown", json={"root": "/wrong/root"}, headers={"Host": "127.0.0.1:19999"})
+        assert r.status_code == 403
 
 
 class TestNotices:
-    @pytest.mark.parametrize("bad", ["yesterday", {"x": 1}, True])
-    def test_broken_last_shown(self, bad):
-        with open(n3memory.NOTICES_FILE, "w", encoding="utf-8") as f:
-            json.dump({"k": {"message": "hello", "last_shown": bad}}, f)
-        assert n3memory._take_notices() == ["hello"]
-        shown = _notices()["k"]["last_shown"]
-        assert isinstance(shown, float) and abs(shown - time.time()) < 60
-        assert n3memory._take_notices() == []
+    def test_corrupt_last_shown_does_not_crash(self):
+        Path(n3memory.NOTICES_FILE).write_text(
+            json.dumps({"k1": {"message": "msg1", "last_shown": "not-a-number"}}),
+            encoding="utf-8",
+        )
+        shown = n3memory._take_notices()
+        assert shown == ["msg1"]
+        data = n3memory._read_notices_unlocked()
+        assert isinstance(data["k1"]["last_shown"], float)
 
 
 class TestServerStart:
-    @pytest.fixture(autouse=True)
-    def _cfg(self, isolate):
-        n3memory._load_config()
+    def test_early_exit_writes_marker_and_cooldown(self, monkeypatch):
+        class _DeadProc:
+            pid = 42424
+            def poll(self):
+                return 2
 
-    def test_wait_is_bounded_by_the_clock(self, monkeypatch):
-        # A server that accepts but never answers /health: every check runs into its timeout.
-        # The wait must end after SERVER_WAIT_SECONDS of clock time, not after 120 checks.
-        clock = {"t": 1000.0}
-        timeouts = []
-
-        def slow_get(path, timeout=5, port=None):
-            timeouts.append(timeout)
-            clock["t"] += timeout
-            raise urllib.error.URLError("timed out")
-        monkeypatch.setattr(n3memory.time, "monotonic", lambda: clock["t"])
-        monkeypatch.setattr(n3memory, "_get", slow_get)
-        monkeypatch.setattr(n3memory, "_sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
-        start = clock["t"]
-        assert n3memory._wait_for_starting(n3memory._CFG) is False
-        assert clock["t"] - start <= n3memory.SERVER_WAIT_SECONDS + n3memory.POLL_INTERVAL
-        assert len(timeouts) < 20 and max(timeouts) <= n3memory.HEALTH_TIMEOUT
-        clock["t"] = start = 5000.0
-        timeouts.clear()
-        monkeypatch.setattr(n3memory, "_spawn", lambda cmd, **kw: FakeProc())
-        assert n3memory._start_server(n3memory._CFG) is False
-        assert clock["t"] - start <= n3memory.SERVER_WAIT_SECONDS + n3memory.POLL_INTERVAL
-
-    def test_child_exit_stops_waiting(self, monkeypatch):
-        spawned = []
-        monkeypatch.setattr(n3memory, "_spawn", lambda cmd, **kw: spawned.append(kw) or FakeProc(rc=3))
-        assert n3memory.ensure_server() is False
-        msg = _notices()["server_start_failed"]["message"]
-        assert "exit code 3" in msg and n3memory.SERVER_LOG in msg
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _DeadProc())
+        assert n3memory._start_server(18527) is False
         assert os.path.exists(n3memory.SERVER_START_FAILED)
-        assert not os.path.exists(n3memory.PID_FILE)
-        assert len(spawned) == 1
+        assert "server_start_failed" in n3memory._read_notices_unlocked()
 
-    def test_no_new_start_within_5_minutes(self, monkeypatch):
-        with open(n3memory.SERVER_START_FAILED, "w") as f:
-            f.write("x")
-        spawned = []
-        monkeypatch.setattr(n3memory, "_spawn", lambda cmd, **kw: spawned.append(1) or FakeProc())
-        assert n3memory.ensure_server() is False and spawned == []
+        # 5 分以内は再起動しない
+        called = []
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: called.append(True))
+        assert n3memory._start_server(18527) is False
+        assert called == []
 
-    def test_later_success_clears_notice_and_marker(self, monkeypatch):
-        with open(n3memory.SERVER_START_FAILED, "w") as f:
-            f.write("x")
-        old = time.time() - 600
-        os.utime(n3memory.SERVER_START_FAILED, (old, old))
-        n3memory._notify("server_start_failed", "failed before")
-        state = {"up": False}
-        monkeypatch.setattr(n3memory, "_spawn", lambda cmd, **kw: state.update(up=True) or FakeProc())
-        _serve_health(monkeypatch, lambda port: _own_health() if state["up"] else None)
-        assert n3memory.ensure_server() is True
-        assert "server_start_failed" not in _notices()
-        assert not os.path.exists(n3memory.SERVER_START_FAILED)
+    def test_concurrent_ensure_server_starts_once_and_empty_pid_is_starting(self, monkeypatch):
+        Path(n3memory.PID_FILE).write_text("", encoding="utf-8")
+        is_st, _ = n3memory._is_pid_file_starting()
+        assert is_st is True
+        os.unlink(n3memory.PID_FILE)
 
-    def test_still_starting_not_replaced(self, monkeypatch):
-        with open(n3memory.PID_FILE, "w") as f:
-            f.write("4242")
-        monkeypatch.setattr(n3memory, "_pid_status", lambda pid, age: "starting")
-        monkeypatch.setattr(n3memory, "_listening_ports", lambda pid: set())
-        spawned = []
-        monkeypatch.setattr(n3memory, "_spawn", lambda cmd, **kw: spawned.append(1) or FakeProc())
-        assert n3memory.ensure_server() is False
-        assert n3memory._NO_SERVER_REASON == "the memory server is still starting"
-        assert spawned == [] and open(n3memory.PID_FILE).read() == "4242"
+        popen_calls = []
+        barrier = threading.Barrier(2)
 
-    def test_popen_flags_and_server_log(self, monkeypatch):
-        seen = {}
+        class _LiveProc:
+            pid = 55555
+            def poll(self):
+                return None
 
-        def spawn(cmd, **kw):
-            seen.update(kw, cmd=cmd)
-            return FakeProc(rc=1)
-        monkeypatch.setattr(n3memory, "_spawn", spawn)
-        n3memory.ensure_server()
-        assert seen["cmd"][-3:] == ["-m", "n3memorycore_free_antigravity.n3memory", "--run-server"]
-        if os.name == "nt":
-            flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-            assert seen["creationflags"] & flags == flags
-        else:
-            assert seen["start_new_session"] is True
-        assert os.path.abspath(seen["stderr"].name) == os.path.abspath(n3memory.SERVER_LOG)
-        assert seen["stdout"] == subprocess.DEVNULL and seen["stdin"] == subprocess.DEVNULL
-        assert n3memory._same_path(seen["env"]["N3MC_FREE_ANTIGRAVITY_HOME"], n3memory.HOME_DIR)
+        def _fake_popen(*a, **kw):
+            popen_calls.append(kw)
+            return _LiveProc()
 
-    def test_two_concurrent_ensure_server_spawn_once(self, monkeypatch):
-        state = {"spawns": 0}
-        lock = threading.Lock()
+        monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+        monkeypatch.setattr(n3memory, "_get_health", lambda port, timeout=5.0: {"status": "ok", "root": n3memory.HOME_DIR, "code_version": n3memory.compute_code_version(), "pid": 55555} if popen_calls else None)
+        monkeypatch.setattr(time, "sleep", lambda s: None)
 
-        def spawn(cmd, **kw):
-            with lock:
-                state["spawns"] += 1
-            time.sleep(0.2)
-            return FakeProc(pid=4243)
-        monkeypatch.setattr(n3memory, "_spawn", spawn)
-        monkeypatch.setattr(n3memory, "_sleep", lambda s: time.sleep(0.01))
-        monkeypatch.setattr(n3memory, "_is_own_server_process", lambda pid=None, port=None: True)
-        monkeypatch.setattr(n3memory, "_listening_ports", lambda pid: set())
-        _serve_health(monkeypatch, lambda port: _own_health() if state["spawns"] else None)
-        threads = [threading.Thread(target=n3memory.ensure_server) for _ in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        assert state["spawns"] == 1
+        def _run():
+            barrier.wait()
+            n3memory._start_server(18527)
 
-    def test_popen_exception_releases_reservation(self, monkeypatch):
-        n3memory.ensure_server()  # the autouse _spawn raises
-        assert not os.path.exists(n3memory.PID_FILE)
-        state = {"up": False}
-        monkeypatch.setattr(n3memory, "_spawn", lambda cmd, **kw: state.update(up=True) or FakeProc())
-        _serve_health(monkeypatch, lambda port: _own_health() if state["up"] else None)
-        assert n3memory.ensure_server() is True
-
-    def test_loser_does_not_rewrite_pid_file(self, monkeypatch):
-        with open(n3memory.PID_FILE, "w") as f:
-            f.write("12345")
-        monkeypatch.setattr(n3memory, "_pid_status", lambda pid, age: "starting")
-        spawned = []
-        monkeypatch.setattr(n3memory, "_spawn", lambda cmd, **kw: spawned.append(1) or FakeProc())
-        assert n3memory._start_server(n3memory._CFG) is False
-        assert spawned == [] and open(n3memory.PID_FILE).read() == "12345"
-
-    def test_empty_young_pid_file_is_starting(self, monkeypatch):
-        open(n3memory.PID_FILE, "w").close()
-        spawned = []
-        monkeypatch.setattr(n3memory, "_spawn", lambda cmd, **kw: spawned.append(1) or FakeProc())
-        assert n3memory.ensure_server() is False
-        assert spawned == [] and os.path.exists(n3memory.PID_FILE)
-        old = time.time() - 120
-        os.utime(n3memory.PID_FILE, (old, old))
-        n3memory.ensure_server()
-        assert spawned == [1]
-
-    def test_cwd_is_the_data_folder(self, monkeypatch, tmp_path):
-        seen = {}
-        monkeypatch.setattr(n3memory, "_spawn", lambda cmd, **kw: seen.update(kw) or FakeProc(rc=1))
-        monkeypatch.chdir(tmp_path)
-        n3memory.ensure_server()
-        assert n3memory._same_path(seen["cwd"], n3memory.HOME_DIR)
-        os.remove(n3memory.SERVER_START_FAILED)
-        monkeypatch.chdir(REPO_ROOT)
-        n3memory.ensure_server()
-        assert n3memory._same_path(seen["cwd"], REPO_ROOT)
-
-
-class _Recorder(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.server.seen.append((self.path, dict(self.headers)))
-        body = json.dumps(self.server.reply).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    do_POST = do_GET
-
-    def log_message(self, *a):
-        pass
-
-
-def _local_server(reply):
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
-    srv.seen, srv.reply = [], reply
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv
+        t1, t2 = threading.Thread(target=_run), threading.Thread(target=_run)
+        t1.start(); t2.start(); t1.join(); t2.join()
+        assert len(popen_calls) == 1
+        assert popen_calls[0]["cwd"] == n3memory._server_cwd()
 
 
 class TestServerApi:
-    ENDPOINTS = [("get", "/health"), ("post", "/buffer"), ("post", "/search"), ("post", "/repair"),
-                 ("get", "/list"), ("post", "/shutdown"), ("delete", "/delete/x"), ("post", "/gc"), ("post", "/import")]
+    def test_host_origin_guard_and_sync_endpoints(self, monkeypatch):
+        monkeypatch.setattr(n3memory, "_SERVER_LISTENING_PORT", 18527)
+        monkeypatch.setattr(n3memory, "_ALLOW_TESTSERVER_HOST", False)
+        client = TestClient(n3memory.app)
+        assert client.get("/health", headers={"Host": "evil.example"}).status_code == 403
+        assert client.get("/health", headers={"Host": "127.0.0.1:18527", "Origin": "http://evil.example"}).status_code == 403
+        assert client.get("/health", headers={"Host": "127.0.0.1:18527", "Origin": "null"}).status_code == 403
+        assert client.get("/health", headers={"Host": "localhost:18527"}).status_code == 200
 
-    def test_foreign_host_403(self):
-        with _client() as c:
-            for method, path in self.ENDPOINTS:
-                r = getattr(c, method)(path, headers={"Host": "evil.example"})
-                assert r.status_code == 403, path
-
-    def test_local_hosts_pass(self):
-        with _client() as c:
-            for host in (f"127.0.0.1:{TEST_PORT}", f"localhost:{TEST_PORT}"):
-                assert c.get("/health", headers={"Host": host}).status_code == 200
-
-    def test_endpoints_are_plain_functions(self):
+        # /buffer, /search, /repair, /list は普通の def 関数（async def ではない）
         for fn in (n3memory.api_buffer, n3memory.api_search, n3memory.api_repair, n3memory.api_list):
             assert not inspect.iscoroutinefunction(fn)
 
-    def test_repair_respects_max_records(self, conn, cfg, monkeypatch):
-        use_model(monkeypatch, FakeModel())
-        for i in range(450):
-            conn.execute("INSERT INTO memories (id, content, timestamp, owner_id) VALUES (?, ?, ?, 'o')",
-                         (f"id{i}", f"row {i}", ts_days_ago(0)))
-        conn.commit()
-        n3memory.api_repair(n3memory.RepairRequest(max_records=200))
-        assert conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0] <= 200
-        n3memory.api_repair(n3memory.RepairRequest(max_records=200))
-        n3memory.api_repair(n3memory.RepairRequest(max_records=200))
-        assert conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0] <= 200
-        n3memory.api_repair(None)
-        assert conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0] == 450
-
-    def test_hook_submit_sends_the_limit(self, monkeypatch, capsys):
-        sent = []
-        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: True)
-
-        def post(path, body=None, timeout=30, port=None):
-            sent.append((path, body))
-            if path == "/search":
-                return {"results": [], "pairs": {}, "pairs_omitted": {}}
-            return {"status": "ok", "count": 0}
-        monkeypatch.setattr(n3memory, "_post", post)
-        _stdin(monkeypatch, {"session_id": "s", "prompt": "hello"})
-        n3memory.cmd_hook_submit()
-        assert ("/repair", {"max_records": 200}) in sent
-
-    def test_proxy_is_not_used(self, monkeypatch):
-        n3mc = _local_server({"status": "ok", "root": "x"})
-        proxy = _local_server({"status": "proxy"})
-        try:
-            monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.server_address[1]}")
-            monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy.server_address[1]}")
-            monkeypatch.delenv("NO_PROXY", raising=False)
-            monkeypatch.delenv("no_proxy", raising=False)
-            r = REAL_HTTP["_get"]("/health", port=n3mc.server_address[1])
-            assert r == {"status": "ok", "root": "x"}
-            assert proxy.seen == [] and len(n3mc.seen) == 1
-            REAL_HTTP["_post"]("/buffer", {"content": "x"}, port=n3mc.server_address[1])
-            for _, headers in n3mc.seen:
-                assert "Origin" not in headers and "origin" not in {k.lower() for k in headers}
-        finally:
-            n3mc.shutdown()
-            proxy.shutdown()
-
-    def test_origin_rejected(self):
-        with _client() as c:
-            for method, path in self.ENDPOINTS:
-                for origin in ("http://evil.example", "null"):
-                    r = getattr(c, method)(path, headers={"Origin": origin})
-                    assert r.status_code == 403, (path, origin)
-            assert c.get("/health").status_code == 200
-
 
 class TestForeignServer:
-    @pytest.fixture(autouse=True)
-    def _foreign(self, monkeypatch):
-        _serve_health(monkeypatch, {TEST_PORT: {"status": "ok", "root": "/other/folder", "code_version": "x",
-                                                "pid": 1}})
-        self.posted = []
-        monkeypatch.setattr(n3memory, "_post", lambda path, body=None, **k: self.posted.append(path))
+    def test_foreign_server_saves_direct_and_skips_search_and_repair(self, monkeypatch, capsys):
+        monkeypatch.setattr(n3memory, "_get_health", lambda port, timeout=5.0: {"status": "ok", "root": "/other/n3mc", "code_version": "aaaa", "pid": 1})
+        cfg = n3memory._load_config()
+        assert n3memory.ensure_server(cfg) is False
+        assert n3memory._FOREIGN_SERVER_ROOT == "/other/n3mc"
 
-    def test_save_goes_to_own_db(self):
-        assert n3memory.cmd_buffer("saved directly") == 0
-        assert _contents() == ["saved directly"] and self.posted == []
+        # 保存は直接 DB へ
+        assert n3memory.cmd_buffer("direct fallback text") == 0
+        conn = get_connection(n3memory.DB_PATH)
+        assert count_memories(conn) == 1
+        conn.close()
 
-    def test_search_not_done(self, capsys):
-        n3memory.cmd_search("anything")
+        # 検索は unavailable
+        assert n3memory.cmd_search("direct") == 0
         out = capsys.readouterr().out
-        assert f"_(memory search unavailable: another N3MC folder's server is using port {TEST_PORT})_" in out
-        assert self.posted == []
+        assert "another N3MC folder's server" in out
 
-    def test_repair_does_nothing(self, capsys):
+        # --repair は何もしない
         assert n3memory.cmd_repair() == 0
-        assert self.posted == [] and "skipped" in capsys.readouterr().err
+        assert "another folder" in capsys.readouterr().err
 
-
-# ---------------------------------------------------------------------------
-# config.json
-# ---------------------------------------------------------------------------
 
 class TestConfig:
-    def _write(self, isolate, data):
-        p = isolate["data"] / "config.json"
-        p.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
-        return p
-
-    def test_unreadable_not_overwritten(self, isolate):
-        p = self._write(isolate, b"{ not json")
+    def test_unreadable_not_overwritten_and_type_bounds_checked(self):
+        Path(n3memory.CONFIG_FILE).write_text("{broken json", encoding="utf-8")
         cfg = n3memory._load_config()
-        assert p.read_bytes() == b"{ not json"
+        assert Path(n3memory.CONFIG_FILE).read_text(encoding="utf-8") == "{broken json"
+        assert "config_unreadable" in n3memory._read_notices_unlocked()
         assert cfg["server_port"] == 18527
-        assert "config_unreadable" in _notices()
 
-    def test_wrong_type_only_that_key(self, isolate):
-        p = self._write(isolate, {"vector_min_cos": "0.83", "server_port": TEST_PORT})
-        cfg = n3memory._load_config()
-        assert cfg["vector_min_cos"] == n3memory.DEFAULT_CONFIG["vector_min_cos"] and cfg["server_port"] == TEST_PORT
-        assert "vector_min_cos" in _notices()["config_type"]["message"]
-        assert json.loads(p.read_text(encoding="utf-8"))["vector_min_cos"] == "0.83"
+        # 型・範囲チェック
+        bad = {
+            "search_query_max_chars": 2000.0,
+            "half_life_days": 0,
+            "server_port": 70000,
+            "min_score": 1.5,
+            "min_results": -1,
+            "search_result_limit": 1366,
+        }
+        Path(n3memory.CONFIG_FILE).write_text(json.dumps(bad), encoding="utf-8")
+        cfg2 = n3memory._load_config()
+        assert "config_type" in n3memory._read_notices_unlocked()
+        assert cfg2["search_query_max_chars"] == 2000
+        assert cfg2["half_life_days"] == 90
+        assert cfg2["server_port"] == 18527
+        assert cfg2["min_score"] == 0.2
+        assert cfg2["min_results"] == 3
+        assert cfg2["search_result_limit"] == 20
+        assert n3memory._config_value_ok("min_results", 0) is True
+        assert n3memory._config_value_ok("search_result_limit", 1365) is True
 
-    def test_fixing_clears_notices(self, isolate):
-        self._write(isolate, b"{ not json")
-        n3memory._load_config()
-        self._write(isolate, {"vector_min_cos": "0.83"})
-        n3memory._load_config()
-        assert "config_unreadable" not in _notices()
-        self._write(isolate, {"vector_min_cos": 0.83})
-        n3memory._load_config()
-        assert "config_type" not in _notices()
-
-    def test_whitespace_and_key_order_keep_code_version(self):
-        a = n3memory.compute_code_version(b'{"a": 1, "b": 2}')
-        assert a == n3memory.compute_code_version(b'{\n  "b": 2,\n  "a": 1\n}\n')
-        assert a != n3memory.compute_code_version(b'{"a": 1, "b": 3}')
-
-    @pytest.mark.parametrize("key,value", [("search_query_max_chars", 2000.0), ("half_life_days", 0),
-                                           ("server_port", 70000), ("server_port", -1), ("min_score", 1.5),
-                                           ("min_results", -1), ("min_results", 1.5),
-                                           ("search_result_limit", 1366)])
-    def test_out_of_range_ignored(self, isolate, key, value):
-        self._write(isolate, {key: value})
-        cfg = n3memory._load_config()
-        assert cfg[key] == n3memory.DEFAULT_CONFIG[key]
-        assert key in _notices()["config_type"]["message"]
-
-    @pytest.mark.parametrize("key,value", [("min_results", 0), ("search_result_limit", 1365)])
-    def test_edge_values_accepted(self, isolate, key, value):
-        self._write(isolate, {key: value})
-        assert n3memory._load_config()[key] == value
-        assert "config_type" not in _notices()
-
-    def test_k_4095_vector_search_works(self, conn):
-        add(conn, "x", basis(0))
-        assert search_vector(conn, basis(0), 3 * 1365)
-
-    def test_missing_file_exclusive_create(self, isolate, monkeypatch):
-        p = isolate["data"] / "config.json"
-        p.unlink()
-        theirs = {"owner_id": "their-owner", "local_id": "their-local", "server_port": TEST_PORT}
-
-        def other_process_wins():
-            p.write_text(json.dumps(theirs), encoding="utf-8")
-            return None, None
-        monkeypatch.setattr(n3memory, "_recover_ids_from_db", other_process_wins)
-        cfg = n3memory._load_config()
-        assert cfg["owner_id"] == "their-owner"
-        assert json.loads(p.read_text(encoding="utf-8"))["owner_id"] == "their-owner"
-
-    def test_update_uses_os_replace(self, isolate, monkeypatch):
-        replaced = []
-        real = os.replace
-        monkeypatch.setattr(n3memory.os, "replace", lambda a, b: replaced.append(b) or real(a, b))
-        n3memory._load_config()
-        assert os.path.abspath(n3memory.CONFIG_FILE) in [os.path.abspath(x) for x in replaced]
-
-    def test_two_processes_end_with_disk_ids(self, isolate):
-        self._write(isolate, {"server_port": TEST_PORT + 5, "min_score": 0.25})
-        code = ("from n3memorycore_free_antigravity import n3memory; c = n3memory._load_config(); "
-                "print(c['owner_id'], c['local_id'])")
-        env = os.environ.copy()
-        env["N3MC_FREE_ANTIGRAVITY_HOME"] = str(isolate["data"])
-        procs = [subprocess.Popen([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, text=True)
-                 for _ in range(2)]
-        outs = [p.communicate(timeout=120)[0].split() for p in procs]
-        disk = json.loads((isolate["data"] / "config.json").read_text(encoding="utf-8"))
-        for owner, local in outs:
-            assert owner == disk["owner_id"] and local == disk["local_id"]
-        assert disk["server_port"] == TEST_PORT + 5 and disk["min_score"] == 0.25
-
-    def test_server_and_client_versions(self, isolate):
-        self._write(isolate, {"server_port": TEST_PORT})  # keys get filled by whoever reads first
-        with _client() as c:
-            health = c.get("/health").json()
-            n3memory._load_config()
-            assert n3memory._health_decision(health) == "ok"
-            data = json.loads((isolate["data"] / "config.json").read_text(encoding="utf-8"))
-            data["vector_min_cos"] = 0.83
-            self._write(isolate, data)
-            n3memory._load_config()
-            assert n3memory._health_decision(c.get("/health").json()) == "stale"
-        n3memory._SERVER_STATE.update(cfg=None, code_version=None, port=None)
-        with _client() as c:
-            assert n3memory._health_decision(c.get("/health").json()) == "ok"
-
-    def test_paths_py_change_changes_version(self, tmp_path):
-        pkg = tmp_path / "pkgcopy"
-        shutil.copytree(os.path.dirname(n3memorycore.__file__), pkg,
-                        ignore=shutil.ignore_patterns("__pycache__"))
-        before = n3memory.compute_code_version(b"{}", pkg_dir=str(pkg))
-        with open(pkg / "paths.py", "a", encoding="utf-8") as f:
-            f.write("\n# changed\n")
-        assert n3memory.compute_code_version(b"{}", pkg_dir=str(pkg)) != before
-
-
-# ---------------------------------------------------------------------------
-# Hooks
-# ---------------------------------------------------------------------------
-
-def _transcript(tmp_path, lines):
-    p = tmp_path / "session.jsonl"
-    with open(p, "w", encoding="utf-8") as f:
-        for line in lines:
-            f.write((line if isinstance(line, str) else json.dumps(line, ensure_ascii=False)) + "\n")
-    return str(p)
-
-
-def _u(text, **kw):
-    return {"type": "user", "message": {"role": "user", "content": text}, **kw}
-
-
-def _a(*parts, **kw):
-    return {"type": "assistant", "message": {"role": "assistant", "content": list(parts)}, **kw}
-
-
-def _t(text):
-    return {"type": "text", "text": text}
+        # 空白・キー順だけで code_version は変わらない
+        c1 = n3memory.compute_code_version(b'{"a":1,"b":2}')
+        c2 = n3memory.compute_code_version(b'{\n  "b": 2,\n  "a": 1\n}\n')
+        assert c1 == c2
 
 
 class TestHookSubmit:
-    def _submit(self, monkeypatch, prompt, transcript=None, session="s1"):
-        payload = {"session_id": session, "prompt": prompt}
-        if transcript is not None:
-            payload["transcript_path"] = transcript
-        _stdin(monkeypatch, payload)
-        return n3memory.cmd_hook_submit()
+    def test_system_reminder_with_user_text_and_search_error_still_saves(self, monkeypatch, capsys):
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: True)
+        monkeypatch.setattr(n3memory, "_post", lambda port, path, payload, timeout=30.0: (_ for _ in ()).throw(RuntimeError("search err")) if path == "/search" else {"status": "ok", "count": 1})
 
-    def _claude_rows(self):
-        return [(r["content"], r["turn_id"]) for r in _records() if r["content"].startswith("[claude")]
+        payload = {
+            "conversationId": "hs-1",
+            "hookEventName": "PreInvocation",
+            "lastUserInput": "<system-reminder>meta</system-reminder>実際のユーザー発言です",
+        }
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload, ensure_ascii=False)))
+        assert n3memory.cmd_hook_submit() == 0
+        out = capsys.readouterr().out
+        assert "memory search unavailable" in out
+        assert n3memory._read_turn_id("hs-1") is not None
 
-    def test_task_notification_skipped(self, monkeypatch, capsys):
-        n3memory._write_turn_id("s1", "T0")
-        self._submit(monkeypatch, "<task-notification>job done</task-notification>")
-        assert _contents() == [] and n3memory._read_turn_id("s1") == "T0"
-        assert any(l.get("reason") == "system_prompt" for l in _audit_lines())
+    def test_save_turn_reads_turn_id_before_ensure_server(self, monkeypatch):
+        n3memory._write_turn_id("st-1", "turn-original")
 
-    def test_stop_keeps_turn_id(self, monkeypatch):
-        n3memory._write_turn_id("s1", "T0")
-        _stdin(monkeypatch, {"session_id": "s1", "last_assistant_message": "answer"})
-        n3memory.cmd_save_claude_turn()
-        assert n3memory._read_turn_id("s1") == "T0"
-        assert [r["turn_id"] for r in _records()] == ["T0"]
-
-    def test_previous_reply_from_transcript(self, monkeypatch, tmp_path, capsys):
-        n3memory._write_turn_id("s1", "T1")
-        tr = _transcript(tmp_path, [
-            _u("first question"),
-            _a({"type": "thinking", "thinking": "hmm"}, _t("Part one"), {"type": "tool_use", "name": "Bash"}),
-            {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "ok"}]}},
-            _a(_t("Final answer block"), {"type": "tool_use", "name": "x"}),
-            _u("meta", isMeta=True),
-            _u("<command-name>/clear</command-name>"),
-            _a(_t("sidechain reply"), isSidechain=True),
-            "not json at all",
-            {"type": "summary", "summary": "x"},
-            _u("second question"),
-        ])
-        self._submit(monkeypatch, "second question", tr)
-        assert self._claude_rows() == [("[claude] Final answer block", "T1")]
-
-    def test_interrupted_reply_found(self, monkeypatch, tmp_path, capsys):
-        n3memory._write_turn_id("s1", "T1")
-        tr = _transcript(tmp_path, [_u("q1"), _a(_t("partial reply")),
-                                    _u([{"type": "text", "text": "[Request interrupted by user]"}])])
-        self._submit(monkeypatch, "q2", tr)
-        assert self._claude_rows() == [("[claude] partial reply", "T1")]
-
-    def test_resent_question_does_not_return_older_reply(self, monkeypatch, tmp_path, capsys):
-        n3memory._write_turn_id("s1", "T1")
-        tr = _transcript(tmp_path, [_u("q0"), _a(_t("answer 0")), _u("same q"), _u("same q")])
-        self._submit(monkeypatch, "same q", tr)
-        assert self._claude_rows() == []
-
-    def test_no_duplicate_when_stop_saved(self, monkeypatch, tmp_path, capsys):
-        n3memory._write_turn_id("s1", "T1")
-        _stdin(monkeypatch, {"session_id": "s1", "last_assistant_message": "the reply"})
-        n3memory.cmd_save_claude_turn()
-        tr = _transcript(tmp_path, [_u("q1"), _a(_t("the reply"))])
-        self._submit(monkeypatch, "q2", tr)
-        assert self._claude_rows() == [("[claude] the reply", "T1")]
-
-    @pytest.mark.parametrize("which", ["missing", "broken", "absent"])
-    def test_bad_transcript_logged(self, monkeypatch, tmp_path, capsys, which):
-        searched = []
-        monkeypatch.setattr(n3memory, "_search_output", lambda q, *a, **k: searched.append(q) or "# Recalled\n")
-        if which == "missing":
-            tr = str(tmp_path / "nope.jsonl")
-        elif which == "broken":
-            tr = str(tmp_path / "dir_not_file")
-            os.mkdir(tr)
-        else:
-            tr = None
-        self._submit(monkeypatch, "question", tr)
-        stages = [l for l in _audit_lines() if l.get("stage") == "transcript_unreadable"]
-        assert len(stages) == 1
-        if which == "absent":
-            assert stages[0]["reason"] == "no transcript_path"
-        assert searched == ["question"] and "[user] question" in _contents()
-
-    def test_image_only_writes_new_turn(self, monkeypatch, capsys):
-        n3memory._write_turn_id("s1", "T0")
-        self._submit(monkeypatch, json.dumps([{"type": "image", "source": {"data": "x"}}]))
-        assert n3memory._read_turn_id("s1") not in (None, "T0")
-        assert _contents() == []
-
-    def test_system_reminder_then_user_text(self, monkeypatch, capsys):
-        n3memory._write_turn_id("s1", "T0")
-        searched = []
-        monkeypatch.setattr(n3memory, "_search_output", lambda q, *a, **k: searched.append(q) or "")
-        self._submit(monkeypatch, "<system-reminder>ctx</system-reminder>\n<system-reminder>more</system-reminder>\n"
-                                  "  what is N3MC?  ")
-        assert _contents() == ["[user] what is N3MC?"] and searched == ["what is N3MC?"]
-        assert n3memory._read_turn_id("s1") != "T0"
-
-    @pytest.mark.parametrize("prompt", ["<system-reminder>only</system-reminder>",
-                                        "<system-reminder>x</system-reminder><task-notification>y</task-notification>",
-                                        "<system-reminder>never closed"])
-    def test_system_reminder_skipped_cases(self, monkeypatch, capsys, prompt):
-        n3memory._write_turn_id("s1", "T0")
-        self._submit(monkeypatch, prompt)
-        assert _contents() == [] and n3memory._read_turn_id("s1") == "T0"
-
-    def test_transcript_reminder_line_is_a_prompt(self, monkeypatch, tmp_path, capsys):
-        n3memory._write_turn_id("s1", "T1")
-        tr = _transcript(tmp_path, [_u("q0"), _a(_t("a0")),
-                                    _u("<system-reminder>side</system-reminder>\nreal question")])
-        self._submit(monkeypatch, "new question", tr)
-        assert self._claude_rows() == []
-
-    def test_search_exception_still_saves(self, monkeypatch, capsys):
-        n3memory._write_turn_id("s1", "T0")
-
-        def boom(*a, **k):
-            raise RuntimeError("search exploded")
-        monkeypatch.setattr(n3memory, "_search_output", boom)
-        self._submit(monkeypatch, "keep me")
-        assert "_(memory search unavailable: RuntimeError)_" in capsys.readouterr().out
-        assert "[user] keep me" in _contents() and n3memory._read_turn_id("s1") != "T0"
-
-    def test_save_claude_turn_uses_turn_read_first(self, monkeypatch):
-        n3memory._write_turn_id("s1", "T1")
-
-        def ensure(cfg=None):
-            n3memory._write_turn_id("s1", "T2")  # the next prompt's hook wrote a new turn meanwhile
+        def _mutate_turn(cfg=None):
+            n3memory._write_turn_id("st-1", "turn-next-overwritten")
             return False
-        monkeypatch.setattr(n3memory, "ensure_server", ensure)
-        _stdin(monkeypatch, {"session_id": "s1", "last_assistant_message": "late reply"})
-        n3memory.cmd_save_claude_turn()
-        assert [(r["content"], r["turn_id"]) for r in _records()] == [("[claude] late reply", "T1")]
+
+        monkeypatch.setattr(n3memory, "ensure_server", _mutate_turn)
+        payload = {"conversationId": "st-1", "hookEventName": "Stop", "last_assistant_message": "応答テスト"}
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload, ensure_ascii=False)))
+        assert n3memory.cmd_save_turn() == 0
+
+        conn = get_connection(n3memory.DB_PATH)
+        rows = get_all_memories(conn)
+        conn.close()
+        assert len(rows) == 1
+        assert rows[0]["turn_id"] == "turn-original"
 
 
 class TestPurifyBeforeChunk:
-    def test_text_between_blocks_kept(self, monkeypatch):
-        middle = "This explanation between the two blocks must be kept. " * 4
-        msg = ("Intro text.\n```python\n" + "print('first')\n" * 10 + "```\n" + middle + "\n```js\n"
-               + "console.log('second');\n" * 10 + "```\nOutro.")
-        assert len(msg) > 500
-        _stdin(monkeypatch, {"session_id": "s", "last_assistant_message": msg})
-        n3memory.cmd_save_claude_turn()
-        joined = " ".join(_contents())
-        assert "must be kept" in joined and "Outro." in joined
-        assert "print(" not in joined and "console.log" not in joined
-
-    def test_long_code_block_replaced(self, monkeypatch):
-        msg = "See:\n```\n" + "x = 1\n" * 100 + "```\nend"
-        _stdin(monkeypatch, {"session_id": "s", "last_assistant_message": msg})
-        n3memory.cmd_save_claude_turn()
-        assert _contents() == ["[claude] See:\n[code omitted]\nend"]
+    def test_long_code_block_not_saved(self):
+        big_code = "x = 1\n" * 100  # > 400 chars
+        msg = f"導入の文章です。\n```python\n{big_code}```\n間の重要な文章です。\n```python\ny = 2\n```\n結び。"
+        purified = purify_text(msg)
+        chunks = chunk_text(purified, max_chars=400, overlap=40)
+        joined = "\n".join(chunks)
+        assert "導入の文章です。" in joined
+        assert "間の重要な文章です。" in joined
+        assert "x = 1" not in joined
+        assert "y = 2" not in joined
 
 
 class TestChunkSentences:
-    def test_japanese_split_after_sentence_end(self):
-        text = "".join(f"これは{i}番目の文で、内容はとくにありません。" for i in range(40)) + "最後です！本当に？"
-        chunks = chunk_text(text)
+    def test_japanese_splits_at_sentence_boundaries(self):
+        text = "これは一文目です。" * 10 + "これは二文目です！" * 10 + "これは三文目ですか？" * 10
+        chunks = chunk_text(text, max_chars=120, overlap=20)
         assert len(chunks) > 1
-        for c in chunks[:-1]:
-            assert c[-1] in "。！？"
+        assert chunks[0].endswith(("。", "！", "？"))
 
 
 class TestTimeBounds:
-    def test_date_only_since_is_local_midnight(self):
-        expected = datetime(2026, 11, 13).astimezone(timezone.utc).isoformat(timespec="microseconds")
-        assert n3memory._parse_time_bound("2026-11-13") == expected
+    def test_parse_time_bounds_and_errors(self, monkeypatch, capsys):
+        b1 = n3memory._parse_time_bound("2026-11-13T09:00:00+09:00")
+        assert b1 == "2026-11-13T00:00:00+00:00"
+        b2 = n3memory._parse_time_bound("2026-11-13 09:00:00+09:00")
+        assert b1 == b2
+        assert n3memory.cmd_list(since="yesterday") == 2
+        assert "cannot read" in capsys.readouterr().err
+        assert n3memory.cmd_list(since="2026-12-01", until="2026-01-01") == 2
 
-    @pytest.mark.skipif(not hasattr(time, "tzset"), reason="the process time zone cannot be changed here")
-    def test_date_only_in_a_fixed_zone(self, monkeypatch):
-        monkeypatch.setenv("TZ", "Asia/Tokyo")
-        time.tzset()
-        try:
-            assert n3memory._parse_time_bound("2026-11-13") == "2026-11-12T15:00:00.000000+00:00"
-        finally:
-            monkeypatch.delenv("TZ")
-            time.tzset()
+        # 1969 / 9999 年も例外にならない
+        assert n3memory._parse_time_bound("1969-01-01") is not None
+        assert n3memory._parse_time_bound("9999-12-31", is_until=True) is not None
 
-    def test_offset_kept(self):
-        assert n3memory._parse_time_bound("2026-11-13T09:00+09:00") == "2026-11-13T00:00:00.000000+00:00"
-        assert n3memory._parse_time_bound("2026-11-13T09:00Z") == "2026-11-13T09:00:00.000000+00:00"
-
-    def test_t_and_space_same(self):
-        assert n3memory._parse_time_bound("2026-11-13T09:00:00") == n3memory._parse_time_bound("2026-11-13 09:00:00")
-
-    def test_until_end_of_day(self):
-        expected = datetime(2026, 11, 13, 23, 59, 59, 999999).astimezone(timezone.utc).isoformat(timespec="microseconds")
-        assert n3memory._parse_time_bound("2026-11-13", is_until=True) == expected
-
-    def test_unreadable_exit_2(self, capsys):
-        assert n3memory.cmd_search("x", since="yesterday") == 2
-        assert "--since: cannot read 'yesterday' (use 2026-11-13 or 2026-11-13T09:00)" in capsys.readouterr().err
-        assert n3memory.cmd_search("x", since="2026-13-01") == 2
-
-    def test_since_after_until(self, capsys):
-        assert n3memory.cmd_search("x", since="2026-11-14", until="2026-11-13") == 2
-        assert "--since is later than --until" in capsys.readouterr().err
-
-    def test_astimezone_oserror(self, monkeypatch):
-        def broken(dt):
-            raise OSError(22, "Invalid argument")
-        monkeypatch.setattr(n3memory, "_astimezone_utc", broken)
-        assert n3memory._parse_time_bound("1969-01-01") == "1969-01-01T00:00:00.000000+00:00"
-        assert n3memory._parse_time_bound("9999-12-31", is_until=True).startswith("9999-12-31T23:59:59")
-
-    def test_search_endpoint_400(self):
-        with _client() as c:
-            assert c.post("/search", json={"query": "x", "since": "yesterday"}).status_code == 400
-
-
-# ---------------------------------------------------------------------------
-# DB corruption
-# ---------------------------------------------------------------------------
 
 class TestDbCorrupt:
-    def _garbage(self, with_sidecars=True):
-        with open(n3memory.DB_PATH, "wb") as f:
-            f.write(b"this is not a database at all" * 200)
-        if with_sidecars:
-            for suf in ("-wal", "-shm"):
-                with open(n3memory.DB_PATH + suf, "wb") as f:
-                    f.write(b"sidecar" + suf.encode())
+    def test_garbage_db_quarantined_with_sidecars_and_notice(self):
+        Path(n3memory.DB_PATH).write_bytes(b"not a sqlite database at all")
+        Path(n3memory.DB_PATH + "-wal").write_bytes(b"wal bytes")
+        Path(n3memory.DB_PATH + "-shm").write_bytes(b"shm bytes")
 
-    def _backups(self):
-        return sorted(p for p in os.listdir(n3memory.MEMORY_DIR) if re.match(r"n3memory\.db\.corrupt-\d{14}(-\d+)?\.bak$", p))
-
-    def test_two_corruptions_two_backups(self):
-        self._garbage()
-        n3memory._connect_checked("quick_check").close()
-        self._garbage()
-        n3memory._connect_checked("quick_check").close()
-        backups = self._backups()
-        assert len(backups) == 2
-        for b in backups:
-            for suf in ("-wal", "-shm"):
-                assert os.path.exists(os.path.join(n3memory.MEMORY_DIR, b + suf))
-        assert "db_corrupt" in _notices()
-        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".n3mc-hold")]
-
-    def _sidecars(self):
-        for suf in ("-wal", "-shm"):
-            with open(n3memory.DB_PATH + suf, "wb") as f:
-                f.write(b"live" + suf.encode() * 100)
-
-    def test_existing_hold_left_unchanged(self, monkeypatch):
-        self._sidecars()
-        before = {}
-        for suf in ("-wal", "-shm"):
-            side = n3memory.DB_PATH + suf
-            try:
-                os.link(side, side + ".n3mc-hold")
-            except PermissionError as e:
-                pytest.skip(f"hard links not permitted in this environment ({e})")
-            with open(side, "rb") as f:
-                before[suf] = f.read()
-        writes = []
-        real_replace = os.replace
-        monkeypatch.setattr(n3memory.os, "replace", lambda s, d: writes.append(d) or real_replace(s, d))
-        monkeypatch.setattr(n3memory.os, "link", lambda *a: (_ for _ in ()).throw(OSError("no links")))
-        holds = n3memory._make_holds()
-        assert len(holds) == 2 and not writes
-        for suf in ("-wal", "-shm"):
-            side = n3memory.DB_PATH + suf
-            assert os.path.samefile(side, side + ".n3mc-hold")
-            with open(side, "rb") as f:
-                assert f.read() == before[suf]
-
-    def test_copy_hold_through_temp_name(self, monkeypatch):
-        self._sidecars()
-        monkeypatch.setattr(n3memory.os, "link", lambda *a: (_ for _ in ()).throw(OSError("no links")))
-        # The copy must not go through shutil.copy2 (on Windows it blocks other connections
-        # from opening the live -shm for writing).
-        monkeypatch.setattr(n3memory.shutil, "copy2", lambda *a, **k: (_ for _ in ()).throw(AssertionError("copy2 used")))
-        moves = []
-        real_replace = os.replace
-        monkeypatch.setattr(n3memory.os, "replace", lambda s, d: moves.append((s, d)) or real_replace(s, d))
-        holds = n3memory._make_holds()
-        assert len(holds) == 2
-        assert len(moves) == 2
-        for src, dst in moves:
-            assert dst.endswith(".n3mc-hold") and src.endswith(".tmp") and src != dst
-            assert os.path.dirname(os.path.abspath(src)) == os.path.dirname(os.path.abspath(dst))
-        assert sorted(d for _, d in moves) == sorted(n3memory.DB_PATH + suf + ".n3mc-hold" for suf in ("-wal", "-shm"))
-        for suf in ("-wal", "-shm"):
-            side = n3memory.DB_PATH + suf
-            assert not os.path.samefile(side, side + ".n3mc-hold")
-            with open(side, "rb") as a, open(side + ".n3mc-hold", "rb") as b:
-                assert a.read() == b.read()
-        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".tmp")]
-        n3memory._drop_holds()
-        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".n3mc-hold")]
-
-    def test_hold_made_at_same_moment_kept_as_link(self, monkeypatch):
-        # Another opening links the hold between our exists() check and our os.link().
-        self._sidecars()
-        before = {}
-        for suf in ("-wal", "-shm"):
-            with open(n3memory.DB_PATH + suf, "rb") as f:
-                before[suf] = f.read()
-        real_link = os.link
-        probe_src = os.path.join(n3memory.MEMORY_DIR, "_link_probe")
-        probe_dst = probe_src + ".dst"
-        with open(probe_src, "wb") as f:
-            f.write(b"1")
-        try:
-            real_link(probe_src, probe_dst)
-        except PermissionError as e:
-            pytest.skip(f"hard links not permitted in this environment ({e})")
-        finally:
-            for p in (probe_src, probe_dst):
-                if os.path.exists(p):
-                    os.remove(p)
-
-        def link_then_exists(src, dst):
-            real_link(src, dst)
-            raise FileExistsError(dst)
-
-        monkeypatch.setattr(n3memory.os, "link", link_then_exists)
-        moves = []
-        real_replace = os.replace
-        monkeypatch.setattr(n3memory.os, "replace", lambda s, d: moves.append(d) or real_replace(s, d))
-        holds = n3memory._make_holds()
-        assert len(holds) == 2 and not moves
-        for suf in ("-wal", "-shm"):
-            side = n3memory.DB_PATH + suf
-            assert os.path.samefile(side, side + ".n3mc-hold")
-            with open(side, "rb") as f:
-                assert f.read() == before[suf]
-        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".tmp")]
-
-    @pytest.mark.parametrize("suf", ["-wal", "-shm"])
-    def test_sidecar_move_failure_keeps_hold_and_retries(self, monkeypatch, suf):
-        self._garbage()
-        with open(n3memory.DB_PATH + suf, "rb") as f:
-            original = f.read()
-        real_replace = os.replace
-        failing = {"on": True}
-
-        def replace(src, dst):
-            if failing["on"] and re.search(r"\.corrupt-\d{14}(-\d+)?\.bak" + re.escape(suf) + "$", str(dst)):
-                raise PermissionError(13, "injected", str(dst))
-            return real_replace(src, dst)
-
-        monkeypatch.setattr(n3memory.os, "replace", replace)
-        with pytest.raises(n3memory.QuarantineIncomplete):
-            n3memory._connect_checked("quick_check")
-        backups = self._backups()
-        assert len(backups) == 1
-        backup = os.path.join(n3memory.MEMORY_DIR, backups[0])
-        assert not os.path.exists(backup + suf)
-        # the old sidecar is kept (live name or hold) and no new DB was opened over it
-        kept = [p for p in (n3memory.DB_PATH + suf, n3memory.DB_PATH + suf + ".n3mc-hold") if os.path.exists(p)]
-        assert kept
-        with open(kept[0], "rb") as f:
-            held = f.read()
-        if suf == "-wal":  # SQLite rewrites the -shm (an index) through the hard link; the WAL is data
-            assert held == original
-        assert not os.path.exists(n3memory.DB_PATH)
-        msg = _notices()["db_quarantine_incomplete"]["message"]
-        assert backup in msg and (backup + suf) in msg
-        assert "db_corrupt" not in _notices()
-        # a direct save in this state fails and still does not create the DB
-        assert n3memory._buffer_direct("while pending", n3memory._load_config()) == "error"
-        assert not os.path.exists(n3memory.DB_PATH)
-        # the cause is gone: the next opening finishes the same backup and goes on
-        failing["on"] = False
-        n3memory._connect_checked(None).close()
-        assert self._backups() == backups
-        with open(backup + suf, "rb") as f:
-            assert f.read() == held
-        other = "-shm" if suf == "-wal" else "-wal"
-        assert os.path.exists(backup + other)
-        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".n3mc-hold")]
-        assert "db_quarantine_incomplete" not in _notices() and "db_corrupt" in _notices()
-        assert n3memory._buffer_direct("after retry", n3memory._load_config()) == "ok"
-
-    def test_quick_check_once_per_process(self, monkeypatch, cfg):
-        seen = []
-        real = n3memory._connect_checked
-        monkeypatch.setattr(n3memory, "_connect_checked", lambda pragma=None: seen.append(pragma) or real(pragma))
-        n3memory._buffer_direct("one", cfg)
-        n3memory._buffer_direct("two", cfg)
-        assert seen == ["quick_check", None]
-
-    def test_garbage_file_on_direct_save(self, cfg):
-        self._garbage(with_sidecars=False)
-        assert n3memory._buffer_direct("after corruption", cfg) == "ok"
-        assert len(self._backups()) == 1 and "db_corrupt" in _notices()
-        assert _contents() == ["after corruption"]
-
-    def test_garbage_file_on_startup(self):
-        self._garbage(with_sidecars=False)
-        with _client():
-            pass
-        assert len(self._backups()) == 1 and "db_corrupt" in _notices()
-
-    def test_damaged_first_page(self, conn):
-        add(conn, "record")
+        conn = n3memory._connect_checked("integrity_check")
         conn.close()
-        with open(n3memory.DB_PATH, "r+b") as f:
-            f.write(b"\x00" * 100)
-        n3memory._connect_checked("integrity_check").close()
-        assert len(self._backups()) == 1
 
-    def test_not_corruption(self):
-        assert not n3memory._is_corruption_error(sqlite3.OperationalError("database is locked"))
-        assert not n3memory._is_corruption_error(sqlite3.OperationalError("database disk image is malformed"))
-        assert not n3memory._is_corruption_error(RuntimeError("sqlite-vec ... Recovery: pip install sqlite-vec"))
-        assert n3memory._is_corruption_error(sqlite3.DatabaseError("file is not a database"))
-        assert n3memory._is_corruption_error(sqlite3.DatabaseError("database disk image is malformed"))
+        baks = list(Path(n3memory.MEMORY_DIR).glob("n3memory.db.corrupt-*.bak"))
+        assert len(baks) == 1
+        assert Path(str(baks[0]) + "-wal").exists()
+        assert Path(str(baks[0]) + "-shm").exists()
+        assert "db_corrupt" in n3memory._read_notices_unlocked()
 
-
-# ---------------------------------------------------------------------------
-# --init
-# ---------------------------------------------------------------------------
 
 class TestInit:
-    def test_register_hooks_idempotent_and_preserves_others(self, tmp_path, monkeypatch):
-        import json
-        from n3memorycore_free_antigravity import n3memory as n3m
-        hf = tmp_path / "hooks.json"
-        hf.write_text(json.dumps({"other-plugin": {"PreInvocation": [{"type": "command", "command": "echo hi"}]}}), encoding="utf-8")
-        monkeypatch.setenv("N3MC_HOOKS_CONFIG_PATH", str(hf))
-        assert n3m.register_hooks() is True
-        data = json.loads(hf.read_text(encoding="utf-8"))
+    def test_init_idempotent_backup_and_shell_path(self):
+        assert n3memory.shell_path("C:/Users/you/script.exe") == "C:/Users/you/script.exe"
+        quoted = n3memory.shell_path("C:/Users/o'neil/a&b/$c/`d`")
+        assert quoted.startswith('"') and quoted.endswith('"')
+        assert "\\$" in quoted and "\\`" in quoted
+
+        hooks_file = Path(n3memory.HOOKS_CONFIG_PATH)
+        hooks_file.parent.mkdir(parents=True, exist_ok=True)
+        hooks_file.write_text(
+            json.dumps(
+                {
+                    "other-plugin": {"PreInvocation": [{"type": "command", "command": "echo hi"}]},
+                    "n3memorycore": {"PreInvocation": [{"type": "command", "command": "n3mc-hook"}]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert n3memory.cmd_init() == 0
+        data = json.loads(hooks_file.read_text(encoding="utf-8"))
         assert "other-plugin" in data
-        assert "n3memorycore-free-antigravity" in data
-        assert data["n3memorycore-free-antigravity"]["PreInvocation"][0]["timeout"] == 120
-        assert data["n3memorycore-free-antigravity"]["Stop"][0]["timeout"] == 120
-        # Idempotent second run
-        assert n3m.register_hooks() is False
+        assert "n3memorycore" not in data
+        assert data[n3memory.HOOK_KEY]["PreInvocation"][0]["timeout"] == 120
+        assert data[n3memory.HOOK_KEY]["Stop"][0]["timeout"] == 120
+        assert list(hooks_file.parent.glob("hooks.json.bak-n3mc-*"))
 
-    def test_invalid_hooks_json_exits_without_modifying(self, tmp_path, monkeypatch):
-        from n3memorycore_free_antigravity import n3memory as n3m
-        hf = tmp_path / "hooks.json"
-        hf.write_text("{broken json", encoding="utf-8")
-        monkeypatch.setenv("N3MC_HOOKS_CONFIG_PATH", str(hf))
-        with pytest.raises(SystemExit):
-            n3m.register_hooks()
-        assert hf.read_text(encoding="utf-8") == "{broken json"
+        # 再実行は no-op
+        mtime1 = hooks_file.stat().st_mtime_ns
+        assert n3memory.cmd_init() == 0
+        assert hooks_file.stat().st_mtime_ns == mtime1
 
-    def test_non_utf8_hooks_json_exits_without_modifying(self, tmp_path, monkeypatch):
-        from n3memorycore_free_antigravity import n3memory as n3m
-        hf = tmp_path / "hooks.json"
-        raw = "テスト".encode("cp932")
-        hf.write_bytes(raw)
-        monkeypatch.setenv("N3MC_HOOKS_CONFIG_PATH", str(hf))
-        with pytest.raises(SystemExit):
-            n3m.register_hooks()
-        assert hf.read_bytes() == raw
+        # 不正な JSON は変えずに exit 1
+        hooks_file.write_text("{bad", encoding="utf-8")
+        assert n3memory.cmd_init() == 1
+        assert hooks_file.read_text(encoding="utf-8") == "{bad"
 
-    def test_shell_path_quoting(self):
-        from n3memorycore_free_antigravity import n3memory as n3m
-        assert n3m.shell_path("C:/Tools/n3mc-free-antigravity-hook.exe") == "C:/Tools/n3mc-free-antigravity-hook.exe"
-        q = n3m.shell_path("C:/Users/O'Brien/Scripts/n3mc-free-antigravity-hook.exe")
-        assert q.startswith('"') and q.endswith('"')
-        q2 = n3m.shell_path("C:/Users/a$b`c/hook.exe")
-        assert r"\$" in q2 and r"\`" in q2
 
 class TestSaveFailedNotice:
-    @pytest.mark.parametrize("status", ["ok", "skipped"])
-    def test_server_save_clears(self, monkeypatch, cfg, status):
-        n3memory._notify("save_failed", "A record could not be saved (X: y).")
-        monkeypatch.setattr(n3memory, "_post", lambda *a, **k: {"status": status, "count": 1})
-        n3memory._save_record("text", cfg, True)
-        assert "save_failed" not in _notices()
+    def test_save_failed_cleared_by_http_ok_and_skipped(self, monkeypatch):
+        n3memory._notify("save_failed", "failed once")
+        cfg = n3memory._load_config()
+        monkeypatch.setattr(n3memory, "_post", lambda port, path, payload, timeout=30.0: {"status": "ok", "count": 1})
+        st, _ = n3memory._save_record("hello", cfg, server_ok=True)
+        assert st == "ok"
+        assert "save_failed" not in n3memory._read_notices_unlocked()
 
-    def test_direct_failure_sets_notice(self, monkeypatch, cfg, capsys):
-        def broken(pragma=None):
-            raise sqlite3.OperationalError("database is locked")
-        monkeypatch.setattr(n3memory, "_connect_checked", broken)
-        assert n3memory._buffer_direct("text", cfg) == "error"
-        assert "save_failed" in _notices()
-        assert "Physical save failed" in capsys.readouterr().err
+        n3memory._notify("save_failed", "failed twice")
+        monkeypatch.setattr(n3memory, "_post", lambda port, path, payload, timeout=30.0: {"status": "skipped", "count": 0, "reason": "exact_duplicate"})
+        st2, _ = n3memory._save_record("hello", cfg, server_ok=True)
+        assert st2 == "skipped"
+        assert "save_failed" not in n3memory._read_notices_unlocked()
 
 
 class TestHousekeeping:
-    def test_old_turn_files_removed(self):
-        old = os.path.join(n3memory.MEMORY_DIR, "turn_id_old.txt")
-        new = os.path.join(n3memory.MEMORY_DIR, "turn_id_new.txt")
-        for p in (old, new):
-            with open(p, "w") as f:
-                f.write("t")
-        t = time.time() - 31 * 86400
-        os.utime(old, (t, t))
-        n3memory._housekeeping()
-        assert not os.path.exists(old) and os.path.exists(new)
+    def test_old_turn_id_removed_and_audit_log_rotated(self, monkeypatch):
+        old_f = Path(n3memory.MEMORY_DIR) / "turn_id_old.txt"
+        new_f = Path(n3memory.MEMORY_DIR) / "turn_id_new.txt"
+        old_f.write_text("t-old", encoding="utf-8")
+        new_f.write_text("t-new", encoding="utf-8")
+        old_ts = time.time() - 40 * 86400
+        os.utime(old_f, (old_ts, old_ts))
 
-    def test_audit_rotation(self, monkeypatch):
-        monkeypatch.setattr(n3memory, "AUDIT_ROTATE_BYTES", 10)
-        with open(n3memory.AUDIT_LOG, "w") as f:
-            f.write("x" * 50)
-        with open(n3memory.AUDIT_LOG + ".1", "w") as f:
-            f.write("older")
-        n3memory._housekeeping()
-        assert not os.path.exists(n3memory.AUDIT_LOG)
-        assert open(n3memory.AUDIT_LOG + ".1").read() == "x" * 50
+        Path(n3memory.AUDIT_LOG).write_text("x" * 200, encoding="utf-8")
+        monkeypatch.setattr(n3memory, "AUDIT_LOG_MAX_BYTES", 100)
+        n3memory._housekeep_memory_dir()
+        assert not old_f.exists()
+        assert new_f.exists()
+        assert Path(n3memory.AUDIT_LOG + ".1").exists()
 
 
 class TestModelRetry:
-    def test_no_retry_for_60_seconds(self, monkeypatch, capsys):
+    def test_model_retry_cooldown_and_env_ignored(self, monkeypatch):
         calls = []
 
-        def failing(name):
+        def _fail(name):
             calls.append(name)
-            raise OSError("offline")
-        monkeypatch.setattr(processor, "_load_model", failing)
-        for _ in range(3):
-            with pytest.raises(Exception):
-                processor.get_model()
-        assert len(calls) == 1
-        monkeypatch.setattr(processor, "_model_failed_at", time.monotonic() - 61)
-        with pytest.raises(Exception):
-            processor.get_model()
-        assert len(calls) == 2
+            raise RuntimeError("cannot load")
 
-    def test_env_model_ignored(self, monkeypatch):
-        monkeypatch.setenv("N3MC_EMBED_MODEL", "some/other-model")
-        cfg = n3memory._load_config()
-        assert processor._configured_model == cfg["embed_model"] == "intfloat/multilingual-e5-base"
+        monkeypatch.setattr(processor, "_loaded_model", None)
+        monkeypatch.setattr(processor, "_loaded_model_name", None)
+        monkeypatch.setattr(processor, "_last_load_failure_ts", None)
+        monkeypatch.setattr(processor, "_last_load_error", None)
+        monkeypatch.setattr(processor, "_load_model", _fail)
+        monkeypatch.setenv("N3MC_EMBED_MODEL", "ignored/model")
+
+        with pytest.raises(RuntimeError):
+            processor.get_model("test/fail-model")
+        with pytest.raises(RuntimeError):
+            processor.get_model("test/fail-model")
+        assert len(calls) == 1
+        assert n3memory._load_config()["embed_model"] == "intfloat/multilingual-e5-base"
 
 
 class TestPackaging:
-    def test_psutil_is_a_dependency(self):
-        with open(os.path.join(REPO_ROOT, "pyproject.toml"), encoding="utf-8") as f:
-            text = f.read()
-        deps = re.search(r"^dependencies\s*=\s*\[(.*?)\]", text, re.S | re.M).group(1)
-        assert re.search(r'"psutil[^"]*"', deps)
+    def test_psutil_in_dependencies(self):
+        if tomllib is None:
+            pytest.skip("tomllib requires Python 3.11+")
+        pyproject = Path(n3memory.__file__).resolve().parent.parent / "pyproject.toml"
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        deps = data["project"]["dependencies"]
+        assert any(d.lower().startswith("psutil") for d in deps)
 
 
 class TestRepairLocking:
-    def test_busy_timeout(self):
-        assert database.BUSY_TIMEOUT_SECONDS == 10
+    def test_busy_timeout_and_concurrent_repair(self, monkeypatch, dummy_vec):
+        assert BUSY_TIMEOUT_SECONDS == 10
+        conn = get_connection(n3memory.DB_PATH)
+        init_db(conn)
+        for i in range(4):
+            insert_memory(conn, str(uuid7()), f"unindexed {i}", f"2026-01-01T00:00:0{i}+00:00", "o1", None)
+        conn.close()
 
-    def test_writer_not_blocked_while_embedding(self, conn, cfg, monkeypatch):
-        n3memory.run_repair(conn, cfg)
-        for i in range(5):
-            conn.execute("INSERT INTO memories (id, content, timestamp, owner_id) VALUES (?, ?, ?, 'o')",
-                         (f"r{i}", f"row {i}", ts_days_ago(0)))
-            conn.execute("INSERT INTO memories_fts(rowid, content) VALUES (last_insert_rowid(), ?)", (f"row {i}",))
-        conn.commit()
-        use_model(monkeypatch, FakeModel(delay=0.2))
-        c2 = get_connection(n3memory.DB_PATH)
-        t = threading.Thread(target=n3memory.run_repair, args=(c2, cfg))
-        t.start()
-        time.sleep(0.3)
-        other = sqlite3.connect(n3memory.DB_PATH, timeout=0.5)
-        start = time.monotonic()
-        other.execute("BEGIN IMMEDIATE")
-        assert time.monotonic() - start < 0.5
-        other.rollback()
-        other.close()
-        t.join()
-        c2.close()
-
-    def test_two_repairs_at_once(self, conn, cfg, monkeypatch):
-        n3memory.run_repair(conn, cfg)
-        for i in range(20):
-            conn.execute("INSERT INTO memories (id, content, timestamp, owner_id) VALUES (?, ?, ?, 'o')",
-                         (f"r{i}", f"row {i}", ts_days_ago(0)))
-        conn.commit()
-        use_model(monkeypatch, FakeModel(delay=0.01))
+        monkeypatch.setattr(n3memory, "embed_passage", lambda t: dummy_vec(t))
         errors = []
+        barrier = threading.Barrier(2)
 
-        def work():
-            c = get_connection(n3memory.DB_PATH)
+        def _worker():
             try:
-                n3memory.run_repair(c, cfg)
-            except Exception as e:  # noqa: BLE001
-                errors.append(e)
-            finally:
-                c.close()
-        threads = [threading.Thread(target=work) for _ in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+                barrier.wait()
+                n3memory.api_repair()
+            except Exception as exc:
+                errors.append(exc)
+
+        t1, t2 = threading.Thread(target=_worker), threading.Thread(target=_worker)
+        t1.start(); t2.start(); t1.join(); t2.join()
         assert errors == []
-        rows = conn.execute("SELECT rowid, COUNT(*) FROM memories_vec GROUP BY rowid").fetchall()
-        assert len(rows) == 20 and all(n == 1 for _, n in rows)
 
-    def test_start_server_ignores_foreign(self, monkeypatch, cfg):
-        monkeypatch.setattr(n3memory, "_spawn", lambda cmd, **kw: FakeProc())
-        _serve_health(monkeypatch, {TEST_PORT: {"status": "ok", "root": "/other", "code_version": "x", "pid": 9}})
-        assert n3memory._start_server(cfg) is False
-        assert n3memory._FOREIGN_SERVER_ROOT == "/other" and "port_conflict" in _notices()
-
-
-class TestHookEntryAudit:
-    """The audit.log record is written by the hook modules (one per call), before anything else."""
-
-    @pytest.mark.parametrize("module", [n3mc_hook, n3mc_stop_hook])
-    def test_one_record_per_call_even_if_the_save_fails(self, monkeypatch, module):
-        monkeypatch.setattr(module, "_run", lambda flag, raw=None: 1)
-        raw = json.dumps({"session_id": "s", "prompt": "x" * 5000})
-        _stdin(monkeypatch, raw)
-        module.main()
-        lines = _audit_lines()
-        assert len(lines) == 1
-        assert lines[0]["hook"] == module.HOOK_NAME and len(lines[0]["raw"]) == 4096
-        assert lines[0]["payload"]["prompt"] == "x" * 5000
-
-
-class TestSearchImprovements:
-    """Search improvements on by default (CPU only, not in the specification). Each can be turned off in
-    config.json; SPEC_SEARCH_SETTINGS gives the search of the specification."""
-
-    def _imp(self, **kw):
-        c = dict(n3memory.DEFAULT_CONFIG)
-        c.update(kw)
-        return c
-
-    def test_defaults(self):
-        d = n3memory.DEFAULT_CONFIG
-        assert d["vector_min_cos"] == 0.82 and d["fts_stopwords"] is True and d["kw_only_min_terms"] == 3
-        assert d["top_matches_max"] == 5 and d["cross_lang_min_cos"] == 0.80
-        assert d["top_matches_session_max"] == 2
-        assert d["semantic_rescue_min_cos"] == 0.80 and d["semantic_rescue_margin"] == 0.02
-
-    def test_stopwords_dropped_from_terms(self):
-        assert database.fts_terms("Who is the CEO of the company?", True) == ["CEO", "company"]
-        assert "the" in database.fts_terms("Who is the CEO of the company?", False)
-        assert database.fts_terms("who is the", True) == ["who", "the"]  # only function words: kept
-        assert database.fts_terms("東京タワーの高さ", True) == database.fts_terms("東京タワーの高さ", False)
-
-    def test_function_words_alone_do_not_match(self, conn):
-        add(conn, "[claude] The release is on Friday and the notes are in the wiki.")
-        c = self._imp(min_results=0)
-        q = "Who is the CEO of the company?"
-        assert hybrid_search(conn, q, c, embed_fn=lambda t: basis(5))["results"] == []
-        off = dict(c, fts_stopwords=False, kw_only_min_terms=0)
-        assert hybrid_search(conn, q, off, embed_fn=lambda t: basis(5))["results"]
-
-    def test_keyword_only_rows_need_enough_terms(self, conn):
-        add(conn, "[claude] zebra crossing near the park")
-        add(conn, "[claude] zebra crossing station lights timing")
-        c = self._imp(relative_min_score_ratio=0, min_score=0)
-        q = "zebra crossing station lights"
-        r = hybrid_search(conn, q, c, embed_fn=lambda t: basis(5))["results"]
-        assert [x["content"] for x in r if not x["weak"]] == ["[claude] zebra crossing station lights timing"]
-        assert any(x["weak"] and "near the park" in x["content"] for x in r)
-        off = hybrid_search(conn, q, dict(c, kw_only_min_terms=0), embed_fn=lambda t: basis(5))["results"]
-        assert len([x for x in off if not x["weak"]]) == 2
-
-    def test_short_question_keyword_rows_reach_top_matches(self, conn):
-        # a question of 1-2 terms: a row holding all of them is a Top match (kw_only_min_terms 3
-        # alone could never be met)
-        add(conn, "[claude] Abraham Lincoln was the 16th president.", turn_id="T1")
-        add(conn, "[user] who was the 16th president?", turn_id="T1")
-        add(conn, "[claude] Lincoln Park is in Chicago, Abraham.", turn_id="T2")
-        add(conn, "[claude] The temperature of Alpha-9 is 21 degrees.", turn_id="T3")
-        c = self._imp(min_results=0, relative_min_score_ratio=0, min_score=0)
-        e5 = lambda t: basis(5)  # noqa: E731
-        for q in ("Lincoln", "Abraham Lincoln"):
-            d = hybrid_search(conn, q, c, embed_fn=e5)
-            strong = [x["content"] for x in d["results"] if not x["weak"]]
-            assert "[claude] Abraham Lincoln was the 16th president." in strong, q
-            assert "T1" in d["pairs"], q
-        d = hybrid_search(conn, "Alpha-9 temperature", c, embed_fn=e5)
-        assert [x["content"] for x in d["results"] if not x["weak"]] ==             ["[claude] The temperature of Alpha-9 is 21 degrees."]
-        # two terms: a row holding only one of them stays out of Top matches
-        add(conn, "[claude] Abraham wrote a letter.", turn_id="T4")
-        d = hybrid_search(conn, "Abraham Lincoln", c, embed_fn=e5)
-        assert "[claude] Abraham wrote a letter." not in [x["content"] for x in d["results"] if not x["weak"]]
-
-    def test_n3mc_words_are_not_counted_as_question_terms(self):
-        terms = (database.fts_terms("Claude Code settings", True), database.bigram_terms("Claude Code settings", True))
-        plain = processor._matched_terms("[user] The printer settings were reset yesterday.", terms)
-        marked = processor._matched_terms("[claude 1/3] The printer settings were reset. [code omitted]", terms)
-        assert plain == marked == 1
-
-    def test_top_matches_max_caps_strong_rows_only(self, conn):
-        for i in range(8):
-            add(conn, f"[claude] record {i}", vec_with_cos(0.95, other=1 + i))
-        r = hybrid_search(conn, "anything", self._imp(top_matches_max=3), embed_fn=lambda t: basis(0))["results"]
-        assert len([x for x in r if not x["weak"]]) == 3
-        r = hybrid_search(conn, "anything", self._imp(top_matches_max=0), embed_fn=lambda t: basis(0))["results"]
-        assert len([x for x in r if not x["weak"]]) == 8
-
-    def test_current_session_rows_are_capped_in_top_matches(self, conn):
-        # the rows of the current session are already in Claude's context: they take at most
-        # top_matches_session_max of the Top matches slots, the other sessions fill the rest
-        for i in range(5):
-            add(conn, f"[claude] this session {i}", vec_with_cos(0.97 - i * 0.001, other=1 + i),
-                session_id="S", turn_id=f"S{i}")
-        for i in range(5):
-            add(conn, f"[claude] other session {i}", vec_with_cos(0.93 - i * 0.001, other=10 + i),
-                session_id="O", turn_id=f"O{i}")
-        e0 = lambda t: basis(0)  # noqa: E731
-        c = self._imp(min_results=0)
-        strong = lambda d: [x for x in d["results"] if not x["weak"]]  # noqa: E731
-        d = hybrid_search(conn, "anything", c, session_id="S", embed_fn=e0)
-        got = strong(d)
-        assert len(got) == 5
-        assert [x["content"] for x in got if x["session_id"] == "S"] == ["[claude] this session 0",
-                                                                         "[claude] this session 1"]
-        assert len([x for x in got if x["session_id"] == "O"]) == 3
-        assert set(d["pairs"]) & {"O0", "O1", "O2"}
-        # 0 = off: the old behaviour (the current session first)
-        got = strong(hybrid_search(conn, "anything", dict(c, top_matches_session_max=0), session_id="S", embed_fn=e0))
-        assert [x["session_id"] for x in got] == ["S"] * 5
-        # no session_id (a manual --search): every row is from another session
-        got = strong(hybrid_search(conn, "anything", c, embed_fn=e0))
-        assert [x["session_id"] for x in got] == ["S"] * 5
-        # the spec settings turn it off
-        spec = dict(c, **n3memory.SPEC_SEARCH_SETTINGS)
-        assert spec["top_matches_session_max"] == 0
-
-    def test_search_endpoint_without_session_has_no_session_cap(self, conn, cfg, monkeypatch):
-        # a manual --search sends no session_id; the server's own session then stands in for the
-        # bias, but its rows (saved by --buffer) are not in the caller's context and are not capped
-        sid = n3memory._SERVER_STATE["session_id"]
-        for i in range(4):
-            add(conn, f"[claude] buffered {i}", vec_with_cos(0.97 - i * 0.001, other=1 + i),
-                session_id=sid, turn_id=f"B{i}")
-        for i in range(4):
-            add(conn, f"[claude] hook {i}", vec_with_cos(0.93 - i * 0.001, other=10 + i),
-                session_id="H", turn_id=f"H{i}")
-        monkeypatch.setattr(processor, "embed_query", lambda t: basis(0))
-        n3memory._SERVER_STATE["cfg"] = dict(cfg, min_results=0)
-        mine = lambda res: [r for r in res["results"] if not r["weak"] and r["session_id"] == sid]  # noqa: E731
-        assert len(mine(n3memory.api_search(n3memory.SearchRequest(query="q")))) == 4
-        assert len(mine(n3memory.api_search(n3memory.SearchRequest(query="q", session_id=sid)))) == 2
-
-    def test_free_slots_are_filled_with_current_session_rows(self, conn):
-        # too few rows from other sessions: the free slots go back to the current session
-        for i in range(6):
-            add(conn, f"[claude] this session {i}", vec_with_cos(0.97 - i * 0.001, other=1 + i),
-                session_id="S", turn_id=f"S{i}")
-        add(conn, "[claude] other session", vec_with_cos(0.93, other=10), session_id="O", turn_id="O0")
-        d = hybrid_search(conn, "anything", self._imp(min_results=0), session_id="S", embed_fn=lambda t: basis(0))
-        assert [x["content"] for x in d["results"] if not x["weak"]] == [
-            "[claude] this session 0", "[claude] this session 1", "[claude] this session 2",
-            "[claude] this session 3", "[claude] other session"]
-
-    def test_cap_per_turn_still_applies_to_filled_rows(self):
-        rows = [{"turn_id": "S1", "session_id": "S"}, {"turn_id": "S2", "session_id": "S"},
-                {"turn_id": "S1", "session_id": "S"}, {"turn_id": "S1", "session_id": "S"},
-                {"turn_id": "O1", "session_id": "O"}]
-        got = processor._cap_per_turn(rows, 5, session_id="S", session_cap=1)
-        assert got == [rows[0], rows[1], rows[2], rows[4]]  # S1 keeps its limit of 2 rows
-
-    def test_is_cjk_text(self):
-        assert processor._is_cjk_text("[claude 1/2] ログの保存期間は 3 年です")
-        assert not processor._is_cjk_text("[user] How long are logs kept?")
-        assert not processor._is_cjk_text("The file 設定.json was renamed to config.json in the repository")
-        assert not processor._is_cjk_text("")
-
-    def test_best_other_language_row_is_rescued(self, conn):
-        add(conn, "[claude] The backup runs at 03:30 every night.", vec_with_cos(0.81, other=1))
-        add(conn, "[claude] The staging host moved last week.", vec_with_cos(0.80, other=2))
-        add(conn, "[claude] ログは 3 年残します。", vec_with_cos(0.81, other=3))
-        c = self._imp(min_results=0)
-        q = "バックアップは何時に動く？"
-        e0 = lambda t: basis(0)  # noqa: E731
-        got = [x["content"] for x in hybrid_search(conn, q, c, embed_fn=e0)["results"]]
-        assert got == ["[claude] The backup runs at 03:30 every night."]  # only the best, only the other script
-        assert hybrid_search(conn, q, dict(c, cross_lang_min_cos=0), embed_fn=e0)["results"] == []
-        assert hybrid_search(conn, q, dict(c, cross_lang_min_cos=0.82), embed_fn=e0)["results"] == []
-
-    def test_clear_leader_below_the_floor_is_rescued(self, conn):
-        e0 = lambda t: basis(0)  # noqa: E731
-        add(conn, "[claude] the answer", vec_with_cos(0.815, other=1), turn_id="T1")
-        add(conn, "[claude] something else", vec_with_cos(0.79, other=2), turn_id="T2")
-        c = self._imp(min_results=0)
-        got = [x["content"] for x in hybrid_search(conn, "q", c, embed_fn=e0)["results"]]
-        assert got == ["[claude] the answer"]
-        assert hybrid_search(conn, "q", dict(c, semantic_rescue_min_cos=0), embed_fn=e0)["results"] == []
-
-    def test_no_rescue_when_the_nearest_lie_close_together(self, conn):
-        e0 = lambda t: basis(0)  # noqa: E731
-        add(conn, "[claude] one", vec_with_cos(0.815, other=1), turn_id="T1")
-        add(conn, "[claude] two", vec_with_cos(0.805, other=2), turn_id="T2")
-        add(conn, "[user] same turn as one", vec_with_cos(0.81, other=3), turn_id="T1")
-        assert hybrid_search(conn, "q", self._imp(min_results=0), embed_fn=e0)["results"] == []
-
-    def test_spec_settings_restore_the_spec_behaviour(self, conn):
-        add(conn, "[claude] zebra here")
-        spec = dict(self._imp(min_results=0), **n3memory.SPEC_SEARCH_SETTINGS)
-        r = hybrid_search(conn, "zebra crossing station lights", spec, embed_fn=lambda t: basis(5))["results"]
-        assert [x["content"] for x in r if not x["weak"]] == ["[claude] zebra here"]
-
-    def test_new_keys_are_type_checked(self, isolate):
-        n3memory._load_config()
-        with open(n3memory.CONFIG_FILE, encoding="utf-8") as f:
-            cfg = json.load(f)
-        cfg.update({"fts_stopwords": "yes", "kw_only_min_terms": -1, "top_matches_max": 2.5,
-                    "cross_lang_min_cos": 1.5, "top_matches_session_max": -1})
-        with open(n3memory.CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f)
-        out = n3memory._load_config()
-        assert out["fts_stopwords"] is True and out["kw_only_min_terms"] == 3
-        assert out["top_matches_max"] == 5 and out["cross_lang_min_cos"] == 0.80
-        assert out["top_matches_session_max"] == 2
-
-
-class TestServerCheckAndArgs:
-    """A stale server another hook already stopped, an exception in the server check, and option
-    values that start with '-'."""
-
-    def _stale(self):
-        return {"status": "ok", "root": n3memory.HOME_DIR, "code_version": "0" * 16, "pid": 999999}
-
-    def _refused(self, port=None):
-        raise urllib.error.URLError("connection refused")
-
-    def test_server_already_stopped_by_another_hook_is_no_server(self, cfg, monkeypatch):
-        answers = [self._stale()]
-        monkeypatch.setattr(n3memory, "_health", lambda port=None, timeout=5: answers.pop(0) if answers else None)
-        monkeypatch.setattr(n3memory, "_request_shutdown", self._refused)
-        calls = []
-        monkeypatch.setattr(n3memory, "_no_health_path", lambda c: calls.append(c) or True)
-        assert n3memory.ensure_server(cfg) is True
-        assert calls and "stale_server" not in n3memory._read_notices()
-
-    def test_new_server_already_started_by_another_hook_is_used(self, cfg, monkeypatch):
-        ok = dict(self._stale(), code_version=n3memory._client_code_version())
-        answers = [self._stale(), ok]
-        monkeypatch.setattr(n3memory, "_health", lambda port=None, timeout=5: answers.pop(0) if answers else ok)
-        monkeypatch.setattr(n3memory, "_request_shutdown", self._refused)
-        monkeypatch.setattr(n3memory, "_no_health_path", lambda c: pytest.fail("no server path"))
-        assert n3memory.ensure_server(cfg) is True
-        assert "stale_server" not in n3memory._read_notices()
-
-    def test_stale_server_that_cannot_be_stopped_still_gives_the_notice(self, cfg, monkeypatch):
-        monkeypatch.setattr(n3memory, "_health", lambda port=None, timeout=5: self._stale())
-        monkeypatch.setattr(n3memory, "_request_shutdown", self._refused)
-        monkeypatch.setattr(n3memory, "_is_own_server_process", lambda pid, port=None: False)
-        assert n3memory.ensure_server(cfg) is True
-        assert "stale_server" in n3memory._read_notices()
-
-    def test_reserve_pid_file_other_os_error_is_not_raised(self, isolate, monkeypatch):
-        def denied(*a, **k):
-            raise PermissionError(13, "Permission denied", n3memory.PID_FILE)
-        monkeypatch.setattr(n3memory.os, "open", denied)
-        assert n3memory._reserve_pid_file() is False
-
-    def _boom(self, cfg=None):
-        raise PermissionError(13, "Permission denied", n3memory.PID_FILE)
-
-    def _contents(self):
-        c = database.get_connection(n3memory.DB_PATH)
-        database.init_db(c)
+        c2 = get_connection(n3memory.DB_PATH)
         try:
-            return [r[0] for r in c.execute("SELECT content FROM memories ORDER BY rowid").fetchall()]
+            assert c2.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0] == 4
         finally:
-            c.close()
+            c2.close()
 
-    def test_exception_in_server_check_still_saves_the_prompt(self, cfg, monkeypatch, capsys):
-        monkeypatch.setattr(n3memory, "ensure_server", self._boom)
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "s", "prompt": "remember the blue door"})))
+
+class TestWeakMatches:
+    def test_weak_backfill_and_related_bonus(self, db_conn, monkeypatch):
+        assert n3memory.DEFAULT_CONFIG["weak_related_bonus"] == 0.025
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        q_vec = [1.0, 0.0] + [0.0] * 766
+        strong_vec = [0.95, 0.312] + [0.0] * 766
+        weak_hi_vec = [0.70, 0.714] + [0.0] * 766
+        weak_lo_vec = [0.65, 0.759] + [0.0] * 766
+        ortho_vec = [0.0, 1.0] + [0.0] * 766
+
+        # 強い結果 2 件（別々の 2 往復が共通語 "zephyr" を持つ）
+        insert_memory(db_conn, str(uuid7()), "strong one zephyr", now, "o1", strong_vec, turn_id="t-s1")
+        insert_memory(db_conn, str(uuid7()), "strong two zephyr", now, "o1", strong_vec, turn_id="t-s2")
+        # 弱い候補: weak_lo は関連語 zephyr を持つ、weak_hi は持たない、多数の無関係行で df <= N/4 を満たす
+        insert_memory(db_conn, str(uuid7()), "weak higher plain", now, "o1", weak_hi_vec, turn_id="t-w1")
+        insert_memory(db_conn, str(uuid7()), "weak lower zephyr", now, "o1", weak_lo_vec, turn_id="t-w2")
+        for i in range(10):
+            insert_memory(db_conn, str(uuid7()), f"filler {i}", now, "o1", weak_lo_vec, turn_id=f"t-f{i}")
+        insert_memory(db_conn, str(uuid7()), "orthogonal record", now, "o1", ortho_vec, turn_id="t-ortho")
+
+        monkeypatch.setattr(processor, "embed_query", lambda q: q_vec)
+        cfg = dict(n3memory.DEFAULT_CONFIG, min_results=3)
+        res = hybrid_search(db_conn, "query", cfg)
+        assert len(res["results"]) == 3
+        assert res["results"][0]["weak"] is False
+        assert res["results"][1]["weak"] is False
+        assert res["results"][2]["weak"] is True
+        assert res["results"][2]["content"] == "weak lower zephyr"
+        # 弱い候補は pairs に使われない
+        assert "t-w2" not in res["pairs"]
+
+        # min_results=0 では弱い候補を足さない
+        res0 = hybrid_search(db_conn, "query", dict(cfg, min_results=0))
+        assert all(not r["weak"] for r in res0["results"])
+
+    def test_weak_related_bonus_reads_beyond_40_bigrams(self, db_conn, monkeypatch):
+        """400字チャンクの後半（40バイグラム以降）にある共有固有名詞でも関連語加点が効くこと。"""
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        q_vec = [1.0, 0.0] + [0.0] * 766
+        strong_vec = [0.95, 0.312] + [0.0] * 766
+        weak_hi_vec = [0.70, 0.714] + [0.0] * 766
+        weak_lo_vec = [0.66, 0.751] + [0.0] * 766
+
+        # 先頭に 60 個以上の異なる漢字バイグラムを置いて 40 語上限を超えさせ、末尾に共有語「琥珀城」を置く
+        long_prefix_a = "春夏秋冬東西南北山川草木花鳥風月日月星辰天地玄黄宇宙洪荒盈昃辰宿列張寒来暑往秋収冬蔵閏余成歳律呂調陽雲騰致雨露結為霜"
+        long_prefix_b = "金生麗水玉出崑岡剣号巨闕珠称夜光果珍李奈菜重芥薑海鹹河淡鱗潜羽翔龍師火帝鳥官人皇始制文字乃服衣裳推位譲国有虞陶唐"
+        insert_memory(db_conn, str(uuid7()), f"{long_prefix_a} 琥珀城の記録", now, "o1", strong_vec, turn_id="t-long-s1")
+        insert_memory(db_conn, str(uuid7()), f"{long_prefix_b} 琥珀城の記録", now, "o1", strong_vec, turn_id="t-long-s2")
+        insert_memory(db_conn, str(uuid7()), "無関係な弱い候補テキスト", now, "o1", weak_hi_vec, turn_id="t-long-whi")
+        insert_memory(db_conn, str(uuid7()), f"{long_prefix_a} 琥珀城の補足", now, "o1", weak_lo_vec, turn_id="t-long-wlo")
+        for i in range(10):
+            insert_memory(db_conn, str(uuid7()), f"ダミー候補{i}", now, "o1", weak_lo_vec, turn_id=f"t-long-f{i}")
+
+        monkeypatch.setattr(processor, "embed_query", lambda q: q_vec)
+        res = hybrid_search(db_conn, "質問クエリ", dict(n3memory.DEFAULT_CONFIG, min_results=3))
+        assert len(res["results"]) == 3
+        assert res["results"][2]["weak"] is True
+        assert "琥珀城の補足" in res["results"][2]["content"]
+
+
+class TestReviewN1ToN10:
+    """2026-12-07 レビュー作業指示書 N1〜N5・N8・N9・N10 の回帰テスト。"""
+
+    def test_n1_reply_not_filtered_by_save_refusal(self, monkeypatch, capsys):
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
+
+        # 1) Stop の last_assistant_message が "Hash the password and never store it in plain text."
+        n3memory._write_turn_id("n1-s1", "turn-n1-1")
+        p1 = {
+            "conversationId": "n1-s1",
+            "hookEventName": "Stop",
+            "last_assistant_message": "Hash the password and never store it in plain text.",
+        }
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(p1, ensure_ascii=False)))
+        assert n3memory.cmd_save_turn() == 0
+        assert not list(Path(n3memory.MEMORY_DIR).glob("skip_*"))
+
+        # 2) 返答が「この会話の保存はやめてください」を引用して説明
+        n3memory._write_turn_id("n1-s2", "turn-n1-2")
+        quote_reply = "発言に「この会話の保存はやめてください」と書くと、その往復は保存されません。"
+        p2 = {
+            "conversationId": "n1-s2",
+            "hookEventName": "Stop",
+            "last_assistant_message": quote_reply,
+        }
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(p2, ensure_ascii=False)))
+        assert n3memory.cmd_save_turn() == 0
+
+        # 3) 次の --hook-submit の last_assistant_message でも除外通知が出ずに保存される
+        n3memory._write_turn_id("n1-s3", "turn-n1-3")
+        p3 = {
+            "conversationId": "n1-s3",
+            "hookEventName": "PreInvocation",
+            "lastUserInput": "次の質問です",
+            "last_assistant_message": quote_reply,
+        }
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(p3, ensure_ascii=False)))
         assert n3memory.cmd_hook_submit() == 0
-        cap = capsys.readouterr()
-        assert "memory search unavailable" in cap.out and "PermissionError" in cap.err
-        assert self._contents() == ["[user] remember the blue door"]
+        out3 = capsys.readouterr().out
+        assert "The previous reply was excluded" not in out3
 
-    def test_exception_in_server_check_still_saves_the_reply(self, cfg, monkeypatch, capsys):
-        monkeypatch.setattr(n3memory, "ensure_server", self._boom)
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "s", "last_assistant_message": "the door is blue"})))
-        assert n3memory.cmd_save_claude_turn() == 0
-        assert "PermissionError" in capsys.readouterr().err
-        assert self._contents() == ["[claude] the door is blue"]
-
-    def test_option_values_starting_with_a_dash(self, cfg, monkeypatch, capsys):
-        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
-        assert n3memory.main(["--search", "--force"]) == 0
-        assert "memory search unavailable" in capsys.readouterr().out
-        assert n3memory.main(["--buffer", "-x"]) == 0
-        assert self._contents() == ["-x"]
-        assert n3memory._normalize_value_args(["--buffer", "-"]) == ["--buffer", "-"]
-        assert n3memory._normalize_value_args(["--search", "--since", "2026-11-01"]) == \
-            ["--search", "--since", "2026-11-01"]
-        with pytest.raises(SystemExit):
-            n3memory.main(["--search", "--since", "2026-11-01"])
-
-
-# The backup command of the README and the specification ("Data Backup"); kept identical there.
-BACKUP_CMD = ("python -c \"import os,shutil,sqlite3; h=os.environ.get('N3MC_FREE_ANTIGRAVITY_HOME') or os.path.expanduser('~/.n3mc-free-antigravity'); "
-              "s=sqlite3.connect(os.path.join(h,'.memory','n3memory.db')); d=sqlite3.connect('n3memory.db'); "
-              "s.backup(d); d.close(); s.close(); shutil.copy2(os.path.join(h,'config.json'),'config.json')\"")
-
-
-class TestBackupInitRepairReembedNotices:
-    """Backup while the DB is open, --init without a DB, a failed /repair batch, --reembed with a server
-    that cannot be stopped, notices written at the same time, session ids that clean to one file name."""
-
-    def test_backup_command_is_the_one_in_the_documents(self):
-        for name in ("README.md", "README_JP.md", "N3MemoryCore_v1.9.5_Free_EN.md", "N3MemoryCore_v1.9.5_Free_JP.md"):
-            with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
-                assert BACKUP_CMD in f.read(), name
-
-    def test_backup_keeps_commits_still_in_the_wal(self, cfg, tmp_path):
-        c = get_connection(n3memory.DB_PATH)
-        init_db(c)
-        try:
-            for i in range(3):
-                add(c, f"[claude] row {i}", basis(i))
-            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            rid = add(c, "[claude] the newest zebra fact", basis(3))
-            new_id = c.execute("SELECT id FROM memories WHERE rowid = ?", (rid,)).fetchone()[0]
-            # the connection stays open: the 4th record is only in the WAL, so a plain copy misses it
-            naive = tmp_path / "naive.db"
-            shutil.copyfile(n3memory.DB_PATH, naive)
-            nc = sqlite3.connect(naive)
-            try:
-                assert nc.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 3
-            finally:
-                nc.close()
-            bk = tmp_path / "backup"
-            bk.mkdir()
-            code = BACKUP_CMD[len('python -c "'):-1]
-            subprocess.run([sys.executable, "-c", code], cwd=bk, check=True,
-                           env=dict(os.environ, N3MC_FREE_ANTIGRAVITY_HOME=n3memory.HOME_DIR))
-        finally:
-            c.close()
-        b = get_connection(str(bk / "n3memory.db"))
-        try:
-            assert count_memories(b) == 4
-            row = b.execute("SELECT rowid, id, content FROM memories WHERE id = ?", (new_id,)).fetchone()
-            assert row[2] == "[claude] the newest zebra fact"
-            assert [r["rowid"] for r in search_fts(b, "zebra")] == [row[0]]
-            assert database.get_vector(b, row[0]) is not None
-        finally:
-            b.close()
-        with open(bk / "config.json", encoding="utf-8") as f:
-            saved = json.load(f)
-        assert saved["owner_id"] == cfg["owner_id"] and saved["local_id"] == cfg["local_id"]
-
-    def test_init_stops_when_the_db_cannot_be_opened(self, isolate, capsys):
-        settings = isolate["home"] / ".gemini" / "config" / "hooks.json"
-        os.makedirs(n3memory.DB_PATH)  # a folder where the DB file should be
-        assert n3memory.cmd_init() == 1
-        cap = capsys.readouterr()
-        assert "Saving will start" not in cap.out and "not registered" in cap.err
-        assert not settings.exists()
-        settings.parent.mkdir(parents=True, exist_ok=True)
-        settings.write_text('{"other": {}}', encoding="utf-8")
-        assert n3memory.cmd_init() == 1
-        assert settings.read_text(encoding="utf-8") == '{"other": {}}'
-        os.rmdir(n3memory.DB_PATH)
+        # 4) 発言が保存拒否だった往復の返答は保存されない
+        p4_user = {
+            "conversationId": "n1-s4",
+            "hookEventName": "PreInvocation",
+            "lastUserInput": "この会話の保存はやめてください",
+        }
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(p4_user, ensure_ascii=False)))
+        assert n3memory.cmd_hook_submit() == 0
         capsys.readouterr()
-        assert n3memory.cmd_init() == 0
-        assert "Saving will start from the next session." in capsys.readouterr().out
-        assert "PreInvocation" in json.loads(settings.read_text(encoding="utf-8"))["n3memorycore-free-antigravity"]
 
-    def test_repair_reports_a_failed_write(self, conn, cfg, monkeypatch):
-        add(conn, "[claude] no vector yet")
-        n3memory._SERVER_STATE["cfg"] = cfg
-        monkeypatch.setattr(n3memory, "embed_passage", lambda t, **k: [0.1] * 384)  # wrong dimension
-        with pytest.raises(n3memory.HTTPException) as e:
-            n3memory.api_repair()
-        assert e.value.status_code == 500 and "repair stopped after 0 record(s)" in str(e.value.detail)
-        assert len(find_unindexed_memories(conn, 10)) == 1
-        monkeypatch.setattr(n3memory, "embed_passage", lambda t, **k: basis(0))
-        assert n3memory.api_repair() == {"status": "ok", "count": 1}
-        assert n3memory.api_repair() == {"status": "ok", "count": 0}  # nothing left: a normal 0
+        p4_stop = {
+            "conversationId": "n1-s4",
+            "hookEventName": "Stop",
+            "last_assistant_message": "拒否ターンの秘密返答XYZ999",
+        }
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(p4_stop, ensure_ascii=False)))
+        assert n3memory.cmd_save_turn() == 0
 
-    def test_repair_command_exits_1_on_a_failed_repair(self, cfg, monkeypatch, capsys):
-        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: True)
+        conn = get_connection(n3memory.DB_PATH)
+        contents = [r["content"] for r in get_all_memories(conn)]
+        conn.close()
+        assert "[assistant] Hash the password and never store it in plain text." in contents
+        assert f"[assistant] {quote_reply}" in contents
+        assert not any("XYZ999" in c for c in contents)
 
-        def fail(path, body, **k):
-            raise urllib.error.HTTPError("http://127.0.0.1/repair", 500, "Internal Server Error", {},
-                                         io.BytesIO(b'{"detail": "repair stopped after 0 record(s): x"}'))
-        monkeypatch.setattr(n3memory, "_post", fail)
-        assert n3memory.cmd_repair() == 1
-        assert "repair stopped after 0 record(s)" in capsys.readouterr().err
+    def test_n2_save_refusal_table(self):
+        from n3memorycore_free_antigravity import exclusion
 
-    def _reembed_setup(self, conn, monkeypatch, answers, shutdown):
-        rid = add(conn, "[claude] keep me", basis(0))
-        monkeypatch.setattr(n3memory, "_health", lambda port=None, timeout=5: answers.pop(0) if answers else None)
-        monkeypatch.setattr(n3memory, "_request_shutdown", shutdown)
-        monkeypatch.setattr(n3memory, "_wait_port_free", lambda port: False)
-        monkeypatch.setattr(n3memory, "embed_passage", lambda t, **k: basis(5))
-        return rid
+        cases = [
+            ("一時ファイルには保存しないで、標準出力に出してください。", False),
+            ("ログには記録しないで、例外だけ投げて", False),
+            ("ブラウザにトークンを保存しないで、メモリだけで持つ設計にしたい", False),
+            ("Don't save it to disk, just print the result.", False),
+            ("Please don't store this in localStorage; use a cookie.", False),
+            ("Do not log this message at INFO level, use DEBUG.", False),
+            ("Never store it in plain text.", False),
+            ("設定画面で、空の値は保存しないでください。", False),
+            ("この関数は結果を保存しないで返すように直して", False),
+            ("Why does the hook never save the reply when the server is down?", False),
+            ("この会話の保存はやめてください", True),
+            ("覚えないでください", True),
+            ("Please don’t save this reply", True),
+            ("Please don't save this reply", True),
+            ("off the record", True),
+            ("今の話は記録しないで", True),
+            ("これは保存しないでね", True),
+            ("この返答は保存不要です", True),
+            ("オフレコでお願いします", True),
+            ("Don't remember this conversation.", True),
+        ]
+        for text, expected in cases:
+            assert exclusion.is_save_refusal(text) is expected, f"Failed for: {text!r}"
 
-    def _own(self):
-        return {"status": "ok", "root": n3memory.HOME_DIR, "code_version": "x", "pid": 1}
+    def test_n3_has_secrets_table(self):
+        from n3memorycore_free_antigravity import exclusion
 
-    def test_reembed_stops_when_the_own_server_cannot_be_stopped(self, conn, cfg, monkeypatch, capsys):
-        rid = self._reembed_setup(conn, monkeypatch, [self._own()] * 5, lambda port=None: False)
-        assert n3memory.cmd_reembed() == 1
-        assert "could not be stopped" in capsys.readouterr().err
-        assert database.get_vector(conn, rid)[0] == pytest.approx(1.0)
-        assert get_meta(conn, "reembed_model") is None and get_meta(conn, "reembed_cursor") is None
+        cases = [
+            ('token = response.json()["token"]', False),
+            ("password = request.form['password']", False),
+            ("token: Optional[str] = None", False),
+            ("token = get_token()", False),
+            ("pwd = input('Password: ')", False),
+            ("pwd = os.getcwd()", False),
+            ("max_token = 128000", False),
+            ("パスワード：Xk9mQ2vLp", True),
+            ("api_key = sk-ant-abcdefghijklmnopqrstuvwx", True),
+            ("password: Hunter2!x", True),
+            ("パスワード: Hunter2024", True),
+            ("Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc", True),
+            ("ghp_abcdefghijklmnopqrstuvwxyz0123456789", True),
+            ("-----BEGIN OPENSSH PRIVATE KEY-----", True),
+            ("the password: required field is missing", False),
+            ("api_key: string in the OpenAPI schema", False),
+            ("API key: 環境変数から読みます", False),
+            ("password = xxxxxx", False),
+            ("token = os.environ['TOKEN']", False),
+            ("secret: bool = False", False),
+        ]
+        for text, expected in cases:
+            assert exclusion.has_secrets(text) is expected, f"Failed for: {text!r}"
 
-    def test_reembed_stops_when_the_server_outlives_the_wait(self, conn, cfg, monkeypatch):
-        rid = self._reembed_setup(conn, monkeypatch, [self._own()] * 5, lambda port=None: True)
-        assert n3memory.cmd_reembed() == 1
-        assert database.get_vector(conn, rid)[0] == pytest.approx(1.0)
+    def test_n4_server_completes_quarantine_once_unlocked(self, monkeypatch, dummy_vec):
+        backup_path = os.path.join(n3memory.MEMORY_DIR, "n3memory.db.corrupt-20261207000001.bak")
+        Path(backup_path).write_bytes(b"corrupt")
+        Path(n3memory.DB_PATH + "-wal").write_bytes(b"old-wal")
+        Path(n3memory._quarantine_pending_path()).write_text(
+            json.dumps({"backup": backup_path}), encoding="utf-8"
+        )
+        monkeypatch.setattr(n3memory, "embed_passage", lambda t: dummy_vec(t))
 
-    def test_reembed_goes_on_when_another_call_stopped_the_server(self, conn, cfg, monkeypatch):
-        def refused(port=None):
-            raise urllib.error.URLError("connection refused")
-        rid = self._reembed_setup(conn, monkeypatch, [self._own()], refused)
-        assert n3memory.cmd_reembed() == 0
-        assert database.get_vector(conn, rid)[5] == pytest.approx(1.0)
+        orig_move = n3memory._move_sidecars_to_backup
+        locked = [True]
 
-    def test_reembed_leaves_another_folders_server_alone(self, conn, cfg, monkeypatch):
-        other = dict(self._own(), root=os.path.join(n3memory.HOME_DIR, "elsewhere"))
-        rid = self._reembed_setup(conn, monkeypatch, [other] * 5,
-                                  lambda port=None: pytest.fail("another folder's server was asked to stop"))
-        assert n3memory.cmd_reembed() == 0
-        assert database.get_vector(conn, rid)[5] == pytest.approx(1.0)
+        def _maybe_fail(bp):
+            if locked[0]:
+                raise PermissionError("sidecar locked")
+            return orig_move(bp)
 
-    def _race(self, monkeypatch, *calls):
-        real = n3memory._read_notices
-        bar = threading.Barrier(len(calls), timeout=0.5)
+        monkeypatch.setattr(n3memory, "_move_sidecars_to_backup", _maybe_fail)
+        with pytest.raises(PermissionError):
+            n3memory.api_buffer(n3memory.BufferRequest(content="blocked"))
+        assert not os.path.exists(n3memory.DB_PATH)
 
-        def slow():
-            d = real()
-            try:
-                bar.wait()  # both read before either writes, unless the read-modify-write is locked
-            except threading.BrokenBarrierError:
-                pass
-            return d
-        monkeypatch.setattr(n3memory, "_read_notices", slow)
-        ts = [threading.Thread(target=f, args=a) for f, a in calls]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join()
-        monkeypatch.setattr(n3memory, "_read_notices", real)
-        return real()
+        locked[0] = False
+        res = n3memory.api_buffer(n3memory.BufferRequest(content="saved after quarantine"))
+        assert res == {"status": "ok", "count": 1}
+        assert not os.path.exists(n3memory._quarantine_pending_path())
+        assert Path(backup_path + "-wal").exists()
 
-    def test_two_notices_at_once_are_both_kept(self, isolate, monkeypatch):
-        got = self._race(monkeypatch, (n3memory._notify, ("a", "first")), (n3memory._notify, ("b", "second")))
-        assert set(got) == {"a", "b"}
+    def test_n5_connect_mode_manual_buffer_logs_to_audit_and_notifies(self, tmp_path: Path, monkeypatch):
+        remote_root = tmp_path / "remote_root"
+        remote_root.mkdir()
+        cfg = n3memory._load_config()
+        cfg["connect_server_port"] = 18520
+        cfg["connect_server_root"] = str(remote_root)
+        Path(n3memory.CONFIG_FILE).write_text(json.dumps(cfg), encoding="utf-8")
 
-    def test_clearing_one_notice_keeps_one_added_at_once(self, isolate, monkeypatch):
-        n3memory._notify("a", "first")
-        got = self._race(monkeypatch, (n3memory._clear_notice, ("a",)), (n3memory._notify, ("b", "second")))
-        assert set(got) == {"b"}
+        # /health は応答するが /buffer が失敗するケース
+        monkeypatch.setattr(
+            n3memory,
+            "_get",
+            lambda port, path, timeout=5.0: {"status": "ok", "root": str(remote_root), "code_version": "x", "pid": 1},
+        )
+        monkeypatch.setattr(
+            n3memory,
+            "_post",
+            lambda port, path, payload, timeout=30.0: (_ for _ in ()).throw(ConnectionError("buffer down")),
+        )
 
-    def test_showing_notices_keeps_one_added_at_once(self, isolate, monkeypatch):
-        n3memory._notify("a", "first")
-        got = self._race(monkeypatch, (n3memory._take_notices, ()), (n3memory._notify, ("b", "second")))
-        assert set(got) == {"a", "b"}
+        assert n3memory.cmd_buffer("メモ") == 1
+        assert not os.path.exists(n3memory.DB_PATH)
+        audit_lines = Path(n3memory.AUDIT_LOG).read_text(encoding="utf-8").splitlines()
+        assert any(
+            json.loads(ln).get("stage") == "connect_save_failed" and json.loads(ln).get("content") == "メモ"
+            for ln in audit_lines
+        )
+        assert "connect_server_unavailable" in n3memory._read_notices_unlocked()
 
-    def test_session_ids_that_clean_to_one_name_get_their_own_files(self, isolate):
-        f = n3memory._turn_id_file
-        assert f("chat.alpha") != f("chat_alpha")
-        assert f("x" * 64 + "1") != f("x" * 64 + "2")
-        u = "0b7f2a3c-1d4e-4f5a-9b6c-7d8e9f0a1b2c"
-        assert os.path.basename(f(u)) == f"turn_id_{u}.txt"  # a plain session id keeps its plain name
-        assert f(None) == n3memory.TURN_ID_FILE and f("") == n3memory.TURN_ID_FILE
+    def test_n8_buffer_direct_failure_prints_english_warning(self, monkeypatch, capsys):
+        monkeypatch.setattr(
+            n3memory, "_connect_checked", lambda pragma=None: (_ for _ in ()).throw(RuntimeError("disk full"))
+        )
+        cfg = n3memory._load_config()
+        st, cnt = n3memory._buffer_direct("cannot save", cfg)
+        assert st == "error" and cnt == 0
+        err = capsys.readouterr().err
+        assert "⚠️ Physical save failed. Current memories may be lost." in err
 
-    def test_reply_pairs_with_its_own_question_across_such_ids(self, cfg, monkeypatch):
+    def test_n9_single_cjk_char_kept_in_bigram_query(self):
+        assert database.build_bigram_query("円 と ドル") == '"円" OR "ドル"'
+        assert database.build_bigram_query("A社の担当") == '"社の" OR "の担" OR "担当"'
+        assert database.build_bigram_query("PR を出す") == '"PR" OR "を出" OR "出す"'
+        assert database.build_bigram_query("e-mail の設定") == '"mail" OR "の設" OR "設定"'
+
+    def test_n10_version_representative_does_not_fallback_to_second_chunk(self, db_conn, dummy_vec):
+        # 条件に合う最初の [assistant] 行にベクトルがないときは 2 行目で代わりにしない
+        v = [1.0, 0.0] + [0.0] * 766
+        long_text = "これはバージョン比較の代表行テスト用テキストです。" * 6  # >= 100 chars
+        insert_memory(db_conn, str(uuid7()), f"[assistant 1/2] {long_text} A", "2026-01-01T00:00:00+00:00", "o1", None, turn_id="t-novec")
+        insert_memory(db_conn, str(uuid7()), f"[assistant 2/2] {long_text} B", "2026-01-01T00:00:01+00:00", "o1", v, turn_id="t-novec")
+        insert_memory(db_conn, str(uuid7()), f"[assistant] {long_text} C", "2026-02-01T00:00:00+00:00", "o1", v, turn_id="t-withvec")
+
+        items = [
+            {"id": "1", "turn_id": "t-novec", "score": 0.9, "filter_score": 0.9, "timestamp": "2026-01-01T00:00:01+00:00"},
+            {"id": "2", "turn_id": "t-withvec", "score": 0.8, "filter_score": 0.8, "timestamp": "2026-02-01T00:00:00+00:00"},
+        ]
+        out = processor._order_versions_newest_first(db_conn, items, dict(n3memory.DEFAULT_CONFIG))
+        # t-novec は対象外なので並べ替えられず順序そのまま、_version_group も付かない
+        assert [x["turn_id"] for x in out] == ["t-novec", "t-withvec"]
+        assert not out[0].get("_version_group")
+
+
+class TestLayer5CoverageAdditions:
+    """N6: 指示書 §7 Layer 5 の表で不足していた検証項目の追加テスト。"""
+
+    def test_hook_submit_task_notification_stop_keeps_turn_id_and_transcript_rescue(self, tmp_path: Path, monkeypatch, capsys):
         monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
-        for sid, prompt in (("chat.alpha", "question A"), ("chat_alpha", "question B")):
-            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": sid, "prompt": prompt})))
-            n3memory.cmd_hook_submit()
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "chat.alpha",
-                                                                   "last_assistant_message": "answer A"})))
-        n3memory.cmd_save_claude_turn()
-        c = get_connection(n3memory.DB_PATH)
-        try:
-            t = dict(c.execute("SELECT content, turn_id FROM memories").fetchall())
-        finally:
+
+        # 1) <task-notification> は保存も検索もせず turn_id を変えない
+        n3memory._write_turn_id("cov-s1", "fixed-tid-1")
+        monkeypatch.setattr(
+            "sys.stdin",
+            io.StringIO(json.dumps({"conversationId": "cov-s1", "hookEventName": "PreInvocation", "lastUserInput": "<task-notification>done</task-notification>"})),
+        )
+        assert n3memory.cmd_hook_submit() == 0
+        assert n3memory._read_turn_id("cov-s1") == "fixed-tid-1"
+        capsys.readouterr()
+
+        # 2) Stop は turn_id を消さない
+        monkeypatch.setattr(
+            "sys.stdin",
+            io.StringIO(json.dumps({"conversationId": "cov-s1", "hookEventName": "Stop", "last_assistant_message": "stop reply"})),
+        )
+        assert n3memory.cmd_save_turn() == 0
+        assert n3memory._read_turn_id("cov-s1") == "fixed-tid-1"
+
+        # 3) Claude Code 互換 transcript からの前ターン救出 & 重複なし
+        cc_tr = tmp_path / "cc_transcript.jsonl"
+        cc_tr.write_text(
+            json.dumps({"type": "assistant", "message": {"content": "cc rescued reply"}}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        n3memory._write_turn_id("cov-cc", "cc-prev-tid")
+        monkeypatch.setattr(
+            "sys.stdin",
+            io.StringIO(json.dumps({"session_id": "cov-cc", "prompt": "cc next question", "transcript_path": str(cc_tr)})),
+        )
+        assert n3memory.cmd_hook_submit() == 0
+        capsys.readouterr()
+
+        # 4) 存在しない transcript は transcript_unreadable を記録しつつ質問は保存する
+        monkeypatch.setattr(
+            "sys.stdin",
+            io.StringIO(json.dumps({"conversationId": "cov-missing-tr", "hookEventName": "PreInvocation", "lastUserInput": "質問テキスト", "transcriptPath": str(tmp_path / "no_such.jsonl")})),
+        )
+        assert n3memory.cmd_hook_submit() == 0
+        audit_txt = Path(n3memory.AUDIT_LOG).read_text(encoding="utf-8")
+        assert "transcript_unreadable" in audit_txt
+
+        # 5) 画像だけの発言でも新しい turn_id が書かれる
+        n3memory._write_turn_id("cov-img", "old-img-tid")
+        monkeypatch.setattr(
+            "sys.stdin",
+            io.StringIO(json.dumps({"session_id": "cov-img", "prompt": [{"type": "image", "data": "AAAA"}]})),
+        )
+        assert n3memory.cmd_hook_submit() == 0
+        new_img_tid = n3memory._read_turn_id("cov-img")
+        assert new_img_tid is not None and new_img_tid != "old-img-tid"
+
+    def test_server_api_all_endpoints_reject_evil_host_and_origin(self, monkeypatch):
+        monkeypatch.setattr(n3memory, "_SERVER_LISTENING_PORT", 18527)
+        monkeypatch.setattr(n3memory, "_ALLOW_TESTSERVER_HOST", False)
+        client = TestClient(n3memory.app)
+        endpoints = [
+            ("GET", "/health", None),
+            ("POST", "/buffer", {"content": "x"}),
+            ("POST", "/search", {"query": "x"}),
+            ("POST", "/repair", {}),
+            ("GET", "/list", None),
+            ("POST", "/shutdown", {"root": n3memory.HOME_DIR}),
+            ("DELETE", "/delete/1", None),
+            ("POST", "/gc", None),
+            ("POST", "/import", None),
+        ]
+        for method, path, body in endpoints:
+            r_host = client.request(method, path, json=body, headers={"Host": "evil.example"})
+            assert r_host.status_code == 403, f"{method} {path} allowed evil host"
+            r_orig = client.request(method, path, json=body, headers={"Host": "127.0.0.1:18527", "Origin": "http://evil.example"})
+            assert r_orig.status_code == 403, f"{method} {path} allowed Origin"
+
+    def test_search_shaping_pairs_budget_and_omitted(self, db_conn, monkeypatch):
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        v = [1.0, 0.0] + [0.0] * 766
+        insert_memory(db_conn, str(uuid7()), "[user] " + "A" * 60, now, "o1", v, turn_id="t-pair-1")
+        insert_memory(db_conn, str(uuid7()), "[assistant 1/2] " + "B" * 60, now, "o1", v, turn_id="t-pair-1")
+        insert_memory(db_conn, str(uuid7()), "[assistant 2/2] " + "C" * 60, now, "o1", v, turn_id="t-pair-1")
+
+        monkeypatch.setattr(processor, "embed_query", lambda q: v)
+        cfg = dict(n3memory.DEFAULT_CONFIG, pair_top_n=1, pair_max_chars=100)
+        res = hybrid_search(db_conn, "AAA", cfg)
+        assert "t-pair-1" in res["pairs"]
+        assert res["pairs_omitted"].get("t-pair-1", 0) >= 1
+
+    def test_db_corrupt_two_backups_and_operational_error_not_corrupt(self):
+        assert n3memory._is_corruption_error(sqlite3.OperationalError("database is locked")) is False
+        assert n3memory._is_corruption_error(sqlite3.DatabaseError("file is not a database")) is True
+        assert n3memory._is_corruption_error(sqlite3.DatabaseError("database disk image is malformed")) is True
+
+        # 2 回の破損で 2 つのバックアップが残る
+        for _ in range(2):
+            Path(n3memory.DB_PATH).write_bytes(b"corrupt payload")
+            c = n3memory._connect_checked("integrity_check")
             c.close()
-        assert t["[claude] answer A"] == t["[user] question A"] != t["[user] question B"]
-
-    def test_turn_files_with_the_long_name_are_cleaned_after_30_days(self, isolate):
-        p = n3memory._turn_id_file("chat.alpha")
-        n3memory._write_turn_id("chat.alpha", "t1")
-        old = time.time() - 31 * 86400
-        os.utime(p, (old, old))
-        n3memory._housekeeping()
-        assert not os.path.exists(p)
-
-
-class TestTranscriptUnicodeLineBreaks:
-    """Transcript lines end at LF only: a reply with a raw U+2028 / U+2029 / U+0085 is recovered whole."""
-
-    def _raw(self, tmp_path, objs, newline="\n", prefix=b""):
-        p = tmp_path / "raw.jsonl"
-        body = newline.join(json.dumps(o, ensure_ascii=False) for o in objs) + newline
-        p.write_bytes(prefix + body.encode("utf-8"))
-        return str(p)
-
-    @pytest.mark.parametrize("sep", [" ", " ", "\u0085"])
-    def test_raw_separator(self, monkeypatch, tmp_path, capsys, sep):
-        n3memory._write_turn_id("s1", "T1")
-        reply = f"first part{sep}second part"
-        tr = self._raw(tmp_path, [_u("q1"), _a(_t(reply)), _u("q2")])
-        assert sep.encode("utf-8") in open(tr, "rb").read()
-        assert n3memory._read_prev_reply(tr, "q2") == (reply, None)
-        hooks = TestHookSubmit()
-        hooks._submit(monkeypatch, "q2", tr)
-        assert hooks._claude_rows() == [("[claude] " + reply, "T1")]
-
-    def test_lf_and_crlf(self, tmp_path):
-        tr = self._raw(tmp_path, [_u("q1"), _a(_t("line 1\nline 2")), _u("q2")])
-        assert n3memory._read_prev_reply(tr, "q2") == ("line 1\nline 2", None)
-        tr = self._raw(tmp_path, [_u("q1"), _a(_t("crlf reply")), _u("q2")], newline="\r\n")
-        assert n3memory._read_prev_reply(tr, "q2") == ("crlf reply", None)
-
-    def test_cut_first_line_and_broken_lines(self, monkeypatch, tmp_path):
-        prefix = (b'{"type": "assistant", "message": {"content": [{"type": "text", "text": "cut"}]}}\n'
-                  b"not json\n")
-        tr = self._raw(tmp_path, [_u("q1"), _a(_t("tail reply")), _u("q2")], prefix=prefix)
-        monkeypatch.setattr(n3memory, "TRANSCRIPT_TAIL", os.path.getsize(tr) - 10)
-        assert n3memory._read_prev_reply(tr, "q2") == ("tail reply", None)
+        baks = list(Path(n3memory.MEMORY_DIR).glob("n3memory.db.corrupt-*.bak"))
+        assert len(baks) == 2

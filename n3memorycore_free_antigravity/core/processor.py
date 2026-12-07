@@ -1,908 +1,1096 @@
-"""Processing layer: embeddings, ranking, chunking, purify and rendering of the recalled context."""
+"""埋め込み生成・ランキング計算・テキスト浄化・チャンク分割・描画。"""
+
+from __future__ import annotations
+
+import datetime
 import math
 import re
 import sys
+import threading
 import time
-from collections import Counter
-from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .database import (
+    check_exact_duplicate,
+    count_memories,
+    delete_memory,
+    deserialize_vector,
+    extract_bigram_tokens,
+    find_unindexed_memories,
+    fts_index_text,
+    get_all_memories,
     get_connection,
+    get_memories_by_turn_id,
+    get_vector,
     init_db,
     insert_memory,
-    search_vector,
     search_fts,
     search_fts_bigram,
-    get_all_memories,
-    delete_memory,
-    count_memories,
-    check_exact_duplicate,
-    find_unindexed_memories,
-    serialize_vector,        # used by /repair
-    get_memories_by_turn_id, # used by Q-A pairing
-    strip_fts_punctuation,   # used by the /repair FTS migration
-    get_vector,
-    fts_terms,
-    bigram_terms,
-    bigram_text,
-    fts_index_text,
+    search_vector,
+    serialize_vector,
+    strip_fts_punctuation,
 )
 
 DEFAULT_EMBED_MODEL = "intfloat/multilingual-e5-base"
-MODEL_RETRY_SECONDS = 60
+MODEL_RETRY_SECONDS = 60.0
+NO_RESULTS = "_No relevant memories found._"
 
-W_COS = 0.7
-W_KEYWORD = 0.3
-B_SESSION_MATCH = 1.0
-B_SESSION_MISMATCH = 0.6
-WEAK_MIN_FILTER_SCORE = 1e-6
+_model_lock = threading.Lock()
+_configured_model_name: str = DEFAULT_EMBED_MODEL
+_loaded_model: Any = None
+_loaded_model_name: Optional[str] = None
+_last_load_failure_ts: Optional[float] = None
+_last_load_error: Optional[Exception] = None
 
-# ---------------------------------------------------------------------------
-# Embedding model
-# ---------------------------------------------------------------------------
+# サロゲート処理用
+_SURROGATE_PAIR_RE = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
-_model = None
-_model_name = None
-_configured_model = DEFAULT_EMBED_MODEL
-_model_failed_at = None
-_model_failed_name = None
-_model_last_error = None
+# フェンス検出用（§5.4）
+_OPEN_FENCE_RE = re.compile(r"^ {0,3}(`{3,})[^`]*$")
+_CLOSE_FENCE_RE = re.compile(r"^[ \t]*(`{3,})[ \t]*$")
 
-
-def set_embed_model(name):
-    """Set the model named by config.json (embed_model). There is no environment override."""
-    global _configured_model
-    _configured_model = name or DEFAULT_EMBED_MODEL
+# 文分割（§5.1）
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？])|(?<=[.!?])\s+")
 
 
-def _load_model(name):
+def set_embed_model(name: str) -> None:
+    """config.json の embed_model を設定する。"""
+    global _configured_model_name, _loaded_model, _loaded_model_name, _last_load_failure_ts, _last_load_error
+    with _model_lock:
+        if name and name != _configured_model_name:
+            _configured_model_name = name
+            if _loaded_model_name != name:
+                _loaded_model = None
+                _loaded_model_name = None
+            _last_load_failure_ts = None
+            _last_load_error = None
+
+
+def _load_model(name: str) -> Any:
+    """SentenceTransformer をロードする。失敗時はオフラインのローカルスナップショットを試す。"""
     from sentence_transformers import SentenceTransformer
+
     try:
         return SentenceTransformer(name)
-    except Exception as load_error:  # noqa: BLE001
-        # Hub metadata requests can fail even when the complete model is cached: look for the same
-        # model's local snapshot without any network access and load from that path.
+    except Exception as orig_exc:
         try:
             from huggingface_hub import snapshot_download
-            cached_path = snapshot_download(name, local_files_only=True)
-        except Exception:  # noqa: BLE001
-            raise load_error from None
-        return SentenceTransformer(cached_path)
+
+            snap_path = snapshot_download(name, local_files_only=True)
+            if snap_path:
+                return SentenceTransformer(snap_path)
+        except Exception:
+            pass
+        raise orig_exc
 
 
-def get_model(name=None):
-    """Load the embedding model once. After a failure, raise at once for MODEL_RETRY_SECONDS."""
-    global _model, _model_name, _model_failed_at, _model_failed_name, _model_last_error
-    name = name or _configured_model
-    if _model is not None and _model_name == name:
-        return _model
-    if (_model_failed_at is not None and _model_failed_name == name
-            and time.monotonic() - _model_failed_at < MODEL_RETRY_SECONDS):
-        raise RuntimeError(f"embedding model unavailable (retry later): {_model_last_error}")
-    try:
-        model = _load_model(name)
-    except Exception as e:  # noqa: BLE001
-        _model_failed_at = time.monotonic()
-        _model_failed_name = name
-        _model_last_error = f"{type(e).__name__}: {e}"
-        print(f"N3MC: the embedding model {name} could not be loaded ({_model_last_error})", file=sys.stderr)
-        raise
-    _model, _model_name = model, name
-    _model_failed_at = None
-    return model
+def get_model(name: Optional[str] = None) -> Any:
+    """埋め込みモデルを取得する。失敗後は MODEL_RETRY_SECONDS 秒間再試行しない。"""
+    global _loaded_model, _loaded_model_name, _last_load_failure_ts, _last_load_error
+    target = name or _configured_model_name
+    with _model_lock:
+        if _loaded_model is not None and _loaded_model_name == target:
+            return _loaded_model
+        now = time.monotonic()
+        if (
+            _last_load_failure_ts is not None
+            and _last_load_error is not None
+            and (now - _last_load_failure_ts) < MODEL_RETRY_SECONDS
+        ):
+            raise _last_load_error
+        try:
+            model = _load_model(target)
+        except Exception as exc:
+            _last_load_failure_ts = time.monotonic()
+            _last_load_error = exc
+            print(f"N3MC: failed to load embedding model '{target}': {exc}", file=sys.stderr)
+            raise
+        _loaded_model = model
+        _loaded_model_name = target
+        _last_load_failure_ts = None
+        _last_load_error = None
+        return model
 
 
-def _encode(text, name=None):
-    vec = get_model(name).encode(text, normalize_embeddings=True)
+def embed_passage(text: str, model_name: Optional[str] = None) -> List[float]:
+    """保存用テキストに 'passage: ' を付けて L2 正規化済みベクトルを生成する。"""
+    model = get_model(model_name)
+    vec = model.encode("passage: " + (text or ""), normalize_embeddings=True)
     return [float(x) for x in vec]
 
 
-def embed_passage(content, name=None):
-    return _encode("passage: " + content, name)
+def embed_query(text: str, model_name: Optional[str] = None) -> List[float]:
+    """検索クエリに 'query: ' を付けて L2 正規化済みベクトルを生成する。"""
+    model = get_model(model_name)
+    vec = model.encode("query: " + (text or ""), normalize_embeddings=True)
+    return [float(x) for x in vec]
 
 
-def embed_query(keyword, name=None):
-    return _encode("query: " + keyword, name)
+# --- サロゲート除去・テキスト浄化・チャンク分割 ---
 
-
-# ---------------------------------------------------------------------------
-# Ranking math
-# ---------------------------------------------------------------------------
-
-def cosine_sim_from_l2(l2_distance) -> float:
-    return max(0.0, 1.0 - (l2_distance ** 2) / 2.0)
-
-
-def _parse_ts(ts):
-    try:
-        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
-def compute_time_decay(timestamp, half_life_days=90, now=None) -> float:
-    dt = _parse_ts(timestamp)
-    if dt is None:
-        return 1.0
-    now = now or datetime.now(timezone.utc)
-    days = max(0.0, (now - dt).total_seconds() / 86400.0)
-    return 2.0 ** (-days / float(half_life_days))
-
-
-def keyword_relevance(bm25_score, max_abs, threshold=0.1, small_db=False) -> float:
-    """Normalize a raw FTS5 bm25() value (negative = better) into [0, 1]."""
-    raw = -float(bm25_score)
-    if small_db:
-        if max_abs <= 0:
-            return 0.0
-        return max(0.0, min(1.0, raw / max_abs))
-    if abs(bm25_score) < threshold:
-        return 0.0
-    return max(0.0, min(1.0, raw / max(1.0, max_abs)))
-
-
-def b_session(record_session, current_session) -> float:
-    if current_session is not None and record_session == current_session:
-        return B_SESSION_MATCH
-    return B_SESSION_MISMATCH
-
-
-def combined_score(cos_sim, kw, decay, bias):
-    filter_score = cos_sim * W_COS + kw * W_KEYWORD
-    return filter_score * decay * bias, filter_score
-
-
-# ---------------------------------------------------------------------------
-# Text: surrogates, purify, chunking
-# ---------------------------------------------------------------------------
 
 def _sanitize_str(s: str) -> str:
-    if not any(0xD800 <= ord(c) <= 0xDFFF for c in s):
+    if not s or not _LONE_SURROGATE_RE.search(s):
         return s
-    out, i, n = [], 0, len(s)
-    while i < n:
-        c = s[i]
-        o = ord(c)
-        if 0xD800 <= o <= 0xDBFF and i + 1 < n and 0xDC00 <= ord(s[i + 1]) <= 0xDFFF:
-            out.append(chr(0x10000 + ((o - 0xD800) << 10) + (ord(s[i + 1]) - 0xDC00)))
-            i += 2
-            continue
-        if 0xD800 <= o <= 0xDFFF:
-            i += 1
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
+
+    # そろったサロゲート対を通常の Unicode 文字に復元してから孤立サロゲートを除く
+    def _combine(m: re.Match[str]) -> str:
+        hi = ord(m.group(0)[0])
+        lo = ord(m.group(0)[1])
+        cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+        return chr(cp)
+
+    combined = _SURROGATE_PAIR_RE.sub(_combine, s)
+    return _LONE_SURROGATE_RE.sub("", combined)
 
 
-def sanitize_surrogates(obj):
-    """Remove lone surrogates from strings, recursively through dicts and lists."""
+def sanitize_surrogates(obj: Any) -> Any:
+    """文字列・dict・list から再帰的に孤立サロゲートを取り除く。"""
     if obj is None:
         return None
     if isinstance(obj, str):
         return _sanitize_str(obj)
-    if isinstance(obj, dict):
-        return {sanitize_surrogates(k): sanitize_surrogates(v) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [sanitize_surrogates(v) for v in obj]
+        return [sanitize_surrogates(item) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            (sanitize_surrogates(k) if isinstance(k, str) else k): sanitize_surrogates(v)
+            for k, v in obj.items()
+        }
     return obj
 
 
-# Fences are whole lines. Opening: up to 3 spaces, 3+ backticks, an optional info string without
-# backticks. Closing: only backticks, at least as many as the opening (spaces around allowed).
-_FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,})[^`]*")
-_FENCE_CLOSE_RE = re.compile(r"[ \t]*(`{3,})[ \t\r]*")
-_CODE_OMITTED = "[code omitted]"
+def _split_crlf_lines_keepends(s: str) -> List[str]:
+    """CRLF / LF / CR のみで行分割し（U+2028 等の Unicode 改行は分割しない）、行末文字を保持する。"""
+    if not s:
+        return []
+    parts = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)", s)
+    consumed = sum(len(p) for p in parts)
+    if consumed < len(s):
+        parts.append(s[consumed:])
+    return parts
 
 
-def _replace_code_blocks(text):
-    """Replace each closed fenced block (opening line .. first closing line) with [code omitted].
-    A ``` in the middle of a line, or a shorter ``` line inside code, is not a fence; an opening
-    line that is never closed is left as it is and the search goes on from the next line."""
-    lines = text.split("\n")
+def purify_text(text: str) -> str:
+    """孤立サロゲートを除き、閉じた複数行バッククォートコードブロックを [code omitted] に置換する。"""
+    if not text:
+        return ""
+    clean = _sanitize_str(text)
+    lines = _split_crlf_lines_keepends(clean)
+    out: List[str] = []
+    i = 0
     n = len(lines)
-    close_width = [0] * n
-    for k, line in enumerate(lines):
-        m = _FENCE_CLOSE_RE.fullmatch(line)
-        if m:
-            close_width[k] = len(m.group(1))
-    widest_after = [0] * (n + 1)  # widest closing fence at line k or later
-    for k in range(n - 1, -1, -1):
-        widest_after[k] = max(close_width[k], widest_after[k + 1])
-    out = []
-    i = 0
     while i < n:
-        m = _FENCE_OPEN_RE.fullmatch(lines[i])
-        if m:
-            width = len(m.group(1))
-            if widest_after[i + 1] >= width:
-                j = i + 1
-                while close_width[j] < width:
-                    j += 1
-                out.append(_CODE_OMITTED)
-                i = j + 1
+        line = lines[i]
+        line_no_eol = line.rstrip("\r\n")
+        m_open = _OPEN_FENCE_RE.match(line_no_eol)
+        if m_open:
+            fence_len = len(m_open.group(1))
+            # 閉じフェンスを探す
+            close_idx = -1
+            for j in range(i + 1, n):
+                cand = lines[j].rstrip("\r\n")
+                m_close = _CLOSE_FENCE_RE.match(cand)
+                if m_close and len(m_close.group(1)) >= fence_len:
+                    close_idx = j
+                    break
+            if close_idx != -1:
+                # 閉じ行の末尾の改行を残す
+                close_line = lines[close_idx]
+                eol = close_line[len(close_line.rstrip("\r\n")) :]
+                out.append("[code omitted]" + eol)
+                i = close_idx + 1
                 continue
-        out.append(lines[i])
+        out.append(line)
         i += 1
-    return "\n".join(out)
+    return "".join(out)
 
 
-def purify_text(text) -> str:
-    if not text:
-        return "" if text is None else sanitize_surrogates(text)
-    return _replace_code_blocks(sanitize_surrogates(text))
-
-
-_SENTENCE_RE = re.compile(r'(?<=[.!?])\s+|(?<=[。！？])')
-
-
-def _split_sentences(paragraph):
-    return [s.strip() for s in _SENTENCE_RE.split(paragraph) if s and s.strip()]
-
-
-def _hard_windows(text, max_chars, overlap):
+def _hard_window(text: str, max_chars: int, overlap: int) -> List[str]:
     if len(text) <= max_chars:
         return [text]
-    step = max(1, max_chars - overlap)
-    out = []
-    i = 0
-    while i < len(text):
-        out.append(text[i:i + max_chars])
-        if i + max_chars >= len(text):
+    step = max(1, max_chars - max(0, min(overlap, max_chars - 1)))
+    chunks: List[str] = []
+    start = 0
+    n = len(text)
+    while start < n:
+        end = min(n, start + max_chars)
+        chunks.append(text[start:end])
+        if end >= n:
             break
-        i += step
-    return out
-
-
-def chunk_text(text, max_chars=400, overlap=40) -> list:
-    """Split text into overlapping chunks: paragraph -> sentence -> hard window.
-    No chunk is longer than max_chars; every character of the text is kept in order."""
-    if text is None:
-        return []
-    text = text.strip()
-    if not text:
-        return []
-    if len(text) <= max_chars:
-        return [text]
-    # pieces: (separator before the piece, piece, is_window)
-    pieces = []
-    paragraphs = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()]
-    for pi, para in enumerate(paragraphs):
-        psep = "\n\n" if pi > 0 else ""
-        if len(para) <= max_chars:
-            pieces.append((psep, para, False))
-            continue
-        for si, sent in enumerate(_split_sentences(para)):
-            ssep = psep if si == 0 else " "
-            if len(sent) <= max_chars:
-                pieces.append((ssep, sent, False))
-            else:
-                for wi, win in enumerate(_hard_windows(sent, max_chars, overlap)):
-                    pieces.append((ssep if wi == 0 else "", win, True))
-    chunks, cur = [], ""
-    for sep, piece, is_window in pieces:
-        if not cur:
-            cur = piece
-            continue
-        if not is_window and len(cur) + len(sep) + len(piece) <= max_chars:
-            cur = cur + sep + piece
-            continue
-        chunks.append(cur)
-        if is_window:
-            cur = piece  # hard windows already overlap each other
-            continue
-        sep2 = sep if sep else " "
-        room = max_chars - len(piece) - len(sep2)
-        tail_len = min(overlap, room, len(cur))
-        if tail_len > 0:
-            cur = cur[-tail_len:] + sep2 + piece
-        else:
-            cur = piece
-    if cur:
-        chunks.append(cur)
+        start += step
     return chunks
 
 
-def add_chunk_prefixes(chunks, role) -> list:
-    if len(chunks) == 1:
-        return [f"[{role}] {chunks[0]}"]
+def _pack_units(units: List[str], sep: str, max_chars: int, overlap: int) -> List[str]:
+    """単位リストを max_chars 以下に収まるようパックし、チャンク境界に overlap を付ける。"""
+    chunks: List[str] = []
+    current = ""
+    for unit in units:
+        if not unit:
+            continue
+        if len(unit) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            # 長すぎる単位はハード窓へ
+            sub_chunks = _hard_window(unit, max_chars, overlap)
+            chunks.extend(sub_chunks)
+            continue
+        if not current:
+            current = unit
+            continue
+        candidate = current + sep + unit
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            chunks.append(current)
+            # 前のチャンクの末尾から overlap を取るが、max_chars を超えないように縮める
+            if overlap > 0 and len(unit) < max_chars:
+                avail = max_chars - len(unit) - len(sep)
+                if avail > 0:
+                    tail = current[-min(overlap, avail) :]
+                    current = tail + sep + unit
+                else:
+                    current = unit
+            else:
+                current = unit
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def chunk_text(text: str, max_chars: int = 400, overlap: int = 40) -> List[str]:
+    """長文を段落 → 文 → ハード窓の優先順位で max_chars 以下のチャンクに分割する。"""
+    if not text or not text.strip():
+        return []
+    if max_chars <= 0:
+        return [text]
+    if len(text) <= max_chars:
+        return [text]
+
+    # 段落に分割（空行）
+    paragraphs = [p.strip() for p in re.split(r"\r?\n\s*\r?\n", text) if p.strip()]
+    if len(paragraphs) > 1:
+        # 長い段落は文分割してから扱う
+        expanded: List[Tuple[str, str]] = []  # (text, sep_to_next)
+        # まず段落単位で収まるものはそのまま、超える段落は文で分割
+        all_chunks: List[str] = []
+        pending_paras: List[str] = []
+        for p in paragraphs:
+            if len(p) <= max_chars:
+                pending_paras.append(p)
+            else:
+                if pending_paras:
+                    all_chunks.extend(_pack_units(pending_paras, "\n\n", max_chars, overlap))
+                    pending_paras = []
+                # 段落内を文分割
+                sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(p) if s.strip()]
+                if len(sents) > 1:
+                    all_chunks.extend(_pack_units(sents, " ", max_chars, overlap))
+                else:
+                    all_chunks.extend(_hard_window(p, max_chars, overlap))
+        if pending_paras:
+            all_chunks.extend(_pack_units(pending_paras, "\n\n", max_chars, overlap))
+        # 最終安全チェック: どのチャンクも max_chars 以下
+        final_chunks: List[str] = []
+        for c in all_chunks:
+            if len(c) <= max_chars:
+                final_chunks.append(c)
+            else:
+                final_chunks.extend(_hard_window(c, max_chars, overlap))
+        return final_chunks
+
+    # 単一段落: 文で分割
+    single = paragraphs[0] if paragraphs else text
+    sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(single) if s.strip()]
+    if len(sents) > 1:
+        return _pack_units(sents, " ", max_chars, overlap)
+    return _hard_window(single, max_chars, overlap)
+
+
+def add_chunk_prefixes(chunks: List[str], role: str) -> List[str]:
+    """単一チャンクなら '[role] '、複数なら '[role i/N] ' を付与する。"""
     n = len(chunks)
-    return [f"[{role} {i}/{n}] {c}" for i, c in enumerate(chunks, 1)]
+    if n == 0:
+        return []
+    if n == 1:
+        return [f"[{role}] {chunks[0]}"]
+    return [f"[{role} {i}/{n}] {c}" for i, c in enumerate(chunks, start=1)]
 
 
-# ---------------------------------------------------------------------------
-# Hybrid search
-# ---------------------------------------------------------------------------
-
-_DEFAULTS = {
-    "half_life_days": 90, "bm25_min_threshold": 0.1, "search_result_limit": 20, "min_score": 0.2,
-    "vector_min_cos": 0.82, "relative_min_score_ratio": 0.6, "min_results": 3, "pair_top_n": 3,
-    "pair_max_chars": 3000, "version_order_enabled": True, "version_sim_threshold": 0.98,
-    "version_min_chars": 100, "reply_sim_rerank_enabled": False, "reply_sim_alpha": 0.3,
-    "reply_sim_floor": 0.80, "reply_sim_span": 0.15, "weak_related_bonus": 0.025,
-    # Search improvements (CPU only, not in the specification). The specification's behaviour comes
-    # back with n3memory.SPEC_SEARCH_SETTINGS (vector_min_cos 0.85, fts_stopwords false, 0 for the rest).
-    "fts_stopwords": True, "kw_only_min_terms": 3, "top_matches_max": 5, "top_matches_session_max": 2,
-    "cross_lang_min_cos": 0.80, "semantic_rescue_min_cos": 0.80, "semantic_rescue_margin": 0.02,
-    # No chunk twice (§5 render)
-    "pair_dedupe_enabled": True,
-}
-
-def _cfg(cfg, key):
-    if cfg and key in cfg:
-        return cfg[key]
-    return _DEFAULTS[key]
+# --- スコアリング数学 ---
 
 
-def _dot(a, b):
-    return sum(x * y for x, y in zip(a, b))
+def cosine_sim_from_l2(l2_distance: float) -> float:
+    """L2 正規化済みベクトルの L2 距離からコサイン類似度を算出する。"""
+    return max(0.0, 1.0 - (float(l2_distance) ** 2) / 2.0)
 
 
-def _cos(a, b):
-    na = math.sqrt(_dot(a, a))
-    nb = math.sqrt(_dot(b, b))
-    if na == 0 or nb == 0:
+def compute_time_decay(
+    ts: str,
+    half_life_days: float,
+    now: Optional[datetime.datetime] = None,
+) -> float:
+    """半減期 half_life_days の時間減衰係数を返す。読めない ts では 1.0。"""
+    if not ts or not isinstance(ts, str):
+        return 1.0
+    try:
+        s = ts.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        ref = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=datetime.timezone.utc)
+        days = max(0.0, (ref - dt).total_seconds() / 86400.0)
+        return float(2.0 ** (-days / float(half_life_days)))
+    except Exception:
+        return 1.0
+
+
+def keyword_relevance(
+    bm25: float,
+    max_abs: float,
+    threshold: float,
+    small_db: bool = False,
+) -> float:
+    """FTS5 BM25 スコアを [0.0, 1.0] に正規化する。"""
+    abs_val = -float(bm25)
+    if abs_val <= 0.0:
         return 0.0
-    return _dot(a, b) / (na * nb)
+    if small_db:
+        if max_abs <= 0.0:
+            return 0.0
+        return min(1.0, abs_val / float(max_abs))
+    if abs_val < float(threshold):
+        return 0.0
+    denom = max(1.0, float(max_abs))
+    return min(1.0, abs_val / denom)
 
 
-def _query_term_count(terms):
-    """How many distinct question terms there are (trigram and bigram terms, case ignored)."""
-    tri, bi = terms
-    return len({t.lower() for t in tri} | {t.lower() for t in bi})
+def b_session(record_session: Optional[str], current_session: Optional[str]) -> float:
+    """セッション一致なら 1.0、不一致または NULL なら 0.6。"""
+    if current_session is not None and record_session == current_session:
+        return 1.0
+    return 0.6
 
 
-def _matched_terms(content, terms):
-    """How many distinct question terms (trigram terms, bigram terms) occur in the record. The words
-    N3MC writes (the role prefix, `[code omitted]`) are left out, as in the FTS index."""
-    tri, bi = terms
-    text = fts_index_text(content)
-    low = strip_fts_punctuation(text).lower()
-    toks = set(bigram_text(text).lower().split())
-    hit = {t.lower() for t in tri if t.lower() in low}
-    hit |= {t.lower() for t in bi if t.lower() in toks}
-    return len(hit)
+def combined_score(
+    cos_sim: float,
+    keyword_rel: float,
+    time_decay_val: float,
+    b_session_val: float,
+) -> Tuple[float, float]:
+    """(score, filter_score) を返す。"""
+    filter_score = float(cos_sim) * 0.7 + float(keyword_rel) * 0.3
+    score = filter_score * float(time_decay_val) * float(b_session_val)
+    return (score, filter_score)
 
 
-_CJK_LETTER_RE = re.compile(r'[぀-ヿ㐀-鿿가-힯]')
-_ROLE_PREFIX_RE = re.compile(r'^\[(?:user|claude|assistant)(?: \d+/\d+)?\] ')
+# --- 検索結果の整形ヘルパー ---
 
 
-def _is_cjk_text(text):
-    """True when CJK characters are a fifth or more of the letters (role prefix left out)."""
-    body = _ROLE_PREFIX_RE.sub('', text or '')
-    letters = [ch for ch in body if ch.isalpha()]
-    if not letters:
-        return False
-    return sum(1 for ch in letters if _CJK_LETTER_RE.match(ch)) * 5 >= len(letters)
+def _dot(a: Sequence[float], b: Sequence[float]) -> float:
+    return float(sum(x * y for x, y in zip(a, b)))
 
 
-def _order_key(r):
-    return (r["score"], r.get("timestamp") or "", r.get("id") or "")
+def _cos_vecs(a: Sequence[float], b: Sequence[float]) -> float:
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return max(0.0, _dot(a, b) / (na * nb))
 
 
-def _first_row_key(conn, turn_id, cache):
-    if turn_id not in cache:
-        row = conn.execute("SELECT timestamp, id FROM memories WHERE turn_id = ? ORDER BY rowid LIMIT 1",
-                           (turn_id,)).fetchone()
-        cache[turn_id] = (row[0], row[1]) if row else ("", "")
-    return cache[turn_id]
+def _is_assistant_content(content: str) -> bool:
+    return content.startswith("[assistant") or content.startswith("[claude")
 
 
-def _representative_vector(conn, turn_id, min_chars):
-    rows = conn.execute("SELECT rowid, content FROM memories WHERE turn_id = ? ORDER BY rowid",
-                        (turn_id,)).fetchall()
-    for rowid, content in rows:
-        if (content.startswith("[claude") or content.startswith("[assistant")) and len(content) >= min_chars:
-            return get_vector(conn, rowid)  # the first such row; None when it has no vector
-    return None
+def _reply_sim_rerank(
+    conn: Any,
+    items: List[Dict[str, Any]],
+    query_vec: Optional[Sequence[float]],
+    cfg: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """手順 2b: 返答との類似度でスコアを再計算して並べ直す。"""
+    if not items or query_vec is None:
+        return items
+    turn_ids = sorted({it["turn_id"] for it in items if it.get("turn_id")})
+    if not turn_ids:
+        return items
+    alpha = float(cfg.get("reply_sim_alpha", 0.3))
+    floor = float(cfg.get("reply_sim_floor", 0.80))
+    span = float(cfg.get("reply_sim_span", 0.15))
+    if span <= 0.0:
+        return items
+    try:
+        placeholders = ",".join("?" for _ in turn_ids)
+        rows = conn.execute(
+            f"""
+            SELECT m.turn_id, m.content, mv.embedding
+            FROM memories AS m
+            JOIN memories_vec AS mv ON mv.rowid = m.rowid
+            WHERE m.turn_id IN ({placeholders})
+            """,
+            turn_ids,
+        ).fetchall()
+    except Exception:
+        return items
+
+    vecs_by_turn: Dict[str, List[List[float]]] = {}
+    for r in rows:
+        if _is_assistant_content(r["content"]) and r["embedding"] is not None:
+            vecs_by_turn.setdefault(r["turn_id"], []).append(deserialize_vector(r["embedding"]))
+
+    if not vecs_by_turn:
+        return items
+
+    reply_cos_by_turn: Dict[str, float] = {}
+    for tid, vecs in vecs_by_turn.items():
+        dim = len(vecs[0])
+        avg = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
+        reply_cos_by_turn[tid] = _cos_vecs(avg, query_vec)
+
+    top_score = max(it["score"] for it in items)
+    if top_score <= 0.0:
+        return items
+
+    new_items = []
+    for it in items:
+        copy_it = dict(it)
+        tid = copy_it.get("turn_id")
+        if tid and tid in reply_cos_by_turn:
+            rcos = reply_cos_by_turn[tid]
+            reply_term = max(0.0, (rcos - floor) / span)
+            copy_it["score"] = (1.0 - alpha) * (copy_it["score"] / top_score) + alpha * reply_term
+        else:
+            copy_it["score"] = (1.0 - alpha) * (copy_it["score"] / top_score)
+        new_items.append(copy_it)
+
+    new_items.sort(key=lambda x: (x["score"], x["timestamp"], x["id"]), reverse=True)
+    return new_items
 
 
-def _order_versions_newest_first(conn, results, cfg):
-    """Group turns whose representative [claude row vectors are nearly identical and put the newest
-    version at the highest position of the group. Positions keep their score and filter_score."""
-    threshold = _cfg(cfg, "version_sim_threshold")
-    min_chars = _cfg(cfg, "version_min_chars")
-    turns = []
-    for r in results:
-        t = r.get("turn_id")
-        if t and t not in turns:
-            turns.append(t)
-    reps = {}
-    for t in turns:
-        v = _representative_vector(conn, t, min_chars)
-        if v is not None:
-            reps[t] = v
-    keys = list(reps)
-    parent = {t: t for t in keys}
+def _order_versions_newest_first(
+    conn: Any,
+    items: List[Dict[str, Any]],
+    cfg: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """手順 3: 同じ内容の新しい版を上に並べる（記録は消さない）。"""
+    if len(items) < 2:
+        return items
+    threshold = float(cfg.get("version_sim_threshold", 0.98))
+    min_chars = int(cfg.get("version_min_chars", 100))
 
-    def find(x):
+    turn_ids = sorted({it["turn_id"] for it in items if it.get("turn_id")})
+    if len(turn_ids) < 2:
+        return items
+
+    rep_vec: Dict[str, List[float]] = {}
+    turn_first_key: Dict[str, Tuple[str, str]] = {}
+
+    for tid in turn_ids:
+        siblings = get_memories_by_turn_id(conn, tid)
+        if not siblings:
+            continue
+        first = siblings[0]
+        turn_first_key[tid] = (first["timestamp"], first["id"])
+        for sib in siblings:
+            if _is_assistant_content(sib["content"]) and len(sib["content"]) >= min_chars:
+                v = get_vector(conn, sib["rowid"])
+                if v is not None:
+                    rep_vec[tid] = v
+                break
+
+    eligible = sorted(rep_vec.keys())
+    if len(eligible) < 2:
+        return items
+
+    # Union-Find で推移的にグループ化
+    parent = {tid: tid for tid in eligible}
+
+    def _find(x: str) -> str:
         while parent[x] != x:
             parent[x] = parent[parent[x]]
             x = parent[x]
         return x
-    for i in range(len(keys)):
-        for j in range(i + 1, len(keys)):
-            if _cos(reps[keys[i]], reps[keys[j]]) >= threshold:
-                parent[find(keys[i])] = find(keys[j])
-    groups = {}
-    for t in keys:
-        groups.setdefault(find(t), []).append(t)
-    cache = {}
-    out = list(results)
-    for members in groups.values():
-        if len(members) < 2:
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    for i in range(len(eligible)):
+        for j in range(i + 1, len(eligible)):
+            t1, t2 = eligible[i], eligible[j]
+            if _cos_vecs(rep_vec[t1], rep_vec[t2]) >= threshold:
+                _union(t1, t2)
+
+    groups: Dict[str, List[str]] = {}
+    for tid in eligible:
+        groups.setdefault(_find(tid), []).append(tid)
+
+    multi_groups = [g for g in groups.values() if len(g) >= 2]
+    if not multi_groups:
+        return items
+
+    result = [dict(it) for it in items]
+    for grp in multi_groups:
+        grp_set = set(grp)
+        # このグループに属する結果の位置と行を集める
+        positions = [idx for idx, it in enumerate(result) if it.get("turn_id") in grp_set]
+        if len(positions) < 2:
             continue
-        member_set = set(members)
-        positions = [i for i, r in enumerate(out) if r.get("turn_id") in member_set]
-        ordered_turns = sorted(members, key=lambda t: _first_row_key(conn, t, cache), reverse=True)
-        rows_by_turn = {t: [out[i] for i in positions if out[i].get("turn_id") == t] for t in members}
-        new_rows = [row for t in ordered_turns for row in rows_by_turn[t]]
-        slots = [(out[i]["score"], out[i]["filter_score"]) for i in positions]
-        for pos, row, (score, fscore) in zip(positions, new_rows, slots):
-            moved = dict(row)
-            moved["score"] = score
-            moved["filter_score"] = fscore
-            moved["_version_group"] = True
-            out[pos] = moved
-    return out
+        # 位置が持つ score / filter_score を保持
+        slot_scores = [(result[p]["score"], result[p]["filter_score"]) for p in positions]
+        # 往復を新しい順に並べる（同じ往復の行どうしの順は維持）
+        sorted_tids = sorted(grp, key=lambda t: turn_first_key.get(t, ("", "")), reverse=True)
+        reordered_rows: List[Dict[str, Any]] = []
+        for tid in sorted_tids:
+            for p in positions:
+                if result[p].get("turn_id") == tid:
+                    row_copy = dict(result[p])
+                    row_copy["_version_group"] = True
+                    reordered_rows.append(row_copy)
+        for pos, row_obj, (sc, fsc) in zip(positions, reordered_rows, slot_scores):
+            row_obj["score"] = sc
+            row_obj["filter_score"] = fsc
+            result[pos] = row_obj
+
+    return result
 
 
-def rerank_by_reply_similarity(conn, results, query_vec, cfg):
-    """2b: mix the score with how close the turn's [claude reply is to the question (stored vectors only)."""
-    if not results or query_vec is None:
-        return results
-    try:
-        alpha = _cfg(cfg, "reply_sim_alpha")
-        floor = _cfg(cfg, "reply_sim_floor")
-        span = _cfg(cfg, "reply_sim_span")
-        turns = sorted({r["turn_id"] for r in results if r.get("turn_id")})
-        reply_vecs = {}
-        if turns:
-            marks = ",".join("?" * len(turns))
-            rows = conn.execute(
-                f"SELECT m.turn_id, v.embedding FROM memories m JOIN memories_vec v ON v.rowid = m.rowid "
-                f"WHERE m.turn_id IN ({marks}) AND (m.content LIKE '[claude%' OR m.content LIKE '[assistant%')", turns).fetchall()
-            from .database import deserialize_vector
-            acc = {}
-            for t, blob in rows:
-                vec = deserialize_vector(blob)
-                if t not in acc:
-                    acc[t] = [0.0] * len(vec)
-                    reply_vecs[t] = 0
-                acc[t] = [a + b for a, b in zip(acc[t], vec)]
-                reply_vecs[t] += 1
-            reply_vecs = {t: [x / reply_vecs[t] for x in acc[t]] for t in acc}
-        top = max(r["score"] for r in results) or 1.0
-        out = []
-        for r in results:
-            rr = dict(r)
-            comp = 0.0
-            v = reply_vecs.get(r.get("turn_id"))
-            if v is not None:
-                comp = max(0.0, (_cos(v, query_vec) - floor) / span)
-            rr["score"] = (1 - alpha) * r["score"] / top + alpha * comp
-            out.append(rr)
-        out.sort(key=_order_key, reverse=True)
-        return out
-    except Exception:  # noqa: BLE001
-        return results
+def _collapse_identical_content(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """手順 5: content が完全に同じ結果は最初の位置に 1 件残し、メタデータは最新記録から取る。"""
+    if len(items) < 2:
+        return items
+    rank_keys = ("score", "filter_score", "cos_sim", "keyword_relevance", "_version_group")
+    seen_idx: Dict[str, int] = {}
+    newest_by_content: Dict[str, Dict[str, Any]] = {}
+    out: List[Dict[str, Any]] = []
 
+    for it in items:
+        c = it["content"]
+        if c not in seen_idx:
+            seen_idx[c] = len(out)
+            newest_by_content[c] = it
+            out.append(dict(it))
+        else:
+            prev = newest_by_content[c]
+            if (it["timestamp"], it["id"]) > (prev["timestamp"], prev["id"]):
+                newest_by_content[c] = it
 
-_RANK_KEYS = ("score", "filter_score", "cos_sim", "keyword_relevance", "_version_group")
-
-
-def _collapse_identical_content(results):
-    """Keep one row per identical content at the highest position, with the newest record's data."""
-    by_content = {}
-    for r in results:
-        by_content.setdefault(r["content"], []).append(r)
-    out, done = [], set()
-    for r in results:
-        c = r["content"]
-        if c in done:
-            continue
-        done.add(c)
-        group = by_content[c]
-        if len(group) == 1:
-            out.append(r)
-            continue
-        newest = max(group, key=lambda g: (g.get("timestamp") or "", g.get("id") or ""))
-        # The ranking values stay with the position; every other value comes from the newest record, so the
-        # row's id, time, session and agent all name the same record.
+    for c, idx in seen_idx.items():
+        newest = newest_by_content[c]
+        slot = out[idx]
         merged = dict(newest)
-        for k in _RANK_KEYS:
-            if k in r:
-                merged[k] = r[k]
-            else:
-                merged.pop(k, None)
-        out.append(merged)
+        for rk in rank_keys:
+            if rk in slot:
+                merged[rk] = slot[rk]
+            elif rk in merged:
+                del merged[rk]
+        out[idx] = merged
     return out
 
 
-def _cap_per_turn(results, limit, cap=2, session_id=None, session_cap=0):
-    """At most `cap` rows per turn_id and `limit` rows in all, in the order given. With `session_id`
-    and `session_cap` (> 0), the rows of that session take at most `session_cap` places while rows of
-    other sessions can fill them; places still free afterwards go to the further rows of that session."""
-    counts, chosen, held = {}, set(), []
-    in_session = 0
+def _compute_weak_related_bonuses(
+    strong_results: List[Dict[str, Any]],
+    weak_candidates: List[Dict[str, Any]],
+    query: str,
+    weight: float,
+) -> Dict[str, float]:
+    """手順 7: 上位 3 件の別々の 2 往復以上が共有する関連語による加点を計算する。"""
+    if weight <= 0.0 or not strong_results or not weak_candidates:
+        return {}
+    # 先頭 3 行のうち turn_id のある行を turn_id ごとに最初の 1 行だけ取る
+    seed_rows: List[Dict[str, Any]] = []
+    seen_turns: set[str] = set()
+    for r in strong_results[:3]:
+        tid = r.get("turn_id")
+        if tid and tid not in seen_turns:
+            seen_turns.add(tid)
+            seed_rows.append(r)
+    if len(seed_rows) < 2:
+        return {}
 
-    def take(i, r):
-        t = r.get("turn_id")
-        if t is not None:
-            if counts.get(t, 0) >= cap:
-                return
-            counts[t] = counts.get(t, 0) + 1
-        chosen.add(i)
+    query_tokens = {t.lower() for t in extract_bigram_tokens(fts_index_text(query), max_terms=None)}
 
-    for i, r in enumerate(results):
-        if len(chosen) >= limit:
-            break
-        t = r.get("turn_id")
-        if t is not None and counts.get(t, 0) >= cap:
+    def _row_tokens(content: str) -> set[str]:
+        return {t.lower() for t in extract_bigram_tokens(fts_index_text(content), max_terms=None)}
+
+    # 種の往復の 2 つ以上に現れ、質問にない語を関連語とする
+    seed_df: Dict[str, int] = {}
+    for r in seed_rows:
+        for tok in _row_tokens(r["content"]):
+            if tok not in query_tokens:
+                seed_df[tok] = seed_df.get(tok, 0) + 1
+    related_terms = {tok for tok, cnt in seed_df.items() if cnt >= 2}
+    if not related_terms:
+        return {}
+
+    # 強い結果 + 採用できる弱い候補を合わせた N 行で df / IDF を計算
+    all_rows = list(strong_results) + list(weak_candidates)
+    n_total = len(all_rows)
+    if n_total == 0:
+        return {}
+
+    df: Dict[str, int] = {}
+    weak_tok_map: Dict[str, set[str]] = {}
+    for r in all_rows:
+        toks = _row_tokens(r["content"]) & related_terms
+        for t in toks:
+            df[t] = df.get(t, 0) + 1
+        weak_tok_map[r["id"]] = toks
+
+    idf: Dict[str, float] = {}
+    for t, count in df.items():
+        if count <= n_total / 4.0:
+            idf[t] = math.log(1.0 + (n_total - count + 0.5) / (count + 0.5))
+
+    if not idf:
+        return {}
+
+    bonuses: Dict[str, float] = {}
+    for wc in weak_candidates:
+        toks = weak_tok_map.get(wc["id"], set())
+        scores = sorted((idf[t] for t in toks if t in idf), reverse=True)
+        if scores:
+            bonuses[wc["id"]] = weight * sum(scores[:2])
+    return bonuses
+
+
+def hybrid_search(
+    conn: Any,
+    query: str,
+    cfg: Dict[str, Any],
+    session_id: Optional[str] = None,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+) -> Dict[str, Any]:
+    """ハイブリッド検索（ベクトル + FTS5 trigram + FTS5 bigram）を実行する。"""
+    if not query or not query.strip():
+        return {"results": [], "pairs": {}, "pairs_omitted": {}}
+
+    max_q = int(cfg.get("search_query_max_chars", 2000))
+    q_text = query[:max_q]
+
+    limit = int(cfg.get("search_result_limit", 20))
+    half_life = float(cfg.get("half_life_days", 90))
+    bm25_thresh = float(cfg.get("bm25_min_threshold", 0.1))
+    min_score = float(cfg.get("min_score", 0.2))
+    vector_min_cos = float(cfg.get("vector_min_cos", 0.85))
+    rel_ratio = float(cfg.get("relative_min_score_ratio", 0.6))
+    min_results = int(cfg.get("min_results", 3))
+    pair_top_n = int(cfg.get("pair_top_n", 3))
+    pair_max_chars = int(cfg.get("pair_max_chars", 3000))
+    version_order_enabled = bool(cfg.get("version_order_enabled", True))
+    reply_sim_enabled = bool(cfg.get("reply_sim_rerank_enabled", False))
+    weak_related_bonus = float(cfg.get("weak_related_bonus", 0.025))
+
+    k = min(4095, max(1, 3 * limit))
+    total_records = count_memories(conn)
+    small_db = total_records <= 2
+
+    # 1. ベクトル検索
+    query_vec: Optional[List[float]] = None
+    vec_rows: List[Dict[str, Any]] = []
+    try:
+        query_vec = embed_query(q_text)
+        vec_rows = search_vector(conn, query_vec, k=k, since=since, until=until)
+    except Exception as exc:
+        print(f"Warning: vector search degraded (embed_query failed: {exc})", file=sys.stderr)
+        query_vec = None
+        vec_rows = []
+
+    # 2. FTS 検索（trigram + bigram、それぞれ例外耐性あり）
+    fts_rows: List[Dict[str, Any]] = []
+    try:
+        fts_rows = search_fts(conn, q_text, limit=k, since=since, until=until)
+    except Exception:
+        fts_rows = []
+
+    bi_rows: List[Dict[str, Any]] = []
+    try:
+        bi_rows = search_fts_bigram(conn, q_text, limit=k, since=since, until=until)
+    except Exception:
+        bi_rows = []
+
+    # 表ごとの最大 -bm25
+    fts_max_abs = max((-float(r["bm25"]) for r in fts_rows), default=0.0)
+    bi_max_abs = max((-float(r["bm25"]) for r in bi_rows), default=0.0)
+
+    # 候補の統合（id ごと）
+    records_by_id: Dict[str, Dict[str, Any]] = {}
+    raw_cos_by_id: Dict[str, float] = {}
+    kw_rel_by_id: Dict[str, float] = {}
+
+    for r in vec_rows:
+        rid = r["id"]
+        records_by_id[rid] = r
+        raw_cos_by_id[rid] = cosine_sim_from_l2(r["distance"])
+
+    for r in fts_rows:
+        rid = r["id"]
+        if rid not in records_by_id:
+            records_by_id[rid] = r
+        rel = keyword_relevance(r["bm25"], fts_max_abs, bm25_thresh, small_db=small_db)
+        kw_rel_by_id[rid] = max(kw_rel_by_id.get(rid, 0.0), rel)
+
+    for r in bi_rows:
+        rid = r["id"]
+        if rid not in records_by_id:
+            records_by_id[rid] = r
+        rel = keyword_relevance(r["bm25"], bi_max_abs, bm25_thresh, small_db=small_db)
+        kw_rel_by_id[rid] = max(kw_rel_by_id.get(rid, 0.0), rel)
+
+    if not records_by_id:
+        return {"results": [], "pairs": {}, "pairs_omitted": {}}
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    # 手順 1 & 2: vector_min_cos・スコア計算・min_score
+    strong: List[Dict[str, Any]] = []
+    weak_pool: Dict[str, Dict[str, Any]] = {}
+
+    def _make_item(rec: Dict[str, Any], cos_val: float, kw_val: float) -> Dict[str, Any]:
+        td = compute_time_decay(rec["timestamp"], half_life, now=now)
+        bs = b_session(rec.get("session_id"), session_id)
+        sc, fsc = combined_score(cos_val, kw_val, td, bs)
+        return {
+            "id": rec["id"],
+            "rowid": rec.get("rowid"),
+            "content": rec["content"],
+            "timestamp": rec["timestamp"],
+            "agent_name": rec.get("agent_name"),
+            "session_id": rec.get("session_id"),
+            "turn_id": rec.get("turn_id"),
+            "cos_sim": cos_val,
+            "keyword_relevance": kw_val,
+            "score": sc,
+            "filter_score": fsc,
+            "weak": False,
+        }
+
+    for rid, rec in records_by_id.items():
+        actual_cos = raw_cos_by_id.get(rid, 0.0)
+        kw_val = kw_rel_by_id.get(rid, 0.0)
+        has_fts = rid in kw_rel_by_id and kw_val > 0.0
+
+        # 手順 1: vector_min_cos 判定
+        if rid in raw_cos_by_id and actual_cos < vector_min_cos:
+            if has_fts:
+                # FTS にもヒットしていれば cos_sim=0.0 として強い候補側で評価
+                item = _make_item(rec, 0.0, kw_val)
+                if item["filter_score"] >= min_score:
+                    strong.append(item)
+                else:
+                    # 弱い候補としては実際の cos_sim を使う
+                    weak_pool[rid] = _make_item(rec, actual_cos, kw_val)
+            else:
+                weak_pool[rid] = _make_item(rec, actual_cos, kw_val)
             continue
-        if session_id and session_cap > 0 and r.get("session_id") == session_id:
-            if in_session >= session_cap:
-                held.append((i, r))
+
+        item = _make_item(rec, actual_cos, kw_val)
+        if item["filter_score"] >= min_score:
+            strong.append(item)
+        else:
+            weak_pool[rid] = item
+
+    # score 降順（同点は timestamp, id 降順）
+    strong.sort(key=lambda x: (x["score"], x["timestamp"], x["id"]), reverse=True)
+
+    # 手順 2b: 返答類似度リランク（既定 off）
+    if reply_sim_enabled and strong:
+        strong = _reply_sim_rerank(conn, strong, query_vec, cfg)
+
+    # 手順 3: 同じ内容の版の並べ替え
+    if version_order_enabled and strong:
+        strong = _order_versions_newest_first(conn, strong, cfg)
+
+    # 手順 4: 相対の足切り
+    if strong and rel_ratio > 0.0:
+        max_fsc = max(it["filter_score"] for it in strong)
+        cutoff = max_fsc * rel_ratio
+        kept: List[Dict[str, Any]] = []
+        for it in strong:
+            if it["filter_score"] >= cutoff or it.get("_version_group"):
+                kept.append(it)
+            else:
+                rid = it["id"]
+                if rid in raw_cos_by_id and raw_cos_by_id[rid] < vector_min_cos:
+                    weak_pool[rid] = _make_item(records_by_id[rid], raw_cos_by_id[rid], kw_rel_by_id.get(rid, 0.0))
+                else:
+                    weak_pool[rid] = it
+        strong = kept
+
+    # 手順 5: 完全に同じ content の集約
+    strong = _collapse_identical_content(strong)
+
+    # 手順 6: turn_id ごと最大 2 件 & search_result_limit
+    final_results: List[Dict[str, Any]] = []
+    turn_counts: Dict[str, int] = {}
+    seen_contents: set[str] = set()
+    seen_ids: set[str] = set()
+
+    for it in strong:
+        if len(final_results) >= limit:
+            break
+        tid = it.get("turn_id")
+        if tid is not None:
+            if turn_counts.get(tid, 0) >= 2:
                 continue
-            in_session += 1
-        take(i, r)
-    for i, r in held:
-        if len(chosen) >= limit:
-            break
-        take(i, r)
-    return [r for i, r in enumerate(results) if i in chosen]
+            turn_counts[tid] = turn_counts.get(tid, 0) + 1
+        final_results.append(it)
+        seen_contents.add(it["content"])
+        seen_ids.add(it["id"])
 
+    # 手順 7: 弱い候補による最低件数の補充
+    target_min = min(min_results, limit)
+    if target_min > 0 and len(final_results) < target_min and weak_pool:
+        eligible_weak = [
+            it
+            for rid, it in weak_pool.items()
+            if rid not in seen_ids and it["filter_score"] >= 1e-6
+        ]
+        if eligible_weak:
+            bonuses = _compute_weak_related_bonuses(
+                final_results, eligible_weak, q_text, weak_related_bonus
+            )
+            eligible_weak.sort(
+                key=lambda x: (
+                    x["filter_score"] + bonuses.get(x["id"], 0.0),
+                    x["timestamp"],
+                    x["id"],
+                ),
+                reverse=True,
+            )
+            for wc in eligible_weak:
+                if len(final_results) >= target_min:
+                    break
+                if wc["content"] in seen_contents:
+                    continue
+                tid = wc.get("turn_id")
+                if tid is not None and turn_counts.get(tid, 0) >= 2:
+                    continue
+                w_copy = dict(wc)
+                w_copy["weak"] = True
+                w_copy["_weak"] = True
+                final_results.append(w_copy)
+                seen_contents.add(w_copy["content"])
+                seen_ids.add(w_copy["id"])
+                if tid is not None:
+                    turn_counts[tid] = turn_counts.get(tid, 0) + 1
 
-def _build_pairs(conn, results, cfg):
-    top_n = _cfg(cfg, "pair_top_n")
-    max_chars = _cfg(cfg, "pair_max_chars")
-    pairs, omitted = {}, {}
-    seen = []
-    for r in results:
-        if r.get("weak"):
-            continue
-        t = r.get("turn_id")
-        if t and t not in seen:
-            seen.append(t)
-        if len(seen) >= top_n:
-            break
-    total = 0
-    for t in seen[:top_n]:
-        siblings = get_memories_by_turn_id(conn, t)
-        if not siblings:
-            continue
-        rows = []
-        stop = False
-        for i, s in enumerate(siblings):
-            if total + len(s["content"]) > max_chars:
-                omitted[t] = len(siblings) - i
-                stop = True
+    # 手順 8: Q-A の往復の選択（weak でない行のみ）
+    pairs: Dict[str, List[Dict[str, Any]]] = {}
+    pairs_omitted: Dict[str, int] = {}
+
+    if pair_top_n > 0 and pair_max_chars > 0:
+        selected_turns: List[str] = []
+        for it in final_results:
+            if it.get("weak") or it.get("_weak"):
+                continue
+            tid = it.get("turn_id")
+            if tid and tid not in selected_turns:
+                selected_turns.append(tid)
+                if len(selected_turns) >= pair_top_n:
+                    break
+
+        total_pair_chars = 0
+        budget_exhausted = False
+        for tid in selected_turns:
+            if budget_exhausted:
                 break
-            total += len(s["content"])
-            rows.append({"id": s["id"], "content": s["content"], "timestamp": s["timestamp"]})
-        if rows:
-            pairs[t] = rows
-        if stop:
-            break
-    return pairs, omitted
+            siblings = get_memories_by_turn_id(conn, tid)
+            if not siblings:
+                continue
+            # 並び順: [user] → [assistant]/[claude]、各ロール内は rowid 順
+            user_rows = [s for s in siblings if s["content"].startswith("[user")]
+            other_rows = [s for s in siblings if not s["content"].startswith("[user")]
+            ordered = user_rows + other_rows
 
+            included: List[Dict[str, Any]] = []
+            for idx, sib in enumerate(ordered):
+                c_len = len(sib["content"])
+                if total_pair_chars + c_len > pair_max_chars:
+                    omitted_count = len(ordered) - idx
+                    pairs_omitted[tid] = omitted_count
+                    budget_exhausted = True
+                    break
+                total_pair_chars += c_len
+                included.append(
+                    {
+                        "id": sib["id"],
+                        "content": sib["content"],
+                        "timestamp": sib["timestamp"],
+                    }
+                )
+            if included:
+                pairs[tid] = included
 
-def _public_row(r, weak=False):
+    # 出力用リスト整形
+    cleaned_results: List[Dict[str, Any]] = []
+    for it in final_results:
+        cleaned_results.append(
+            {
+                "id": it["id"],
+                "content": it["content"],
+                "score": round(float(it["score"]), 4),
+                "filter_score": round(float(it["filter_score"]), 4),
+                "cos_sim": round(float(it["cos_sim"]), 4),
+                "keyword_relevance": round(float(it["keyword_relevance"]), 4),
+                "timestamp": it["timestamp"],
+                "turn_id": it.get("turn_id"),
+                "agent_name": it.get("agent_name"),
+                "session_id": it.get("session_id"),
+                "weak": bool(it.get("weak", False)),
+            }
+        )
+
     return {
-        "id": r["id"], "content": r["content"], "score": r["score"], "timestamp": r["timestamp"],
-        "turn_id": r.get("turn_id"), "weak": weak, "agent_name": r.get("agent_name"),
-        "session_id": r.get("session_id"), "filter_score": r["filter_score"],
-        "cos_sim": r.get("cos_sim", 0.0), "keyword_relevance": r.get("keyword_relevance", 0.0),
+        "results": cleaned_results,
+        "pairs": pairs,
+        "pairs_omitted": pairs_omitted,
     }
 
 
-def _related_evidence_bonus(query, top_matches, pool, weight, stopwords=False):
-    """Step 7, the related-term bonus: terms shared by two or more distinct turns among the first
-    three results, and not in the question, point to the other records of the same story. Each weak
-    candidate gets `weight` x the sum of its two highest IDFs of such terms, the IDF taken over the
-    results and the weak candidates only (no extra SQL, no model call)."""
-    seeds = {}
-    for row in top_matches[:3]:
-        if row.get("turn_id"):
-            seeds.setdefault(row["turn_id"], row)
-    if len(seeds) < 2 or not pool:
-        return {}
-
-    def terms(row):
-        return set(bigram_terms(fts_index_text(row["content"]).casefold(), stopwords))
-
-    query_terms = set(bigram_terms(query.casefold(), stopwords))
-    support = Counter(term for row in seeds.values() for term in terms(row) - query_terms)
-    corroborated = {term for term, count in support.items() if count >= 2}
-    if not corroborated:
-        return {}
-    candidates = {row["rowid"]: terms(row) & corroborated for row in [*top_matches, *pool]}
-    frequency = Counter(term for matched in candidates.values() for term in matched)
-    total = len(candidates)
-    weights = {term: math.log1p((total - count + 0.5) / (count + 0.5))
-               for term, count in frequency.items() if count <= total / 4}
-    return {rid: weight * sum(sorted((weights[t] for t in matched if t in weights), reverse=True)[:2])
-            for rid, matched in candidates.items() if matched}
+# --- レンダリング ---
 
 
-def hybrid_search(conn, query, cfg=None, session_id=None, since=None, until=None, query_vec=None,
-                  embed_fn=None):
-    """Vector + FTS search with the ranking formula and the result shaping of §5.
-    Returns {"results", "pairs", "pairs_omitted"}."""
-    empty ={"results": [], "pairs": {}, "pairs_omitted": {}}
-    if not query or not query.strip():
-        return empty
-    limit = int(_cfg(cfg, "search_result_limit"))
-    k = 3 * limit
-    if query_vec is None:
-        try:
-            query_vec = (embed_fn or embed_query)(query)
-        except Exception as e:  # noqa: BLE001
-            query_vec = None
-            print(f"Warning: vector search degraded (embed_query failed: {type(e).__name__}: {e})",
-                  file=sys.stderr)
-    vec_rows = []
-    if query_vec is not None:
-        try:
-            vec_rows = search_vector(conn, query_vec, k, since, until)
-        except Exception as e:  # noqa: BLE001
-            print(f"Warning: vector search failed ({type(e).__name__}: {e})", file=sys.stderr)
-            vec_rows = []
-    # fts_stopwords: English function words are not keyword terms (not in the specification)
-    stop = bool(_cfg(cfg, "fts_stopwords"))
+def _fmt_saved(ts: Optional[str]) -> str:
+    """UTC の ISO 8601 タイムスタンプをローカル時刻 'YYYY-MM-DD HH:MM (UTC±hhmm)' に変換する。"""
+    if not ts:
+        return "-"
     try:
-        tri_rows = search_fts(conn, query, k, since, until, stopwords=stop)
-    except Exception as e:  # noqa: BLE001
-        print(f"Warning: keyword search failed ({type(e).__name__}: {e})", file=sys.stderr)
-        tri_rows = []
-    try:
-        bi_rows = search_fts_bigram(conn, query, k, since, until, stopwords=stop)
-    except Exception as e:  # noqa: BLE001
-        print(f"Warning: bigram keyword search failed ({type(e).__name__}: {e})", file=sys.stderr)
-        bi_rows = []
-
-    small_db = count_memories(conn) <= 2
-    threshold = _cfg(cfg, "bm25_min_threshold")
-    kw = {}
-    rows_by_rowid = {}
-    for table_rows in (tri_rows, bi_rows):
-        if not table_rows:
-            continue
-        max_abs = max(-r["bm25"] for r in table_rows)
-        for r in table_rows:
-            rel = keyword_relevance(r["bm25"], max_abs, threshold, small_db)
-            kw[r["rowid"]] = max(kw.get(r["rowid"], 0.0), rel)
-            rows_by_rowid.setdefault(r["rowid"], r)
-    real_cos = {}
-    for r in vec_rows:
-        real_cos[r["rowid"]] = cosine_sim_from_l2(r["distance"])
-        rows_by_rowid.setdefault(r["rowid"], r)
-
-    vmin = _cfg(cfg, "vector_min_cos")
-    half_life = _cfg(cfg, "half_life_days")
-    min_score = _cfg(cfg, "min_score")
-    now = datetime.now(timezone.utc)
-
-    def make(rowid, cos_value):
-        base = rows_by_rowid[rowid]
-        kr = kw.get(rowid, 0.0)
-        decay = compute_time_decay(base["timestamp"], half_life, now)
-        bias = b_session(base.get("session_id"), session_id)
-        score, fscore = combined_score(cos_value, kr, decay, bias)
-        d = {k2: base.get(k2) for k2 in ("rowid", "id", "content", "timestamp", "agent_name",
-                                         "session_id", "turn_id")}
-        d.update(score=score, filter_score=fscore, cos_sim=cos_value, keyword_relevance=kr)
-        return d
-
-    # cross_lang_min_cos (not in the specification; 0 = off): the best vector hit written in the
-    # other script (CJK or not) counts as a vector match from this cosine on. e5 gives a question and
-    # a record in different languages a lower cosine than a same-language pair, so vector_min_cos
-    # alone never lets them through.
-    cross_floor = float(_cfg(cfg, "cross_lang_min_cos") or 0)
-    cross_best = None
-    if cross_floor and real_cos:
-        q_cjk = _is_cjk_text(query)
-        other = [(c, rid) for rid, c in real_cos.items()
-                 if c < vmin and _is_cjk_text(rows_by_rowid[rid]["content"]) != q_cjk]
-        if other:
-            c_top, rid_top = max(other)
-            if c_top >= cross_floor:
-                cross_best = rid_top
-    # semantic rescue (not in the specification; semantic_rescue_min_cos 0 = off): the closest exchange
-    # counts as a vector match below vector_min_cos when its cosine is at least semantic_rescue_min_cos
-    # and beats every other exchange by semantic_rescue_margin. A question with an answer usually has
-    # one exchange clearly ahead; for a question without one, the nearest records lie close together.
-    rescue_floor = float(_cfg(cfg, "semantic_rescue_min_cos") or 0)
-    rescued = None
-    if rescue_floor and real_cos:
-        best = {}
-        for rid, c in real_cos.items():
-            key = rows_by_rowid[rid].get("turn_id") or ("row", rid)
-            if key not in best or c > best[key][0]:
-                best[key] = (c, rid)
-        ranked = sorted(best.values(), reverse=True)
-        top_c, top_rid = ranked[0]
-        second = ranked[1][0] if len(ranked) > 1 else 0.0
-        if vmin > top_c >= rescue_floor and top_c - second >= float(_cfg(cfg, "semantic_rescue_margin")):
-            rescued = top_rid
-    # kw_only_min_terms (not in the specification; 0 or 1 = off): a row found only by the keywords
-    # goes to Top matches only when it holds that many distinct question terms; otherwise it can
-    # still be a weak match. A question with fewer terms needs all of its terms ("Lincoln", "Lemon
-    # Squeezy"): otherwise no keyword row could ever reach Top matches.
-    min_terms = int(_cfg(cfg, "kw_only_min_terms") or 0)
-    q_terms = (fts_terms(query, stop), bigram_terms(query, stop)) if min_terms > 1 else None
-    if q_terms:
-        min_terms = min(min_terms, _query_term_count(q_terms))
-
-    main, weak_pool = [], {}
-    for rowid in rows_by_rowid:
-        rc = real_cos.get(rowid)
-        in_fts = rowid in kw
-        if rc is not None and (rc >= vmin or rowid == cross_best or rowid == rescued):
-            cand = make(rowid, rc)
-        elif in_fts:
-            if q_terms and _matched_terms(rows_by_rowid[rowid]["content"], q_terms) < min_terms:
-                weak_pool[rowid] = make(rowid, rc or 0.0)
-                continue
-            cand = make(rowid, 0.0)  # an FTS-only hit
-        else:
-            weak_pool[rowid] = make(rowid, rc or 0.0)  # step 1: below vector_min_cos
-            continue
-        if cand["filter_score"] < min_score:  # step 2
-            weak_pool[rowid] = make(rowid, rc if rc is not None else 0.0)
-            continue
-        main.append(cand)
-    main.sort(key=_order_key, reverse=True)
-
-    if _cfg(cfg, "reply_sim_rerank_enabled"):  # 2b
-        main = rerank_by_reply_similarity(conn, main, query_vec, cfg)
-    if _cfg(cfg, "version_order_enabled"):  # 3
-        try:
-            main = _order_versions_newest_first(conn, main, cfg)
-        except Exception as e:  # noqa: BLE001
-            print(f"Warning: version ordering skipped ({type(e).__name__}: {e})", file=sys.stderr)
-    ratio = _cfg(cfg, "relative_min_score_ratio")  # 4
-    if main and ratio > 0:
-        top = max(r["filter_score"] for r in main)
-        kept = []
-        for r in main:
-            if r["filter_score"] >= ratio * top or r.get("_version_group"):
-                kept.append(r)
-            else:
-                rc = real_cos.get(r["rowid"])
-                weak_pool[r["rowid"]] = make(r["rowid"], rc if rc is not None else 0.0)
-        main = kept
-    main = _collapse_identical_content(main)  # 5
-    # top_matches_max (not in the specification; 0 = none): a cap on Top matches only
-    strong_cap = min(limit, int(_cfg(cfg, "top_matches_max") or 0) or limit)
-    # top_matches_session_max (not in the specification; 0 = none): the rows of the current session
-    # are already in Antigravity's context, so they take at most this many Top matches slots and the
-    # other sessions fill the rest; slots the other sessions leave free go back to the current
-    # session (its older part may have been compacted out of the context). A search without
-    # session_id has no current session.
-    session_cap = int(_cfg(cfg, "top_matches_session_max") or 0)
-    main = _cap_per_turn(main, strong_cap, session_id=session_id, session_cap=session_cap)  # 6
-
-    target = min(int(_cfg(cfg, "min_results")), limit)  # 7
-    weak_rows = []
-    if target > 0 and len(main) + len(weak_rows) < target:
-        in_main = {r["rowid"] for r in main + weak_rows}
-        pool = [w for rid, w in weak_pool.items() if rid not in in_main
-                and w["filter_score"] >= WEAK_MIN_FILTER_SCORE]
-        # related-term bonus (weak_related_bonus, 0 = off): words that distinct leading results
-        # share lift the weak candidates of the same story (a fact told over several exchanges)
-        weight = float(_cfg(cfg, "weak_related_bonus") or 0)
-        bonus = _related_evidence_bonus(query, main + weak_rows, pool, weight, stop) if weight > 0 else {}
-        pool.sort(key=lambda w: (w["filter_score"] + bonus.get(w["rowid"], 0.0), w.get("timestamp") or "",
-                                 w.get("id") or ""), reverse=True)
-        contents = {r["content"] for r in main + weak_rows}
-        counts = {}
-        for r in main + weak_rows:
-            if r.get("turn_id") is not None:
-                counts[r["turn_id"]] = counts.get(r["turn_id"], 0) + 1
-        for w in pool:
-            if len(main) + len(weak_rows) >= target:
-                break
-            if w["content"] in contents:
-                continue
-            t = w.get("turn_id")
-            if t is not None and counts.get(t, 0) >= 2:
-                continue
-            contents.add(w["content"])
-            if t is not None:
-                counts[t] = counts.get(t, 0) + 1
-            w["_weak"] = True
-            weak_rows.append(w)
-
-    results = [_public_row(r) for r in main] + [_public_row(r, weak=True) for r in weak_rows]
-    pairs, omitted = _build_pairs(conn, results, cfg)  # 8
-    return {"results": results, "pairs": pairs, "pairs_omitted": omitted}
-
-
-# ---------------------------------------------------------------------------
-# Rendering
-# ---------------------------------------------------------------------------
-
-def _fmt_saved(ts) -> str:
-    dt = _parse_ts(ts)
-    if dt is None:
+        s = ts.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        local_dt = dt.astimezone()
+        offset = local_dt.strftime("%z")  # +0900
+        return f"{local_dt.strftime('%Y-%m-%d %H:%M')} (UTC{offset})"
+    except Exception:
         return str(ts)
-    try:
-        local = dt.astimezone()
-    except (OSError, OverflowError, ValueError):
-        local = dt
-    return f"{local:%Y-%m-%d %H:%M} (UTC{local:%z})"
 
 
-HEADER = "# Recalled Memory Context"
-NO_RESULTS = "_No relevant memories found._"
-VERSION_NOTE = ("_If several versions of the same content appear, the one with the newest `saved` "
-                "time is the current one._")
+def _format_notice_lines(notices: Optional[Sequence[str]]) -> List[str]:
+    if not notices:
+        return []
+    return [f"> ⚠️ N3MC notice: {msg}" for msg in notices if msg]
 
 
-def _notice_lines(notices):
-    return "".join(f"> ⚠️ N3MC notice: {m}\n\n" for m in (notices or []))
+def render_placeholder(text: str, notices: Optional[Sequence[str]] = None) -> str:
+    """結果のないときのプレースホルダー Markdown を生成する。"""
+    lines = ["# Recalled Memory Context", ""]
+    n_lines = _format_notice_lines(notices)
+    if n_lines:
+        lines.extend(n_lines)
+        lines.append("")
+    lines.append(text)
+    return "\n".join(lines) + "\n"
 
 
-def _turn_mark(r):
-    """` turn=<turn_id>` for a record that has one, so a hit can be opened with --show-turn / --recall-thread."""
-    t = r.get("turn_id")
-    return f" turn={t}" if t else ""
+def render_memory_context(
+    query: str,
+    data: Dict[str, Any],
+    notices: Optional[Sequence[str]] = None,
+    dedupe_pairs: bool = False,
+) -> str:
+    """hybrid_search の結果から '# Recalled Memory Context' Markdown を描画する。"""
+    results: List[Dict[str, Any]] = data.get("results") or []
+    pairs: Dict[str, List[Dict[str, Any]]] = data.get("pairs") or {}
+    pairs_omitted: Dict[str, int] = data.get("pairs_omitted") or {}
 
-
-def render_memory_context(query, data, notices=None, dedupe_pairs=False, allow_show_turn=True) -> str:
-    results = (data or {}).get("results") or []
-    pairs = (data or {}).get("pairs") or {}
-    omitted = (data or {}).get("pairs_omitted") or {}
     strong = [r for r in results if not r.get("weak")]
     weak = [r for r in results if r.get("weak")]
-    out = [f"{HEADER}\nSearch query: {query}\n\n", _notice_lines(notices)]
-    n = 0
-    shown_top = {}
+
+    lines: List[str] = ["# Recalled Memory Context"]
+    if query:
+        lines.append(f"Search query: {query}")
+    lines.append("")
+
+    n_lines = _format_notice_lines(notices)
+    if n_lines:
+        lines.extend(n_lines)
+        lines.append("")
+
+    if not strong and not weak:
+        lines.append(NO_RESULTS)
+        return "\n".join(lines) + "\n"
+
+    idx = 0
+    shown_id_to_num: Dict[str, int] = {}
+
     if strong:
-        out.append("## Top matches (use these to answer the question)\n\n")
-        out.append(VERSION_NOTE + "\n\n")
+        lines.append("## Top matches (use these to answer the question)")
+        lines.append("")
+        lines.append(
+            "_If several versions of the same content appear, the one with the newest `saved` time is the current one._"
+        )
+        lines.append("")
         for r in strong:
-            n += 1
-            shown_top.setdefault(r.get("id"), n)
-            out.append(f"## [{n}] score={r['score']:.4f} saved={_fmt_saved(r['timestamp'])} "
-                       f"{r.get('agent_name') or '-'}{_turn_mark(r)}\n{r['content']}\n\n")
+            idx += 1
+            shown_id_to_num[r["id"]] = idx
+            agent = r.get("agent_name") or "-"
+            turn_part = f" turn={r['turn_id']}" if r.get("turn_id") else ""
+            lines.append(
+                f"## [{idx}] score={float(r['score']):.4f} saved={_fmt_saved(r.get('timestamp'))} {agent}{turn_part}"
+            )
+            lines.append(r["content"])
+            lines.append("")
     else:
-        out.append(NO_RESULTS + "\n\n")
+        lines.append(NO_RESULTS)
+        lines.append("")
+
     if weak:
-        out.append("## Possibly related (weak matches — may be unrelated)\n\n")
+        lines.append("## Possibly related (weak matches — may be unrelated)")
+        lines.append("")
         for r in weak:
-            n += 1
-            out.append(f"## [{n}] score={r['score']:.4f} saved={_fmt_saved(r['timestamp'])} "
-                       f"{r.get('agent_name') or '-'}{_turn_mark(r)}\n{r['content']}\n\n")
-    turn_ids = list(pairs)
-    for t in omitted:
-        if t not in turn_ids:
-            turn_ids.append(t)
-    if turn_ids:
-        out.append("## Previous matching Q-A exchanges (supplementary context)\n\n")
-        for t in turn_ids:
-            rows = pairs.get(t) or []
-            saved = f" saved={_fmt_saved(rows[0]['timestamp'])}" if rows else ""
-            out.append(f"### turn_id: {t}{saved}\n")
-            for row in rows:
-                # a chunk already printed under Top matches is not printed twice (pair_dedupe_enabled)
-                k = shown_top.get(row.get("id")) if dedupe_pairs else None
-                out.append((row["content"] if k is None else f"_(shown above as [{k}])_") + "\n")
-            if t in omitted:
-                if allow_show_turn:
-                    out.append(f"_({omitted[t]} more chunk(s) of this exchange omitted. Full text: "
-                               f"`python -m n3memorycore_free_antigravity.n3memory --show-turn {t}`)_\n")
+            idx += 1
+            agent = r.get("agent_name") or "-"
+            turn_part = f" turn={r['turn_id']}" if r.get("turn_id") else ""
+            lines.append(
+                f"## [{idx}] score={float(r['score']):.4f} saved={_fmt_saved(r.get('timestamp'))} {agent}{turn_part}"
+            )
+            lines.append(r["content"])
+            lines.append("")
+
+    # Q-A 往復セクション（pairs または pairs_omitted がある turn_id）
+    pair_tids: List[str] = []
+    for tid in pairs.keys():
+        if tid not in pair_tids:
+            pair_tids.append(tid)
+    for tid in pairs_omitted.keys():
+        if tid not in pair_tids:
+            pair_tids.append(tid)
+
+    if pair_tids:
+        lines.append("## Previous matching Q-A exchanges (supplementary context)")
+        lines.append("")
+        for tid in pair_tids:
+            siblings = pairs.get(tid) or []
+            if siblings:
+                saved_str = _fmt_saved(siblings[0].get("timestamp"))
+                lines.append(f"### turn_id: {tid} saved={saved_str}")
+            else:
+                lines.append(f"### turn_id: {tid}")
+            for sib in siblings:
+                if dedupe_pairs and sib["id"] in shown_id_to_num:
+                    lines.append(f"_(shown above as [{shown_id_to_num[sib['id']]}])_")
                 else:
-                    out.append(f"_({omitted[t]} more chunk(s) of this exchange omitted.)_\n")
-            out.append("\n")
-    return "".join(out).rstrip("\n") + "\n"
+                    lines.append(sib["content"])
+            omitted = pairs_omitted.get(tid, 0)
+            if omitted > 0:
+                lines.append(
+                    f"_({omitted} more chunk(s) of this exchange omitted. Full text: "
+                    f"`python -m n3memorycore_free_antigravity.n3memory --show-turn {tid}`)_"
+                )
+            lines.append("")
 
-
-def render_placeholder(text, notices=None) -> str:
-    """Output without results: the header, the notices, then the placeholder line."""
-    return f"{HEADER}\n\n{_notice_lines(notices)}{text}\n"
+    return "\n".join(lines).rstrip() + "\n"

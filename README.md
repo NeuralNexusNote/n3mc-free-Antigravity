@@ -187,7 +187,7 @@ There are two free N3MemoryCore builds. **If this is your first time, start with
 | Find things in your own words | finds a past conversation even when the exact words differ | Vector search with `intfloat/multilingual-e5-base` (Japanese, English, Chinese, Korean and ~100 other languages) plus keyword search |
 | Pick up tomorrow where you left off | keeps the memory across sessions and across project folders | One database for every folder; the conversation you are in is ranked first |
 | Keep your data at home | stores the memory in a file on your own PC, not in any cloud service | SQLite. Only the memories recalled for a turn are sent to your AI model, together with your message ([details](#your-memory-stays-on-your-pc)) |
-| Spend fewer tokens | does the search with local embeddings (zero LLM tokens) and injects only the related records | The recalled block is capped (`top_matches_max`, `min_results`) |
+| Spend fewer tokens | does the search with local embeddings (zero LLM tokens) and injects only the related records | The recalled block is capped (`search_result_limit`, `min_results`, `pair_max_chars`) |
 | Let several agents share one memory | keeps who wrote each record | `agent_name`, `local_id`. Ranking each agent's own memories first is a Pro feature |
 | Move up later | builds a database that Pro can take over | Databases built from the same specification are compatible; Pro reads Free's with `n3mc-pro --migrate-from-free` |
 
@@ -357,23 +357,18 @@ Once setup is complete, everything works automatically from the next session:
 
 ### Search settings
 
-How memories are recalled can be tuned in `~/.n3mc-free-antigravity/config.json`. The main settings and what they do are described in the specification.
-
-This code also turns on search settings that are **not in the specification**. They cut unrelated records and help questions asked in another language than the record. Code you generate from the specification does not have them.
+How memories are recalled can be tuned in `~/.n3mc-free-antigravity/config.json`. All settings and defaults match the specification (`N3MemoryCore_v1.9.5_Free_EN.md`, §3 `config.json`):
 
 | Setting | Default | Effect |
 |---|---|---|
-| `vector_min_cos` | 0.82 (spec 0.85) | Lowest cosine for a vector match |
-| `fts_stopwords` | true | English function words (`the`, `is`, `of`, ...) are not keyword terms |
-| `kw_only_min_terms` | 3 | A record found only by the keywords needs this many question terms (all of them when the question has fewer) |
-| `top_matches_max` | 5 | At most this many Top matches |
-| `top_matches_session_max` | 2 | At most this many Top matches from the current session (already in Antigravity's context) while other sessions have matches; slots left free go back to the current session |
-| `cross_lang_min_cos` | 0.80 | The closest record in the other language can be a Top match |
-| `semantic_rescue_min_cos` / `semantic_rescue_margin` | 0.80 / 0.02 | The closest exchange can be a Top match when it is clearly ahead of the others |
-
-To get the specification's search, write `vector_min_cos` 0.85, `fts_stopwords` false and 0 for the other settings. A `config.json` written by an older version keeps its own `vector_min_cos`.
-
-The specification includes the setting that does not inject the same text twice (`pair_dedupe_enabled`).
+| `vector_min_cos` | `0.85` | Lowest cosine similarity for a vector match |
+| `min_score` | `0.2` | Minimum `filter_score` to keep a match |
+| `relative_min_score_ratio` | `0.6` | Relative cutoff against the top `filter_score` |
+| `search_result_limit` | `20` | Maximum number of records returned by search |
+| `min_results` | `3` | Minimum number of results (backfilled with weak matches when fewer pass the floors; `0` disables) |
+| `weak_related_bonus` | `0.025` | Related-term IDF bonus when ordering weak matches (`0` disables) |
+| `pair_top_n` / `pair_max_chars` | `3` / `3000` | Maximum number of Q-A exchanges and total characters injected as supplementary context |
+| `pair_dedupe_enabled` | `true` | Does not inject the same chunk twice when it already appeared in Top matches |
 
 ### Backup and restore
 

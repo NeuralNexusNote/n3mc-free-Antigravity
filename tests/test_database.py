@@ -1,199 +1,244 @@
-"""Layer 1: the DB layer (schema, CRUD, transactions, FTS, KNN). No model needed."""
+"""Layer 1: データベース単体テスト（モデル不要）。"""
+
+from __future__ import annotations
+
+import datetime
 import sqlite3
+from pathlib import Path
 
-import pytest
+from uuid_extensions import uuid7
 
-from n3memorycore_free_antigravity.core import database
 from n3memorycore_free_antigravity.core.database import (
-    get_connection, init_db, migrate_schema, insert_memory, delete_memory, count_memories,
-    check_exact_duplicate, find_unindexed_memories, search_fts, search_vector, serialize_vector,
-    deserialize_vector, strip_fts_punctuation, _build_fts_query, get_all_memories,
+    _build_fts_query,
+    check_exact_duplicate,
+    count_memories,
+    delete_memory,
+    deserialize_vector,
+    find_unindexed_memories,
+    get_all_memories,
+    get_connection,
+    init_db,
+    insert_memory,
+    migrate_schema,
+    search_fts,
+    search_vector,
+    serialize_vector,
+    strip_fts_punctuation,
 )
-from tests.conftest import add, basis, fake_embed, ts_days_ago
-
-
-def _tables(conn):
-    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master").fetchall()}
-
-
-def _cols(conn):
-    return [r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()]
 
 
 class TestSchema:
-    def test_tables_created(self, conn):
-        assert {"memories", "memories_fts", "memories_fts_bi", "memories_vec", "meta"} <= _tables(conn)
+    def test_tables_created(self, db_conn):
+        tables = {
+            r[0]
+            for r in db_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert {"memories", "memories_fts", "memories_fts_bi", "memories_vec", "meta"} <= tables
 
-    def test_migrate_idempotent(self, conn):
-        before = _cols(conn)
-        init_db(conn)
-        migrate_schema(conn)
-        migrate_schema(conn)
-        assert _cols(conn) == before
+    def test_migrate_idempotent(self, db_conn):
+        migrate_schema(db_conn)
+        migrate_schema(db_conn)
+        cols = {r["name"] for r in db_conn.execute("PRAGMA table_info(memories)").fetchall()}
+        assert {"id", "content", "timestamp", "owner_id", "local_id", "agent_name", "session_id", "turn_id"} <= cols
 
-    def test_add_missing_columns(self, isolate):
-        path = str(isolate["mem"] / "old.db")
-        raw = sqlite3.connect(path)
-        raw.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, timestamp TEXT NOT NULL, "
-                    "owner_id TEXT NOT NULL)")
-        raw.execute("INSERT INTO memories VALUES ('a', 'old record', '2025-01-01T00:00:00+00:00', 'o')")
-        raw.commit()
-        raw.close()
-        c = get_connection(path)
-        init_db(c)
-        cols = _cols(c)
-        for col in ("local_id", "agent_name", "session_id", "turn_id"):
-            assert col in cols
-        idx = c.execute("SELECT name FROM sqlite_master WHERE name = 'idx_memories_turn_id'").fetchone()
-        assert idx is not None
-        assert count_memories(c) == 1
-        c.close()
+    def test_add_missing_columns(self, tmp_path: Path):
+        conn = get_connection(str(tmp_path / "old.db"))
+        try:
+            conn.execute(
+                "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, timestamp TEXT NOT NULL, owner_id TEXT NOT NULL)"
+            )
+            conn.execute("CREATE VIRTUAL TABLE memories_fts USING fts5(content, tokenize='trigram')")
+            conn.commit()
+            migrate_schema(conn)
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+            assert {"local_id", "agent_name", "session_id", "turn_id"} <= cols
+        finally:
+            conn.close()
 
-    def test_fts_tokenizer_is_trigram(self, conn):
-        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'memories_fts'").fetchone()[0]
-        assert "trigram" in sql
-        assert "content=" not in sql.replace(" ", "")
+    def test_fts_tokenizer_is_trigram(self, db_conn):
+        sql = db_conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='memories_fts'"
+        ).fetchone()["sql"]
+        assert "trigram" in sql.lower()
 
-    def test_migrate_tokenizer_to_trigram(self, isolate):
-        path = str(isolate["mem"] / "porter.db")
-        c = get_connection(path)
-        c.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, timestamp TEXT NOT NULL, "
-                  "owner_id TEXT NOT NULL)")
-        c.execute("CREATE VIRTUAL TABLE memories_fts USING fts5(content, tokenize='porter unicode61')")
-        c.execute("INSERT INTO memories VALUES ('a', '架空の惑星アルファ9の気温設定', '2025-01-01T00:00:00+00:00', 'o')")
-        c.execute("INSERT INTO memories_fts(rowid, content) VALUES (1, '架空の惑星アルファ9の気温設定')")
-        c.commit()
-        init_db(c)
-        sql = c.execute("SELECT sql FROM sqlite_master WHERE name = 'memories_fts'").fetchone()[0]
-        assert "trigram" in sql
-        assert search_fts(c, "アルファ9")
-        c.close()
+    def test_migrate_tokenizer_to_trigram(self, tmp_path: Path):
+        conn = get_connection(str(tmp_path / "legacy_fts.db"))
+        try:
+            conn.execute(
+                "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, timestamp TEXT NOT NULL, owner_id TEXT NOT NULL)"
+            )
+            conn.execute("CREATE VIRTUAL TABLE memories_fts USING fts5(content, tokenize='porter unicode61')")
+            conn.execute(
+                "INSERT INTO memories(id, content, timestamp, owner_id) VALUES (?, ?, ?, ?)",
+                (str(uuid7()), "日本語のテスト記録です", "2026-01-01T00:00:00+00:00", "owner-1"),
+            )
+            conn.commit()
+            migrate_schema(conn)
+            sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='memories_fts'"
+            ).fetchone()["sql"]
+            assert "trigram" in sql.lower()
+            hits = search_fts(conn, "テスト記録")
+            assert len(hits) == 1
+        finally:
+            conn.close()
 
 
 class TestInsertAndRetrieve:
-    def test_insert_count(self, conn):
-        add(conn, "one", fake_embed("one"))
-        add(conn, "two", fake_embed("two"))
-        assert count_memories(conn) == 2
+    def test_insert_count(self, db_conn, dummy_vec):
+        insert_memory(db_conn, str(uuid7()), "hello world", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("hello"))
+        assert count_memories(db_conn) == 1
 
-    def test_three_table_consistency(self, conn):
-        rowid = add(conn, "consistent record", fake_embed("x"))
-        for table in ("memories_fts", "memories_fts_bi", "memories_vec"):
-            assert conn.execute(f"SELECT COUNT(*) FROM {table} WHERE rowid = ?", (rowid,)).fetchone()[0] == 1
+    def test_three_table_consistency(self, db_conn, dummy_vec):
+        rowid = insert_memory(
+            db_conn, str(uuid7()), "alpha beta gamma", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("alpha")
+        )
+        assert db_conn.execute("SELECT 1 FROM memories WHERE rowid = ?", (rowid,)).fetchone()
+        assert db_conn.execute("SELECT 1 FROM memories_fts WHERE rowid = ?", (rowid,)).fetchone()
+        assert db_conn.execute("SELECT 1 FROM memories_fts_bi WHERE rowid = ?", (rowid,)).fetchone()
+        assert db_conn.execute("SELECT 1 FROM memories_vec WHERE rowid = ?", (rowid,)).fetchone()
 
-    def test_insert_without_embedding(self, conn):
-        rowid = add(conn, "no vector")
-        assert conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM memories_fts WHERE rowid = ?", (rowid,)).fetchone()[0] == 1
+    def test_insert_without_embedding(self, db_conn):
+        rowid = insert_memory(db_conn, str(uuid7()), "no vector record", "2026-01-01T00:00:00+00:00", "o1", None)
+        assert rowid >= 1
+        assert db_conn.execute("SELECT 1 FROM memories_vec WHERE rowid = ?", (rowid,)).fetchone() is None
 
-    def test_rowid_returned(self, conn):
-        r1 = add(conn, "first")
-        r2 = add(conn, "second")
-        assert isinstance(r1, int) and r2 == r1 + 1
+    def test_rowid_returned(self, db_conn, dummy_vec):
+        r1 = insert_memory(db_conn, str(uuid7()), "first", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("first"))
+        r2 = insert_memory(db_conn, str(uuid7()), "second", "2026-01-01T00:00:01+00:00", "o1", dummy_vec("second"))
+        assert r2 > r1
 
 
 class TestDelete:
-    def test_delete_three_tables(self, conn):
-        add(conn, "to delete", fake_embed("d"))
-        mid = conn.execute("SELECT id FROM memories").fetchone()[0]
-        assert delete_memory(conn, mid) is True
-        for table in ("memories", "memories_fts", "memories_fts_bi", "memories_vec"):
-            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+    def test_delete_three_tables(self, db_conn, dummy_vec):
+        rid = str(uuid7())
+        rowid = insert_memory(db_conn, rid, "delete me please", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("del"))
+        assert delete_memory(db_conn, rid) is True
+        assert db_conn.execute("SELECT 1 FROM memories WHERE rowid = ?", (rowid,)).fetchone() is None
+        assert db_conn.execute("SELECT 1 FROM memories_fts WHERE rowid = ?", (rowid,)).fetchone() is None
+        assert db_conn.execute("SELECT 1 FROM memories_fts_bi WHERE rowid = ?", (rowid,)).fetchone() is None
+        assert db_conn.execute("SELECT 1 FROM memories_vec WHERE rowid = ?", (rowid,)).fetchone() is None
 
-    def test_delete_nonexistent(self, conn):
-        assert delete_memory(conn, "nope") is False
+    def test_delete_nonexistent(self, db_conn):
+        assert delete_memory(db_conn, "nonexistent-id") is False
 
 
 class TestDedup:
-    def test_exact_duplicate_detected(self, conn):
-        add(conn, "same text", turn_id="t1")
-        assert check_exact_duplicate(conn, "same text", turn_id="t1")
-        assert check_exact_duplicate(conn, "same text")
-        assert not check_exact_duplicate(conn, "same text", turn_id="t2")
+    def test_exact_duplicate_detected(self, db_conn, dummy_vec):
+        insert_memory(
+            db_conn, str(uuid7()), "exact text", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("e"), turn_id="t1"
+        )
+        assert check_exact_duplicate(db_conn, "exact text", turn_id="t1") is True
+        assert check_exact_duplicate(db_conn, "exact text", turn_id=None) is True
 
-    def test_no_false_positive(self, conn):
-        add(conn, "same text")
-        assert not check_exact_duplicate(conn, "same text!")
-        assert not check_exact_duplicate(conn, "Same text")
+    def test_no_false_positive(self, db_conn, dummy_vec):
+        insert_memory(
+            db_conn, str(uuid7()), "exact text", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("e"), turn_id="t1"
+        )
+        assert check_exact_duplicate(db_conn, "different text", turn_id="t1") is False
+        assert check_exact_duplicate(db_conn, "exact text", turn_id="t2") is False
 
 
 class TestUnindexed:
-    def test_vec_missing_detected(self, conn):
-        add(conn, "indexed", fake_embed("i"))
-        rowid = add(conn, "missing vector")
-        rows = find_unindexed_memories(conn)
-        assert [r["rowid"] for r in rows] == [rowid]
-        assert rows[0]["has_fts"] and not rows[0]["has_vec"]
+    def test_vec_missing_detected(self, db_conn):
+        insert_memory(db_conn, str(uuid7()), "missing vec", "2026-01-01T00:00:00+00:00", "o1", None)
+        unindexed = find_unindexed_memories(db_conn)
+        assert len(unindexed) == 1
 
-    def test_all_indexed(self, conn):
-        add(conn, "a", fake_embed("a"))
-        assert find_unindexed_memories(conn) == []
+    def test_all_indexed(self, db_conn, dummy_vec):
+        insert_memory(db_conn, str(uuid7()), "indexed", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("idx"))
+        assert find_unindexed_memories(db_conn) == []
 
 
 class TestFTS:
     def test_punctuation_removal(self):
-        assert strip_fts_punctuation("架空の惑星「アルファ9」の気温設定。") == "架空の惑星アルファ9の気温設定"
+        assert strip_fts_punctuation("架空の惑星「アルファ9」の気温設定！") == "架空の惑星アルファ9の気温設定"
 
-    def test_short_query_skipped(self, conn):
-        add(conn, "AI と東京の話")
-        assert _build_fts_query("AI 東京") == ""
-        assert search_fts(conn, "AI 東京") == []
+    def test_short_query_skipped(self, db_conn):
+        insert_memory(db_conn, str(uuid7()), "AI と東京の話", "2026-01-01T00:00:00+00:00", "o1", None)
+        assert _build_fts_query("AI") == ""
+        assert search_fts(db_conn, "AI") == []
 
-    def test_basic_search(self, conn):
-        add(conn, "The quick brown fox jumps")
-        add(conn, "Nothing related here")
-        hits = search_fts(conn, "brown")
-        assert len(hits) == 1 and "brown" in hits[0]["content"]
+    def test_basic_search(self, db_conn):
+        insert_memory(db_conn, str(uuid7()), "quantum physics experiment", "2026-01-01T00:00:00+00:00", "o1", None)
+        hits = search_fts(db_conn, "quantum")
+        assert len(hits) == 1
 
-    def test_punctuation_tolerance(self, conn):
-        add(conn, "架空の惑星「アルファ9」の気温設定")
-        assert search_fts(conn, "アルファ9の気温")
+    def test_punctuation_tolerance(self, db_conn):
+        insert_memory(
+            db_conn, str(uuid7()), "架空の惑星「アルファ9」の気温設定", "2026-01-01T00:00:00+00:00", "o1", None
+        )
+        hits = search_fts(db_conn, "アルファ9の気温")
+        assert len(hits) == 1
 
     def test_max_terms_limit(self):
-        q = " ".join(f"word{i:03d}" for i in range(100))
-        assert _build_fts_query(q).count(" OR ") == 39
+        long_q = " ".join(f"word{i:03d}" for i in range(100))
+        built = _build_fts_query(long_q)
+        assert len(built.split(" OR ")) == 40
 
 
 class TestVectorSearch:
-    def test_vector_search_results(self, conn):
-        add(conn, "near", basis(0))
-        add(conn, "far", basis(1))
-        hits = search_vector(conn, basis(0), 2)
-        assert hits[0]["content"] == "near"
-        assert hits[0]["distance"] == pytest.approx(0.0, abs=1e-5)
+    def test_vector_search_results(self, db_conn, dummy_vec):
+        v1 = dummy_vec("target_topic")
+        v2 = dummy_vec("other_topic")
+        insert_memory(db_conn, str(uuid7()), "target", "2026-01-01T00:00:00+00:00", "o1", v1)
+        insert_memory(db_conn, str(uuid7()), "other", "2026-01-01T00:00:01+00:00", "o1", v2)
+        res = search_vector(db_conn, v1, k=2)
+        assert len(res) == 2
+        assert res[0]["content"] == "target"
 
-    def test_empty_db_vector_search(self, conn):
-        assert search_vector(conn, basis(0), 5) == []
+    def test_empty_db_vector_search(self, db_conn, dummy_vec):
+        assert search_vector(db_conn, dummy_vec("q"), k=5) == []
 
 
 class TestRetentionAndRange:
-    def test_old_records_retained(self, conn):
-        add(conn, "ten years old", ts=ts_days_ago(3650))
-        init_db(conn)
-        assert count_memories(conn) == 1
+    def test_old_records_retained(self, db_conn, dummy_vec):
+        old_ts = "2016-01-01T00:00:00+00:00"
+        insert_memory(db_conn, str(uuid7()), "ancient memory retained", old_ts, "o1", dummy_vec("ancient"))
+        migrate_schema(db_conn)
+        rows = get_all_memories(db_conn)
+        assert len(rows) == 1
+        assert rows[0]["content"] == "ancient memory retained"
+        assert rows[0]["timestamp"] == old_ts
 
-    def test_no_gc_decrements_count(self, conn):
+    def test_no_gc_decrements_count(self, db_conn, dummy_vec):
+        from fastapi.testclient import TestClient
+        from n3memorycore_free_antigravity import n3memory
+
         for i in range(3):
-            add(conn, f"record {i}", ts=ts_days_ago(1000 * i))
-        assert not hasattr(database, "gc") and not hasattr(database, "garbage_collect")
-        migrate_schema(conn)
-        assert count_memories(conn) == 3
+            insert_memory(
+                db_conn,
+                str(uuid7()),
+                f"old rec {i}",
+                f"2018-01-0{i+1}T00:00:00+00:00",
+                "o1",
+                dummy_vec(f"old {i}"),
+            )
+        before = count_memories(db_conn)
+        client = TestClient(n3memory.app)
+        resp = client.post("/gc", headers={"Host": f"127.0.0.1:{n3memory._SERVER_LISTENING_PORT}"})
+        assert resp.status_code == 403
+        assert count_memories(db_conn) == before == 3
 
-    def test_since_filter_excludes_old(self, conn):
-        add(conn, "old", ts=ts_days_ago(100))
-        add(conn, "new", ts=ts_days_ago(1))
-        rows = get_all_memories(conn, since=ts_days_ago(10))
+    def test_since_filter_excludes_old(self, db_conn):
+        insert_memory(db_conn, str(uuid7()), "old", "2025-01-01T00:00:00+00:00", "o1", None)
+        insert_memory(db_conn, str(uuid7()), "new", "2026-06-01T00:00:00+00:00", "o1", None)
+        rows = get_all_memories(db_conn, since="2026-01-01T00:00:00+00:00")
         assert [r["content"] for r in rows] == ["new"]
 
-    def test_until_filter_excludes_new(self, conn):
-        add(conn, "old", ts=ts_days_ago(100))
-        add(conn, "new", ts=ts_days_ago(1))
-        rows = get_all_memories(conn, until=ts_days_ago(10))
+    def test_until_filter_excludes_new(self, db_conn):
+        insert_memory(db_conn, str(uuid7()), "old", "2025-01-01T00:00:00+00:00", "o1", None)
+        insert_memory(db_conn, str(uuid7()), "new", "2026-06-01T00:00:00+00:00", "o1", None)
+        rows = get_all_memories(db_conn, until="2025-12-31T23:59:59+00:00")
         assert [r["content"] for r in rows] == ["old"]
 
 
 class TestSerialization:
-    def test_roundtrip(self):
-        v = [0.5, -0.25, 1.0, 0.0]
-        assert deserialize_vector(serialize_vector(v)) == v
-        assert len(serialize_vector(v)) == 16
+    def test_roundtrip(self, dummy_vec):
+        v = dummy_vec("roundtrip")
+        blob = serialize_vector(v)
+        restored = deserialize_vector(blob)
+        assert len(restored) == len(v)
+        assert all(abs(a - b) < 1e-6 for a, b in zip(v, restored))

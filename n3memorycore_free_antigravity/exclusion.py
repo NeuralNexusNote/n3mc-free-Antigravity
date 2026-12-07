@@ -1,235 +1,495 @@
-"""明示的な保存拒否と資格情報の除外処理。audit.log・検索・DB のいずれにも残さない。
+"""保存拒否・資格情報除外の判定と除外マーカー管理（標準ライブラリと paths のみ使用）。"""
 
-フック入口モジュールが重い依存をロードする前に使えるよう、標準ライブラリと paths のみインポートする。
-Antigravity 入力（conversationId / lastUserInput）と Claude Code 入力（session_id / prompt / message）の両方に対応。
-"""
+from __future__ import annotations
+
 import hashlib
 import json
 import os
 import re
-import uuid
+from typing import Any, Iterable, Optional
 
-from .paths import MEMORY_DIR, TURN_ID_FILE
+from . import paths
 
-EXCLUDED_NOTICE = "This turn was excluded from memory (a save refusal or a credential was detected)."
-NOT_RECORDED_NOTICE = (
-    "The exclusion of this turn could not be recorded (the data folder could not be written), "
-    "so its reply may still be saved. Check that the N3MC data folder is writable."
-)
-EXCLUDED_TURN_PREFIX = "skip-"
-SYSTEM_PROMPT_PREFIXES = ("<task-notification>", "<agent-message from=", "<system-reminder>")
-PREV_REPLY_KEYS = ("last_assistant_message",)
-
-_JA_REQUEST_END = r"(?=[。！!？?、,\s]*$|[。！!？?\r\n\u0085\u2028\u2029])"
-_NO_SAVE = re.compile(
-    r"(?:保存|記録|記憶)(?:を|は)?(?:しないで(?:ください)?|しなくて(?:も)?(?:いい|よい|大丈夫)|禁止|不要|やめて(?:ください)?|止めて(?:ください)?)"
-    + _JA_REQUEST_END + "|"
-    + r"(?:(?:記憶に|メモリに)残さないで|覚えないで)(?:ください)?" + _JA_REQUEST_END + "|"
-    + r"(?:^|[.!?\r\n\u0085\u2028\u2029]\s*)(?:please\s+)?(?:do not|don['’]t|never)\s+"
-    r"(?:save|store|record|remember)\s+(?:(?:this|that)(?:\s+(?:reply|message|turn|conversation|chat))?|anything|our conversation|my (?:message|reply))"
-    r"(?:\s+(?:in|to)\s+memory)?(?=\s*(?:[.!?,;\r\n\u0085\u2028\u2029]|$))|"
-    r"(?:off the record|do not add (?:this|that) to memory)",
-    re.I,
-)
-_SECRETS = re.compile(
-    r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----|"
-    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|"
-    r"github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|"
-    r"AIza[0-9A-Za-z_-]{30,})\b|"
-    r"\bBearer\s+[A-Za-z0-9._~+/-]{16,}\b",
-    re.I,
-)
-_CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(?:\b(?:api[_ -]?key|access[_ -]?token|secret|password|passwd)|"
-    r"パスワード|秘密鍵|認証トークン)[\"']?\s*[:=：]\s*[\"'`]?(\S+?)(?=[\"'`;,}\]\s]|$)",
-    re.I,
+# Unicode 改行を含む行区切り
+_UNICODE_LINEBREAK_RE = re.compile(r"[\r\n\u0085\u2028\u2029]+")
+# 先頭に連続する <system-reminder>...</system-reminder>
+_LEADING_SYSTEM_REMINDER_RE = re.compile(
+    r"^\s*<system-reminder>.*?</system-reminder>\s*",
+    re.DOTALL | re.IGNORECASE,
 )
 
-
-def is_save_refusal(text):
-    return bool(text) and bool(_NO_SAVE.search(text))
+# --- テキスト抽出（エントリポイントと --hook-submit で共有） ---
 
 
-def has_secrets(text):
-    if not text:
-        return False
-    if _SECRETS.search(text):
-        return True
-    for match in _CREDENTIAL_ASSIGNMENT.finditer(text):
-        value = match.group(1).strip("\"'`")
-        if re.match(r"(?:os\.(?:environ|getenv)|getenv\(|process\.env\b|\$|%|<|環境変数)", value, re.I):
-            continue
-        if re.fullmatch(r"(?:x+|\*+|your[_-]?[a-z_-]+|placeholder|dummy|example|changeme)", value, re.I):
-            continue
-        # A plain word ("required", "string", "sunshine") describes a field; it is not a secret. A
-        # secret-looking value has a digit or a symbol, mixes cases inside the word, or is long.
-        if re.fullmatch(r"[A-Za-z]+", value) and len(value) < 16 and (value.islower() or value.isupper()
-                                                                       or value.istitle()):
-            continue
-        if len(value) >= 6 and re.fullmatch(r"[A-Za-z0-9_./+~!@#$%^&*()=:-]+", value):
-            return True
-    return False
-
-
-def strings(value):
-    """JSON 値に含まれるすべての文字列を列挙する（ネストされた辞書キーと値の組も含む）。"""
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            if isinstance(item, str):
-                yield f"{key}: {item}"
-            yield str(key)
-            yield from strings(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from strings(item)
-
-
-def payload_has_secrets(payload):
-    return any(has_secrets(s) for s in strings(payload))
-
-
-def marker_path(session_id, turn_id):
-    key = hashlib.sha256(f"{session_id or ''}\0{turn_id or ''}".encode("utf-8", "surrogatepass")).hexdigest()
-    return os.path.join(MEMORY_DIR, f"skip_{key}")
-
-
-def new_excluded_turn_id():
-    return EXCLUDED_TURN_PREFIX + str(uuid.uuid4())
-
-
-def is_marked(session_id, turn_id):
-    if turn_id and str(turn_id).startswith(EXCLUDED_TURN_PREFIX):
-        return True
-    return os.path.exists(marker_path(session_id, turn_id or ""))
-
-
-def mark(session_id, turn_id):
-    try:
-        os.makedirs(MEMORY_DIR, exist_ok=True)
-        with open(marker_path(session_id, turn_id or ""), "a", encoding="utf-8"):
-            pass
-        return True
-    except OSError:
-        return False
-
-
-def turn_id_file(session_id):
-    if session_id:
-        sid = str(session_id)
-        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", sid)[:64]
-        if safe != sid:
-            safe += "-" + hashlib.sha256(sid.encode("utf-8", "surrogatepass")).hexdigest()[:16]
-        return os.path.join(MEMORY_DIR, f"turn_id_{safe}.txt")
-    return TURN_ID_FILE
-
-
-def read_turn_id(session_id):
-    try:
-        with open(turn_id_file(session_id), "r", encoding="utf-8") as f:
-            return f.read().strip() or None
-    except OSError:
-        return None
-
-
-def prompt_excluded(prompt_text):
-    return is_save_refusal(prompt_text) or has_secrets(prompt_text)
-
-
-def strip_images(payload):
+def strip_images(payload: Any) -> str:
+    """マルチモーダル配列（type=='text' の部分と文字列要素）からテキストのみを抽出する。"""
     if payload is None:
         return ""
     if isinstance(payload, str):
         return payload
     if isinstance(payload, list):
-        parts = []
-        for p in payload:
-            if isinstance(p, str):
-                parts.append(p)
-            elif isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str):
-                parts.append(p["text"])
+        parts: list[str] = []
+        for item in payload:
+            if isinstance(item, str):
+                if item:
+                    parts.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") == "text":
+                    t = item.get("text")
+                    if isinstance(t, str) and t:
+                        parts.append(t)
         return "\n".join(parts)
     return ""
 
 
-def extract_text(prompt):
-    if prompt is None:
-        return ""
-    if isinstance(prompt, list):
-        return strip_images(prompt)
-    if not isinstance(prompt, str):
-        return ""
-    s = prompt.strip()
-    if s.startswith("["):
-        try:
-            arr = json.loads(s)
-        except ValueError:
-            return prompt
-        if (isinstance(arr, list) and arr
-                and all(isinstance(x, dict) and isinstance(x.get("type"), str) for x in arr)):
-            return strip_images(arr)
-    return prompt
+def _is_multimodal_block_list(obj: Any) -> bool:
+    """空でないリストかつ全要素が文字列の 'type' キーを持つ dict であるとき True。"""
+    if not isinstance(obj, list) or not obj:
+        return False
+    return all(isinstance(el, dict) and isinstance(el.get("type"), str) for el in obj)
 
 
-def user_prompt_text(text):
-    if text is None:
-        return None
-    s = text.strip()
-    if s.startswith("<system-reminder>"):
-        while s.startswith("<system-reminder>"):
-            end = s.find("</system-reminder>")
-            if end < 0:
-                return None
-            s = s[end + len("</system-reminder>"):].lstrip()
-        rest = s.strip()
-        if not rest or rest.startswith(SYSTEM_PROMPT_PREFIXES):
-            return None
-        return rest
-    if s.startswith(SYSTEM_PROMPT_PREFIXES):
-        return None
+def extract_text(raw: Any) -> str:
+    """文字列・マルチモーダル配列・マルチモーダル配列の JSON 文字列からテキストを取り出す。"""
+    if raw is None:
+        return ""
+    if isinstance(raw, list):
+        return strip_images(raw)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            try:
+                parsed = json.loads(stripped)
+            except Exception:
+                return raw
+            if _is_multimodal_block_list(parsed):
+                return strip_images(parsed)
+        return raw
+    return ""
+
+
+def strip_leading_system_reminders(text: str) -> str:
+    """先頭に続けて並ぶ <system-reminder>...</system-reminder> の塊をすべて取り除く。"""
+    if not text:
+        return ""
+    cur = text
+    while True:
+        m = _LEADING_SYSTEM_REMINDER_RE.match(cur)
+        if not m:
+            break
+        cur = cur[m.end():]
+    return cur.strip()
+
+
+def extract_user_text(payload: Any) -> str:
+    """フックイベント JSON から利用者発言のテキストを取り出し、先頭の system-reminder 塊を除く。"""
+    if not isinstance(payload, dict):
+        return ""
+    raw = payload.get("lastUserInput")
+    if raw is None:
+        raw = payload.get("prompt")
+    if raw is None:
+        raw = payload.get("message")
+    text = extract_text(raw)
+    if text.lstrip().lower().startswith("<system-reminder>"):
+        # 閉じタグがある場合だけ除去する
+        if "</system-reminder>" in text.lower():
+            return strip_leading_system_reminders(text)
     return text
 
 
-def event_session_id(payload):
-    """Antigravity (conversationId) と Claude Code (session_id) の両方を解決する。"""
-    if not isinstance(payload, dict):
-        return None
-    return payload.get("conversationId") or payload.get("session_id") or None
+# --- 保存拒否の判定 ---
+
+_JA_REFUSAL_END = r"(?=[。！!？?\r\n\u0085\u2028\u2029]|です(?:[。！!？?\s\r\n\u0085\u2028\u2029]|$)|$)"
+_JA_EXPLICIT_REFUSAL_END = r"(?=[。！!？?\s\r\n\u0085\u2028\u2029]|です(?:[。！!？?\s\r\n\u0085\u2028\u2029]|$)|$)"
+
+_EN_REFUSAL_PATTERNS = [
+    # "don't / do not / never save/remember/record/store/log/keep this (conversation/turn/reply/...) [in/to memory]"
+    # 対象が this/that/it だけのときや保存先・方法が後ろに続く文は除外するため、文末・句読点終端を要求する
+    re.compile(
+        r"(?:^|[.!?\r\n\u0085\u2028\u2029]\s*)(?:please\s+)?(?:do\s+not|don['’]t|never)\s+"
+        r"(?:save|remember|record|store|log|keep)\s+"
+        r"(?:(?:this|that)\s+(?:conversation|chat|turn|reply|response|message|exchange|prompt|session)|"
+        r"this|that|it|anything|our\s+conversation|my\s+(?:message|reply))"
+        r"(?:\s+(?:in|to)\s+memory)?(?=\s*(?:[.!?,;\r\n\u0085\u2028\u2029]|$))",
+        re.IGNORECASE,
+    ),
+    # "off the record"
+    re.compile(r"\boff\s+the\s+record\b", re.IGNORECASE),
+    # "do not put/keep/save/store/add this/that/it in/to memory"
+    re.compile(
+        r"\b(?:do\s+not|don['’]t|never)\s+(?:put|keep|save|store|add)\s+(?:this|that|it)\s+(?:in|to)\s+memory\b",
+        re.IGNORECASE,
+    ),
+]
+
+_EN_QUESTION_PREFIX_RE = re.compile(
+    r"^\s*(?:why|how|when|where|what|does|did|do|is|are|was|were|can|could|would|should)\b",
+    re.IGNORECASE,
+)
+
+# 日本語: 実装依頼（関数・コード・結果・ファイル・ログ・ブラウザ等）の除外判定用
+_JA_CODE_SUBJECT_RE = re.compile(
+    r"(?:この|その|該当の?)?(?:関数|メソッド|クラス|コード|スクリプト|処理|結果|ファイル|データ|値|ログ|変数|配列|オブジェクト|ブラウザ|トークン)"
+    r"(?:は|には|を|に|の).*(?:保存|記録|記憶)しないで"
+)
+
+_JA_REFUSAL_PATTERNS = [
+    # 対象が会話・返答そのものである明示的な拒否
+    re.compile(
+        r"(?:この(?:会話|やり取り|やりとり|ターン|発言|メッセージ|返答|回答|内容|話)|これ|今回|今の(?:話|会話|やり取り))"
+        r"(?:の|は|を)?(?:保存|記憶|記録)(?:は|を)?"
+        r"(?:しないで(?:ください|ほしい|ね|よ)?|やめて(?:ください)?|止めて(?:ください)?|不要|なし|禁止)"
+        + _JA_EXPLICIT_REFUSAL_END
+    ),
+    # 対象を書かずに言い切る表現（文頭または句点直後から始まり、文末で終わる）
+    re.compile(
+        r"(?:^|[。！!？?\r\n\u0085\u2028\u2029]\s*)"
+        r"(?:(?:記憶に|メモリに)残さないで|覚えないで|記憶しないで|記録しないで|保存しないで)"
+        r"(?:ください|ほしい|ね|よ)?"
+        + _JA_REFUSAL_END
+    ),
+    re.compile(r"オフレコ(?:で|にして|お願い)"),
+]
 
 
-def event_prompt(payload):
-    """Antigravity (lastUserInput) と Claude Code (prompt / message) の両方を解決する。"""
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("lastUserInput") is not None:
-        return payload.get("lastUserInput")
-    prompt = payload.get("prompt")
-    return payload.get("message") if prompt is None else prompt
-
-
-def event_text(payload):
-    raw_text = extract_text(event_prompt(payload))
-    return user_prompt_text(raw_text) if raw_text.strip() else raw_text
-
-
-_UNSET = object()
-
-
-def current_event_excluded(payload, text=_UNSET):
-    if text is _UNSET:
-        text = event_text(payload)
-    if text is not None and prompt_excluded(text):
-        return True
-    return payload_has_secrets({k: v for k, v in payload.items() if k not in PREV_REPLY_KEYS})
-
-
-def prev_reply_excluded(payload):
-    if all(payload.get(k) is None for k in PREV_REPLY_KEYS):
+def is_save_refusal(text: str) -> bool:
+    """日本語・英語の明示的な保存拒否かを判定する。質問やコード実装依頼は False。"""
+    if not text or not text.strip():
         return False
-    sid = event_session_id(payload)
-    return is_marked(sid, read_turn_id(sid)) or any(payload_has_secrets(payload.get(k)) for k in PREV_REPLY_KEYS)
+    # Unicode 改行でセグメント化して判定
+    segments = [seg.strip() for seg in _UNICODE_LINEBREAK_RE.split(text) if seg.strip()]
+    for seg in segments:
+        # 疑問文（質問）は保存拒否ではない
+        if seg.endswith("?") or seg.endswith("？"):
+            if _EN_QUESTION_PREFIX_RE.match(seg):
+                continue
+        # 英語パターン
+        for pat in _EN_REFUSAL_PATTERNS:
+            if pat.search(seg):
+                # 疑問文の途中に "why does ... never save ..." がある場合は除外
+                if seg.endswith("?") and _EN_QUESTION_PREFIX_RE.match(seg):
+                    continue
+                return True
+        # 日本語パターン（関数・結果などの実装依頼は除外）
+        if _JA_CODE_SUBJECT_RE.search(seg):
+            continue
+        for pat in _JA_REFUSAL_PATTERNS:
+            if pat.search(seg):
+                return True
+    return False
 
 
-def without_prev_reply(payload):
-    return {k: v for k, v in payload.items() if k not in PREV_REPLY_KEYS}
+# --- 資格情報の判定 ---
+
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+
+_SERVICE_TOKEN_PATTERNS = [
+    re.compile(r"\bsk-(?:ant-[A-Za-z0-9_-]{16,}|proj-[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]{20,})\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
+]
+
+_BEARER_RE = re.compile(r"\bBearer\s+([A-Za-z0-9._~+/=-]{16,})", re.IGNORECASE)
+
+_SECRET_KEY_NAME_RE = re.compile(
+    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+    r"client[_-]?secret|secret[_-]?key|private[_-]?key|secret|password|passwd|pwd|"
+    r"token|パスワード|シークレット|APIキー|アクセストークン)",
+    re.IGNORECASE,
+)
+
+# テキスト中のキー=値 / "key": "value" / key: `value` / パスワード：値 形式
+# 英語キー名の直前に英数字・_ を許さない（max_token 等を除外）
+_ASSIGNMENT_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:["'`]?)(?P<key>api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"""
+    r"""client[_-]?secret|secret[_-]?key|private[_-]?key|secret|password|passwd|pwd|"""
+    r"""token|パスワード|シークレット|APIキー|アクセストークン)(?:["'`]?)"""
+    r"""\s*(?:[:=：]|は)\s*"""
+    r"""(?P<val>"[^"\r\n]+"|'[^'\r\n]+'|`[^`\r\n]+`|[^\s,;\r\n]+)""",
+    re.IGNORECASE,
+)
+
+_CODE_FUNC_CALL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*\(")
+_CODE_ATTR_CHAIN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
+
+_DUMMY_PREFIXES = (
+    "your_", "your-", "replace_", "replace-", "example", "dummy", "placeholder",
+    "changeme", "change_me", "change-me", "redacted", "sample_", "test_key",
+    "xxx", "todo", "<",
+)
+
+_ENV_REF_RE = re.compile(
+    r"^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%|"
+    r"os\.environ|os\.getenv|process\.env|ENV\[)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_secret_value(raw_val: str, *, allow_code_like: bool = False) -> bool:
+    """§4.5 の規則に従い、値が『秘密らしい値』かを判定する。"""
+    if not raw_val:
+        return False
+    val = raw_val.strip()
+    # 外側の引用符・バッククォートを剥がす
+    was_quoted = False
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"', "`"):
+        val = val[1:-1].strip()
+        was_quoted = True
+
+    # コードの式（関数呼び出し・添字/型注釈・属性参照）は秘密らしい値にしない
+    if not allow_code_like and not was_quoted:
+        if _CODE_FUNC_CALL_RE.match(val) or val.endswith(")"):
+            return False
+        if "[" in val and "]" in val:
+            return False
+        if _CODE_ATTR_CHAIN_RE.fullmatch(val):
+            return False
+
+    # 末尾の句読点を落とす
+    val = val.rstrip(".,;)]}")
+    if len(val) < 6:
+        return False
+    # 空白や非 ASCII（日本語の説明文など）を含む場合は秘密値ではない
+    if any(ch.isspace() or ord(ch) > 127 for ch in val):
+        return False
+    # 環境変数参照は除外
+    if _ENV_REF_RE.match(val):
+        return False
+    lower = val.lower()
+    if any(lower.startswith(p) for p in _DUMMY_PREFIXES):
+        return False
+    # 同一文字の繰り返し（xxxxxx, ****** 等）はダミー
+    if len(set(lower)) <= 2:
+        return False
+
+    # §4.5: 6文字以上で、
+    # (1) 数字か記号を含む
+    has_digit_or_sym = any(not ch.isalpha() for ch in val)
+    if has_digit_or_sym:
+        return True
+    # (2) 語の中で大文字と小文字が混ざる（先頭だけ大文字 Titlecase は普通の語なので除外）
+    has_upper = any(ch.isupper() for ch in val)
+    has_lower = any(ch.islower() for ch in val)
+    if has_upper and has_lower:
+        is_title_only = val[0].isupper() and val[1:].islower()
+        if not is_title_only:
+            return True
+    # (3) 16文字以上
+    if len(val) >= 16:
+        return True
+    return False
+
+
+def has_secrets(text: str) -> bool:
+    """テキスト内に秘密鍵・サービストークン・Bearer・秘密らしい代入値があるか判定する。"""
+    if not text:
+        return False
+    if _PRIVATE_KEY_RE.search(text):
+        return True
+    for pat in _SERVICE_TOKEN_PATTERNS:
+        if pat.search(text):
+            return True
+    for m in _BEARER_RE.finditer(text):
+        if _looks_like_secret_value(m.group(1), allow_code_like=True):
+            return True
+    for m in _ASSIGNMENT_RE.finditer(text):
+        if _looks_like_secret_value(m.group("val")):
+            return True
+    return False
+
+
+def payload_has_secrets(obj: Any, *, exclude_keys: Iterable[str] = ()) -> bool:
+    """イベント JSON 全体（入れ子の dict/list を含む）に資格情報があるか判定する。"""
+    excluded = set(exclude_keys)
+
+    def _walk(node: Any, key_name: Optional[str] = None) -> bool:
+        if isinstance(node, str):
+            if key_name and _SECRET_KEY_NAME_RE.fullmatch(key_name.strip()):
+                if _looks_like_secret_value(node):
+                    return True
+            return has_secrets(node)
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str) and k in excluded:
+                    continue
+                if _walk(v, key_name=k if isinstance(k, str) else None):
+                    return True
+            return False
+        if isinstance(node, list):
+            for item in node:
+                if _walk(item):
+                    return True
+            return False
+        return False
+
+    return _walk(obj)
+
+
+def current_event_excluded(payload: Any, user_text: Optional[str] = None) -> bool:
+    """PreInvocation イベント（今のターン）が除外対象かを判定する。
+    last_assistant_message は前ターンの応答なのでここからは除く。
+    """
+    text = extract_user_text(payload) if user_text is None else user_text
+    if is_save_refusal(text) or has_secrets(text):
+        return True
+    if payload_has_secrets(payload, exclude_keys=("last_assistant_message",)):
+        return True
+    return False
+
+
+TRANSCRIPT_TAIL_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _read_jsonl_tail_dicts(path: str, max_bytes: int = TRANSCRIPT_TAIL_MAX_BYTES) -> list[dict[str, Any]]:
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        start = max(0, size - max_bytes)
+        f.seek(start)
+        raw = f.read()
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.split("\n")
+    if start > 0 and lines:
+        lines = lines[1:]
+    objs: list[dict[str, Any]] = []
+    for ln in lines:
+        ln = ln.rstrip("\r")
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                objs.append(obj)
+        except Exception:
+            continue
+    return objs
+
+
+def _resolve_ag_full_content(transcript_path: str, step_index: Any) -> Optional[str]:
+    if step_index is None:
+        return None
+    full_path = os.path.join(os.path.dirname(os.path.abspath(transcript_path)), "transcript_full.jsonl")
+    if not os.path.isfile(full_path):
+        return None
+    try:
+        for obj in reversed(_read_jsonl_tail_dicts(full_path)):
+            if obj.get("step_index") == step_index:
+                c = obj.get("content")
+                if isinstance(c, str):
+                    return c
+    except Exception:
+        return None
+    return None
+
+
+def extract_stop_reply_from_transcript(transcript_path: Optional[str], *, is_antigravity: bool) -> Optional[str]:
+    """Stop フック用にトランスクリプトから直近の応答テキストを抽出する（標準ライブラリのみ）。"""
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return None
+    try:
+        entries = _read_jsonl_tail_dicts(transcript_path)
+    except Exception:
+        return None
+
+    if is_antigravity:
+        last_user_pos = -1
+        for i, obj in enumerate(entries):
+            if obj.get("type") == "USER_INPUT":
+                last_user_pos = i
+        search_slice = entries[last_user_pos + 1 :] if last_user_pos >= 0 else entries
+        for obj in reversed(search_slice):
+            if obj.get("type") == "PLANNER_RESPONSE":
+                content = obj.get("content")
+                trunc = obj.get("truncated_fields")
+                if isinstance(trunc, list) and "content" in trunc:
+                    full = _resolve_ag_full_content(transcript_path, obj.get("step_index"))
+                    if full is not None:
+                        content = full
+                if isinstance(content, str) and content.strip():
+                    return content
+        return None
+
+    for obj in reversed(entries):
+        if obj.get("isSidechain") or obj.get("isMeta"):
+            continue
+        if obj.get("type") != "assistant":
+            continue
+        msg = obj.get("message")
+        raw_content = msg.get("content") if isinstance(msg, dict) else obj.get("content")
+        txt = extract_text(raw_content)
+        if not txt or not txt.strip():
+            continue
+        stripped = txt.lstrip()
+        if (
+            stripped.startswith("[Request interrupted by user")
+            or stripped.startswith("<command-")
+            or stripped.startswith("<local-command-")
+        ):
+            continue
+        return txt
+    return None
+
+
+def stop_event_excluded(payload: Any, assistant_text: Optional[str] = None) -> bool:
+    """Stop イベントの応答が資格情報（または利用者発言の保存拒否）により除外対象かを判定する。
+    返答本文には保存拒否の判定をかけない（§4.5）。
+    """
+    if isinstance(payload, dict):
+        user_txt = extract_user_text(payload)
+        if user_txt and is_save_refusal(user_txt):
+            return True
+    if assistant_text and has_secrets(assistant_text):
+        return True
+    if payload_has_secrets(payload):
+        return True
+    return False
+
+
+# --- 除外マーカー管理 ---
+
+
+def skip_marker_path(session_id: Optional[str], turn_id: Optional[str], memory_dir: Optional[str] = None) -> str:
+    """(session_id, turn_id) に対応する .memory/skip_<sha256> のパスを返す。"""
+    mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+    raw = f"{session_id or ''}\x00{turn_id or ''}".encode("utf-8", errors="surrogatepass")
+    digest = hashlib.sha256(raw).hexdigest()
+    return os.path.join(mdir, f"skip_{digest}")
+
+
+def write_skip_marker(session_id: Optional[str], turn_id: Optional[str], memory_dir: Optional[str] = None) -> bool:
+    """除外マーカーファイルを作成する。成功で True、失敗で False。"""
+    try:
+        mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+        os.makedirs(mdir, exist_ok=True)
+        path = skip_marker_path(session_id, turn_id, memory_dir=mdir)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("")
+        return True
+    except Exception:
+        return False
+
+
+def clear_empty_turn_skip_marker(session_id: Optional[str], memory_dir: Optional[str] = None) -> None:
+    """新しい turn_id の書き込み成功時に、古い空 turn_id フォールバックマーカーがあれば削除する。"""
+    path = skip_marker_path(session_id, "", memory_dir=memory_dir)
+    if os.path.exists(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def is_turn_excluded(session_id: Optional[str], turn_id: Optional[str], memory_dir: Optional[str] = None) -> bool:
+    """turn_id が 'skip-' で始まるか、対応する (session_id, turn_id) の skip_ マーカーが存在すれば True。
+    注意: turn_id が非空の通常ターンでは空文字マーカーを参照しない（セッション全体の誤除外を防止）。
+    """
+    if turn_id and turn_id.startswith("skip-"):
+        return True
+    path = skip_marker_path(session_id, turn_id, memory_dir=memory_dir)
+    if os.path.exists(path):
+        return True
+    return False

@@ -1,1 +1,1 @@
-"""N3MemoryCore Free for Antigravity core database and processing layers."""
+"""N3MemoryCore core package."""
