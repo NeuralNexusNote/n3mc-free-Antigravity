@@ -6,64 +6,51 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [1.9.5] - Unreleased
 
+### Added
+- **Optional connection to another N3MC server on the same PC**: with
+  `connect_server_port` and `connect_server_root` in `config.json`, searches
+  and saves go to another N3MC Free or Pro server (for example the edition
+  for another AI agent) after its data folder is checked. Nothing is written
+  to this folder's DB, there is no fallback to it, and the other server is
+  never started or stopped. Off by default.
+
 ### Removed
 - **The CPU cross-encoder rerank (specification §5, step 5b) and the judgement that gives no Top matches for a
-  fact question that no stored record answers (step 6b) are removed** (along with the extra Antigravity-only
-  fact candidate filter in `core/processor.py`). The rerank model (`hotchpotch/japanese-reranker-xsmall-v2`,
-  about 150 MB) is no longer downloaded or loaded by the server. The settings `rerank_enabled`,
-  `rerank_model`, `rerank_alpha`, `rerank_candidates`, `rerank_query_chars`, `evidence_gate_enabled`,
-  `evidence_min_rerank` and `evidence_min_rerank_latin` are gone, and `/search` no longer returns
-  `"no_evidence"`. A `config.json` that still holds these keys keeps working; they are not read.
+  fact question that no stored record answers (step 6b) are removed.** The rerank model
+  (`hotchpotch/japanese-reranker-xsmall-v2`, about 150 MB) is a Japanese-specialised model and was downloaded on
+  the first start. Nothing is downloaded for them any more, and the server no longer loads a rerank model. The
+  settings `rerank_enabled`, `rerank_model`, `rerank_alpha`, `rerank_candidates`, `rerank_query_chars`,
+  `evidence_gate_enabled`, `evidence_min_rerank` and `evidence_min_rerank_latin` are gone, and `/search` no longer
+  returns `"no_evidence"`. A `config.json` that still holds these keys keeps working; they are not read.
   The ordering of the Top matches is as in 1.9.3; the other 1.9.4 changes (the weak-related bonus, no chunk twice,
   and the fixes) stay.
 
 ### Fixed
-- **Plain words after `password:` / `api_key:` (e.g. `password: required`, `api_key: string`) are no longer
-  treated as credentials** (`exclusion.has_secrets`).
-- **Default `AGENT_NAME` in `n3memory.py` changed from `"claude-code"` to `"antigravity"`.**
+- **Antigravity hook registration and labels**: hooks register under `~/.gemini/config/hooks.json`
+  (`"n3memorycore-free-antigravity"` top-level key, `PreInvocation` and `Stop`), and the default `agent_name`
+  is `"antigravity"`.
 - **Leading UTF-8 BOM in `.agents/rules/n3mc-behavior.md` is stripped before checking the version marker**
   (`_ensure_behavior_md`), preventing false hand-edited notices.
-- **Specifications (EN / JP) and READMEs updated** to match actual Antigravity hook payloads (`PreInvocation` /
-  `Stop`), `injectSteps` output, `hooks.json` paths, and `antigravity` labels.
-- **Sentence-level save refusal evaluation (`exclusion.is_save_refusal`)**: Japanese implementation-request
-  exclusion (`_JA_CODE_SUBJECT_RE`) is now scoped within the same clause (never crossing sentence boundaries,
-  commas, or line breaks), and independent explicit refusals (e.g. `このファイルの説明です。この会話は保存しないでください。`)
-  take priority while pure implementation requests remain saved.
-- **Turn-ID write failure isolation (`cmd_hook_submit` / `cmd_save_turn`)**: when `_write_turn_id` fails, the turn
-  is not finalized (`turn_key` is kept unchanged and `turn_pending` is retained), `Stop` never adopts a stale
-  `turn_id` file (it retries confirming `pending["turn_id"]`, or skips saving with a body-free notice if
-  unrecoverable), and next-turn rescue pairs replies with the unconfirmed `pending["turn_id"]`.
-- **Hybrid search & version-ordering tuning (`core/database.py`, `core/processor.py`, `DEFAULT_CONFIG`)**:
-  added English stopword filtering in FTS query construction, BM25 normalization floor (`bm25_norm_scale: 8.0`),
-  tuned `vector_min_cos` (`0.815`) with cross-script offset (`cross_lang_cos_delta: 0.015`), baseline margin check
-  (`vector_min_margin: 0.015`), combined vector+FTS pass (`hybrid_min_cos: 0.795`, `hybrid_min_bm25: 7.0`),
-  stricter FTS-only promotion (`fts_only_min_bm25: 12.0`, `fts_only_min_cos: 0.75`), and shorter-revision version
-  ordering (`version_sim_threshold: 0.92`, `version_min_chars: 40`).
-- **CPU-only fact evidence verification (`fact_evidence_gate_enabled`, specification §5 step 5b)**:
-  demotes related-only records that lack support for an unregistered fact's explicit identifier, expected value
-  shape, or subject–attribute pair from `## Top matches` to `## Possibly related (weak matches — may be unrelated)`
-  (and excludes them from supplementary Q-A exchanges) without extra models or CLI/hook schema changes.
+- **Plain words after `password:` / `api_key:` (e.g. `password: required`, `api_key: string`) are no longer
+  treated as credentials** (`exclusion.has_secrets`).
+- **Sentence-level save refusal evaluation (`exclusion.is_save_refusal`)**: implementation-request exclusions
+  are scoped within the same clause, and independent explicit refusals take priority while pure implementation
+  requests remain saved.
+- **Turn-ID write failure isolation**: when writing the `turn_id` file fails, `turn_key` is kept unchanged and
+  `turn_pending` is retained so `Stop` never adopts a stale `turn_id` file.
 
 ### Docs
-- Specifications (EN / JP): the restart request in §6 now goes at the very end of the completion report with nothing
-  following it; §7 now notes the memory system design facts (no automatic deletion/replacement/merging).
-- README (EN / JP): added comparison with note-based memory (Obsidian and similar); Requirements now list the
-  generation effort of Method A — about 9,000 lines of Python with the tests, which takes time and consumes a lot of
-  usage (tokens); the setup time is now "about 30 minutes to 1 hour" (a measured run took about 36 minutes); the
-  Requirements and "About this project" sections come right after the disclaimer, before "How It Works". No change
-  to the code.
+- README (EN / JP): the requirements now list the generation effort of Method A — about 9,000 lines of Python
+  with the tests, which takes time and consumes a lot of usage (tokens). No change to the code.
+- README (EN / JP): the setup time is now "about 30 minutes to 1 hour", and the Requirements and "About this project" sections come right after the disclaimer, before "How It Works".
+- README (EN / JP): the top now gives what a reader needs before deciding — who it is for, what you get, what you do,
+  what it costs, where the memory lives, when it is not a fit, and the license — followed by the shortest way to
+  start. A table for choosing among the N3MemoryCore products is added. The comparison with Lite names generation
+  from the specification as the primary setup, and "What is saved" names the turns that are not saved (a save
+  refusal, a secret-looking value). The Features table no longer cites `top_matches_max` and `min_results` as a
+  cap. No change to the code or the specification.
 
-## [1.9.4] - 2026-12-02
-
-### Added (Antigravity Edition)
-- **Ported v1.9.4 to Antigravity**: Cross-encoder CPU reranking, evidence gate, pair deduplication,
-  shared `exclusion.py` (save refusal & credential filtering), `ensure_ascii=True` audit logging,
-  line-based code fence pairing, clock-based 60s server wait, `shell_path` quoting, WAL sidecar hold,
-  and SQLite online backup — combined with native Antigravity `PreInvocation`/`Stop` hooks
-  (`~/.gemini/config/hooks.json`), turn-key deduplication, `transcript.jsonl`/`transcript_full.jsonl`
-  parsing, connection mode to main N3MC servers, Claude Code payload dual compatibility, and full
-  package isolation (`n3memorycore-free-antigravity`, port `18527`, `~/.n3mc-free-antigravity`).
-- **Model naming updated**: Specification and workflow guides updated for Antigravity (Neon / Carbon).
+## [1.9.4] - 2026-12-01
 
 ### Added
 - **Cross-encoder rerank on the CPU (specification §5, step 5b).** After the existing ranking has chosen and
@@ -162,8 +149,11 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`--search` and `--buffer` take a value that starts with `-`.** `--search
   "--force"` ended with `expected one argument`; such a value is now passed as
   the option's value unless it is one of the options.
-- **Search settings follow the specification defaults (`vector_min_cos: 0.85`, etc.).**
-  Extra non-spec search settings that existed in older upstream Free code are not present in this edition.
+- Search (code only, not in the spec): a question of 1 or 2 terms (`Lincoln`,
+  `Lemon Squeezy`) could never meet `kw_only_min_terms` 3, so a record that
+  holds those words was only a weak match; such a question now needs all of
+  its terms. The terms are counted without the role prefix and
+  `[code omitted]`, as in the full-text index.
 - The specification no longer says that chunks dropped by the per-`turn_id`
   cap of 2 always appear in `pairs`: they appear only when their exchange is
   selected for `pairs` and fits within `pair_max_chars`; otherwise the
@@ -206,10 +196,32 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - A row that collapses identical content now takes every value except its ranking values from the newest
   record (before, only id, timestamp, turn_id, agent_name, session_id and rowid were moved).
-- **Search settings follow the specification (`N3MemoryCore_v1.9.5_Free_EN.md`, §3 `config.json`).**
-  Default values are `vector_min_cos` 0.85, `min_score` 0.2, `relative_min_score_ratio` 0.6,
-  `search_result_limit` 20, `min_results` 3, `pair_top_n` 3, `pair_max_chars` 3000,
-  `pair_dedupe_enabled` true, and `weak_related_bonus` 0.025. Non-spec search overrides are not enabled.
+- **Search improvements on by default (code only, not in the spec).** The
+  code was generated again from the specification, which dropped the search
+  settings of 1.9.1; they are back, with one more:
+  - `vector_min_cos` 0.82 (spec 0.85)
+  - `fts_stopwords` (true): English function words (`the`, `is`, `of`, ...)
+    are not keyword terms
+  - `kw_only_min_terms` (3): a record found only by the keywords needs 3
+    question terms to be a Top match
+  - `top_matches_max` (5): at most 5 Top matches
+  - `cross_lang_min_cos` (0.80): the closest record in the other script
+    (Japanese / English) can be a Top match
+  - new: `semantic_rescue_min_cos` (0.80) and `semantic_rescue_margin` (0.02):
+    the closest exchange is a Top match below `vector_min_cos` when it is at
+    least 0.80 and ahead of every other exchange by 0.02
+  - new: `top_matches_session_max` (2): at most 2 Top matches from the current
+    session, whose records are already in Claude's context; the other slots go
+    to other sessions, and slots they leave free go back to the current session
+    (a search without a session is not capped)
+
+  A `config.json` written before keeps its own `vector_min_cos`; missing keys
+  are added with their defaults. `vector_min_cos` 0.85, `fts_stopwords` false
+  and 0 for the other settings restore the spec's search. On the project's
+  test set (65 questions): right record first 32 → 39 of 50, within the first
+  3: 38 → 45, cross-language within the first 3: 0 → 7 of 10, unanswerable
+  questions with an unrelated record: 9 → 2 of 15. Code generated from the
+  specification does not have these settings.
 - **Weak matches of the same story come first (specification §5, step 7).**
   New setting `weak_related_bonus` (0.025; `0` turns it off). When the weak
   matches fill up to `min_results`, words that two or more distinct exchanges
@@ -299,8 +311,15 @@ README shown on PyPI.
 - The code and tests were generated again from the v1.9.1 spec; the tests now
   follow the layout of spec §7 (12 files).
 
-### Changed (2026-11-22)
-- Search settings remain aligned with the specification (`vector_min_cos` 0.85).
+### Changed (2026-11-22, not in the spec)
+- **Search settings on by default**: `vector_min_cos` 0.82 (spec 0.85), and the
+  new `fts_stopwords` (true), `kw_only_min_terms` (3), `top_matches_max` (5) and
+  `cross_lang_min_cos` (0.80). See README "Search settings on by default". A
+  `config.json` written before keeps its `vector_min_cos`; the new keys are
+  added with their defaults. Writing the spec values restores the spec's search.
+  On the project's test set: right record first 31 → 38 of 50 questions,
+  unanswerable questions with an unrelated record 9 → 2 of 15; same-language
+  right record within the first 3: 39 → 37 of 40.
 
 ### Changed in the spec (2026-11-22)
 - Python itself is installed by the user (Claude Code sees it only after the

@@ -7,7 +7,7 @@
 >
 > **対象ユーザー**: セッションをまたいで持続する検索可能な記憶を、CLAUDE.md を手動で管理せずに実現したい Antigravity ユーザー。
 >
-> **動作確認環境**: Antigravity / Windows 11・Ubuntu
+> **動作確認環境**: Antigravity / Windows 11
 
 ## ⚠️ 免責事項・配布条件
 
@@ -167,7 +167,8 @@ n3mc-free-Antigravity/                       # リポジトリルート
 │   ├── __init__.py
 │   ├── conftest.py
 │   ├── test_safe_path.py                    # 安全なインポートパス: 今のフォルダのファイルが N3MC の中で動かない（モデル不要、§7）
-│   ├── test_antigravity_integration.py      # Antigravity 固有テスト: 名前分離、hooks.json、ターンキー、transcript、接続モード、Claude Code 互換
+│   ├── test_antigravity_integration.py      # Antigravity 固有テスト: 名前分離、hooks.json、ターンキー、transcript、Claude Code 互換
+│   ├── test_connected_mode.py               # つなぐ形のテスト（モデル不要）
 │   ├── test_api.py
 │   ├── test_database.py
 │   ├── test_dedup_concurrent.py             # 同じターンの同じ文を同時に 2 回保存する（モデル不要、§7 Layer 1）
@@ -434,20 +435,6 @@ from .paths import AUDIT_LOG, python_cmd
 - `code_version`: パッケージ `n3memorycore_free_antigravity` のすべての `.py` ファイル（`__pycache__` を除く。パッケージの中の相対パス（区切りは `/`）の順に、相対パスと内容を入れる）と、`config.json` の中身（JSON として読めたら、キーの順に並べ直して `json.dumps(..., sort_keys=True)` したもの。読めなければ生のバイト列）をまとめた SHA-256 の先頭 16 桁。**空白やキーの順だけの違いでは変わらない。** ファイルを 3 つ（`n3memory.py`・`core/database.py`・`core/processor.py`）に限ると、`paths.py` などほかのファイルだけを直した更新でサーバーが入れ替わらず、古いコードのまま動き続ける。`_load_config` が `config.json` を書き直した場合は計算し直す。**サーバーは自分の `code_version` を、動くための設定に `_load_config` が使ったのと同じ `config.json` の内容（読んだバイト列。キーを補って書いたときは書いた内容）から計算し、ファイルを開き直さない。** そのため、その読み取りのあとに変えると、クライアントの値と違い、サーバーは stale として入れ替わる（2 回目の読み取りがあると、その間に変えたとき、古い設定で動くサーバーが新しいハッシュを返し、入れ替わらず、変更が反映されない）。
 - `pid`: サーバープロセスの PID。
 
-#### 本体の常駐サーバーへの接続（§3.7）
-
-N3MemoryCore の Antigravity 版は、**ふだんは単独で動作（ポート `18527` の常駐サーバーと `~/.n3mc-free-antigravity/` 配下の DB）** しますが、設定によって本体の常駐サーバー（FastAPI：本体 Claude Code 用 Free のポート `18520` や Pro のポート `18521` など）に接続し、Claude Code や Codex と同じ記憶を共有することも可能です。
-
-| 項目 | 仕様 |
-|---|---|
-| **設定** | `config.json` に接続先のポートと接続先のデータフォルダの絶対パスを記述します（例: `"connect_server_port": 18520`、`"connect_server_root": "C:/Users/<you>/.n3mc"`）。**両方のキーが存在するときのみ接続モードが有効**になります。どちらかが欠けているか null の場合は単独モードで動きます。 |
-| **相手の確認** | `GET /health` を呼び出し、`root` が `connect_server_root` と一致するときのみ利用します（`os.path.normcase(os.path.abspath(...))` で比較）。**`code_version` は比較しません**（相手は別コードのため常に異なります）。 |
-| **相手のサーバーへの不干渉** | **接続先のサーバーを停止、再起動、`/shutdown` 送信してはなりません。** `ensure_server` の「古い自サーバーなら終了して再起動」ルールは、接続先には絶対に適用しません。 |
-| **送信先** | 自動保存（フック）および手動保存（`--buffer` / `--buffer -`）は接続先の `POST /buffer`、検索は `POST /search` に送信します。`agent_name`（`"antigravity"` または `"claude-code"`）、`session_id`、`turn_id` を送信します。 |
-| **接続先が停止しているとき** | 検索は「memory search unavailable」を出力します（PreInvocation の出力にはプレースホルダー内に `> ⚠️ N3MC notice: Connected N3MC server is not reachable.` の通知行を含めます）。自動保存・手動 `--buffer` ともに、発言と応答は自環境の `audit.log` のみに残し、記憶の分裂を防ぐためローカル DB への直接書き込みやローカルサーバーの独自起動は行わず、失敗（`saved=0, failed>0`）としてオフライン分離を徹底します。接続先サーバーを勝手に起動しようともしません。通知（`connect_server_unavailable`）で接続先が停止していることを知らせます。 |
-| **接続時の自サーバー** | 接続モード時は自サーバーを起動しません。`Stop` フックのクリーンアップのうち DB に触れる処理はスキップし、`--repair` も自サーバーを起動せずスキップします（接続先の N3MC 側で実行します）。 |
-| **読み取りコマンド（`--show-turn`、`--list`、`--recall-thread`）** | 接続モード有効時、`--show-turn <turn_id>`、`--list`、`--recall-thread` は接続先データフォルダの DB（`connect_server_root/.memory/n3memory.db`）を読み取り専用モード（`mode=ro`）で直接読み取ります（PRAGMA の変更や拡張の読み込みは行いません）。接続先 DB にアクセスできない場合は標準エラー出力にエラーを表示し、ローカル DB への黙ったフォールバックは行いません。 |
-
 #### サーバーの確認と入れ替え（`ensure_server`）
 
 CLI は `/health` の応答を次のように判定する（`_health_decision(health)`。戻り値は `'ok'`・`'stale'`・`'foreign'`・`'legacy'`・`'none'` のどれか）。この確認をするのは、サーバーを使うコマンド（`--buffer`・`--search`・`--repair`・`--hook-submit`・`--save-claude-turn`）だけで、自分の DB を直接読む `--list`・`--recall-thread`・`--show-turn` と、`--stop`・`--init` では行わない:
@@ -494,9 +481,30 @@ CLI は `/health` の応答を次のように判定する（`_health_decision(he
 - `--repair` は何もせずに戻り、理由を stderr に 1 行出す。`/repair` も送らない。
 - `--list`・`--recall-thread`・`--show-turn` はもともと自分の DB を直接読むので、そのまま動く。
 
+#### 同じ PC のほかの N3MC のサーバーにつなぐ(任意)
+
+既定では、このフォルダは自分の記憶を持つ(**単独の形**)。同じ PC ですでに動いているほかの N3MC Free または Pro(SQLite)の記憶を共有したいとき(ほかの AI エージェント用の版を含む)は、`config.json` に 2 つのキーを両方書く:
+
+```json
+  "connect_server_port":  18521,
+  "connect_server_root":  "C:/Users/<you>/.n3mc-pro"
+```
+
+`connect_server_port` はつなぎ先の `server_port`(1〜65535 の整数。真偽値は不可)、`connect_server_root` はつなぎ先のデータフォルダ(その `HOME_DIR`)の絶対パス。既定はどちらも `null`。この 2 つは `_config_value_ok` ではなく、ここで確かめる。
+
+- **どちらの形か**: 両方 `null` → 単独の形。両方が正しい値で、root がこのフォルダ自身の `HOME_DIR` でない → **つなぐ形**。それ以外(片方だけ、型の違い、相対パス、自分自身の root)→ 単独の形のまま、知らせ `connection_incomplete`(「connect_server_port and connect_server_root must both be set to valid values to share another N3MC server's memory. This folder keeps its own memory until then.」)を出す。両方が正しい値になるか、両方 `null` になったら知らせを消す。
+- **毎回つなぎ先を確かめる**: 検索と保存の前に毎回、`http://127.0.0.1:<connect_server_port>` に `GET /health` を送り(プロキシを通さない、`Host: 127.0.0.1:<connect_server_port>`、5 秒)、`root` と `connect_server_root` を `os.path.normcase(os.path.abspath(...))` でそろえて比べる。`code_version` は比べない。つなぐのは `127.0.0.1` だけ。
+- **検索と保存**: フックと `--search` は普段の `POST /search` の本文を、フックと `--buffer` は普段の `POST /buffer` の本文を、つなぎ先に送る。保存には、この製品の `agent_name`、フックの `session_id` と `turn_id`、このフォルダの `local_id` を付ける。`owner_id` は送らず、つなぎ先の持ち主を使わせる。結果はつなぎ先の順位付けと設定で決まり、このフォルダの検索の設定は使わない。
+- **プロジェクト**: フックにプロジェクトのフォルダがあるときは、保存で `project` も送る。値は、そのフォルダの Git の最上位のフォルダ名(`git rev-parse --show-toplevel`、2 秒まで)、Git のリポジトリの中でなければそのフォルダ自身の名前。プロジェクトのフォルダがないときは送らない。Pro のつなぎ先は記録し、Free のつなぎ先は使わない。このフォルダの DB には記録しない。
+- **このフォルダの DB には何も入れない**: つなぐ形では、保存をこのフォルダの DB に書かない。フックはこのフォルダのサーバーを起動しない。`audit.log` は普段どおりこのフォルダに書く(§5.1)。
+- **つなぎ先が使えないとき**(応答がない、エラー、`root` が違う): 検索も保存もせず、このフォルダの DB にも書かない。知らせ `shared_server_unavailable`(「The N3MC server set in connect_server_port/connect_server_root (<root>, port <port>) is not answering or belongs to another folder. This turn was neither searched nor saved; it is kept only in audit.log.」)を出し、理由を 1 行 stderr に出し、検索の結果の代わりに `# Recalled Memory Context\n\n_(memory search unavailable: the connected N3MC server is not available)_\n` を出す。そのターンの文は `audit.log` に残る。
+- **つなぎ先を管理しない**: つなぎ先を起動・停止・再起動・置き換えしない。`/shutdown`・`/repair`・`/reembed` も送らない。`--repair`・`--reembed` は、このフォルダの DB だけを扱うので、つなぐ形では `This command works on this folder's own memory; it is not available while connect_server_port and connect_server_root are set.` を stderr に出して終了 1 にする。`--list`・`--show-turn`・`--recall-thread` は、このフォルダの DB を読むまま。共有している記録を読む・管理するときは、つなぎ先の製品のコマンドを、そのデータフォルダを指定して使う。
+- **自動では写さない**: このフォルダとつなぎ先のあいだで、記録を写したり移したりしない。前の記録を移すときは、受け取る側の製品の取り込みや移行のコマンドを使う(Free 自身にはない。受け取る側がどの ID を残すかを確かめる)。
+- **バックアップ**: つなぎ先はつなぎ先の手順で、このフォルダの `audit.log` は別に取る。
+
 #### 知らせ（`_notify`）
 
-人が何かをする必要がある知らせ（`stale_server`、`port_conflict`、`server_start_failed`、`config_unreadable`、`config_type`、`db_corrupt`、`embed_model_mismatch`、`save_failed`、`behavior_md_edited:<hash>`）は `_notify(key, message)` で出す:
+人が何かをする必要がある知らせ（`stale_server`、`port_conflict`、`connection_incomplete`、`shared_server_unavailable`、`server_start_failed`、`config_unreadable`、`config_type`、`db_corrupt`、`embed_model_mismatch`、`save_failed`、`behavior_md_edited:<hash>`）は `_notify(key, message)` で出す:
 
 1. stderr に出す。
 2. `audit.log` に `{"ts", "hook": "notice", "key", "message"}` を記録する（同じ key・同じ文面は 1 回だけ）。
@@ -545,34 +553,28 @@ PRAGMA wal_autocheckpoint = 1000;
   "local_id":             "<UUIDv4 自動生成>",
   "bind_host":            "127.0.0.1",
   "server_port":          18527,
+  "connect_server_port":  null,
+  "connect_server_root":  null,
   "embed_model":          "intfloat/multilingual-e5-base",
   "half_life_days":       90,
   "bm25_min_threshold":   0.1,
-  "bm25_norm_scale":      8.0,
   "search_result_limit":  20,
   "min_score":            0.2,
   "search_query_max_chars": 2000,
-  "vector_min_cos":       0.815,
-  "cross_lang_cos_delta": 0.015,
-  "vector_min_margin":    0.015,
-  "hybrid_min_cos":       0.795,
-  "hybrid_min_bm25":      7.0,
-  "fts_only_min_bm25":    12.0,
-  "fts_only_min_cos":     0.75,
+  "vector_min_cos":       0.85,
   "relative_min_score_ratio": 0.6,
   "min_results":          3,
   "pair_top_n":           3,
   "pair_max_chars":       3000,
   "version_order_enabled": true,
-  "version_sim_threshold": 0.92,
-  "version_min_chars":    40,
+  "version_sim_threshold": 0.98,
+  "version_min_chars":    100,
   "reply_sim_rerank_enabled": false,
   "reply_sim_alpha":      0.3,
   "reply_sim_floor":      0.80,
   "reply_sim_span":       0.15,
   "weak_related_bonus":   0.025,
-  "pair_dedupe_enabled":  true,
-  "fact_evidence_gate_enabled": true
+  "pair_dedupe_enabled":  true
 }
 ```
 
@@ -580,16 +582,14 @@ PRAGMA wal_autocheckpoint = 1000;
 - `search_result_limit`: `--search` が返す最大件数（1〜1365。§3.5「許される値」）。
 - `min_score`: `--search` の結果から、`filter_score`（`time_decay` と `b_session` を掛けないスコア。§3「ランキング計算式」）がこの値未満のものを除外する（規定値 `0.2`）。`0.0` で無効化。
 - `search_query_max_chars`: 検索クエリから使用する最大文字数（規定値 `2000`）。embedding モデル（512トークン）は約2,000文字以上を意味的に処理できません。増加させるとFTSクエリが遅くなる場合があります。
-- `vector_min_cos` / `cross_lang_cos_delta` / `vector_min_margin`: ベクトル検索の候補にする cos 類似度の下限（規定値 `0.815`）、言語横断ペア（クエリと記録で CJK 文字の有無が異なる）への緩和幅（規定値 `0.015` → 実質 `0.80`）、および 10 ターン以上の DB で `cos_sim < 0.85` の候補に求める背景（5 位ターン）との差（規定値 `0.015`）。**これらは `multilingual-e5-base` で測った値。** ほかの埋め込みモデルでは測り直すこと。
-- `hybrid_min_cos` / `hybrid_min_bm25` / `fts_only_min_bm25` / `fts_only_min_cos` / `bm25_norm_scale`: ベクトルと FTS の併用通過条件（規定値 `0.795` / `7.0`）、ベクトル下限未満の FTS 単独昇格条件（規定値 `12.0` / `0.75`）、およびベクトル利用可能時の BM25 正規化下限スケール（規定値 `8.0`）。§5「検索結果の絞り込みと並べ替え」手順 1 参照。
+- `vector_min_cos`: ベクトル検索の候補にする cos 類似度の下限（規定値 `0.85`）。multilingual-e5 は無関係な記録どうしでも 0.80〜0.85 になるため、これ未満の候補を捨てる。**0.85 は `multilingual-e5-base` で測った値。** ほかの埋め込みモデルでは測り直すこと。目安は 0.80〜0.88（下げると拾いやすくなるが関係の薄い記録も混ざり、上げると差し込みは短くなるが関係のある記録も落ちやすい）。
 - `relative_min_score_ratio`: `filter_score` が、最も高い `filter_score` のこの倍率未満の結果を捨てる（規定値 `0.6`、§5「検索結果の絞り込みと並べ替え」）。`0.0` で無効化。
 - `min_results`: 下限を通った結果がこの件数に満たないとき、足りない分を**弱い候補**（下限で落ちた候補）で補い、別の見出しの下に出す（規定値 `3`、§5「検索結果の絞り込みと並べ替え」の手順 7）。`0` で補充しない。
 - `pair_top_n` / `pair_max_chars`: Q-A の往復を差し込むのは上位 `pair_top_n` 件の往復だけ、合計 `pair_max_chars` 字まで（§5「Q-A ペアリング契約」）。
-- `version_order_enabled` / `version_sim_threshold` / `version_min_chars`: 同じ内容の新しい版を上に並べる処理（§5）。`0.92` / `40` は `multilingual-e5-base` で短い事実訂正（40〜80 字）も含めて測った値。
+- `version_order_enabled` / `version_sim_threshold` / `version_min_chars`: 同じ内容の新しい版を上に並べる処理（§5）。`0.98` も `multilingual-e5-base` で測った値。
 - `reply_sim_rerank_enabled` / `reply_sim_alpha` / `reply_sim_floor` / `reply_sim_span`: 返答との近さで並べ直す処理（§5「検索結果の絞り込みと並べ方」の 2b）。既定は off。`0.80` と `0.15` は `multilingual-e5-base` で測った値で、埋め込みのモデルを替えるとコサインの分布が変わるので、測り直す。
 - `weak_related_bonus`: 弱い候補を補うときの関連語の加点の重み（規定値 `0.025`、§5「検索結果の絞り込みと並べ替え」の手順 7）。`0` で加点しない。
 - `pair_dedupe_enabled`: Top matches に出した分割を、Q-A の往復でもう一度出さない（§5「Q-A ペアリング契約」5）。
-- `fact_evidence_gate_enabled`: 短文の事実質問に対し、尋ねられた識別子・値型・主題と属性の裏づけを欠く関連記録を強い一致（Top matches）から弱い候補へ降格する CPU 根拠検証（規定値 `true`、§5「検索結果の絞り込みと並べ替え」の手順 5b）。`false` で無効化。
 - v1.3.x の `dedup_threshold` と `context_char_limit` は**廃止**。既存の `config.json` に残っていても読まれない（消さなくてよい）。
 - 値は引用符を付けずに書く（`"vector_min_cos": 0.83`）。型が違う値や許される範囲外の値は無視される（§3.5「許される値」）。
 - `config.json` を書き換えると `code_version` が変わり、次のコマンドでサーバーが自動で起動し直して新しい値が効く。
@@ -655,7 +655,7 @@ CREATE TABLE memories (
     timestamp TEXT NOT NULL,
     owner_id  TEXT NOT NULL,
     local_id  TEXT,             -- N3MCインストール識別子（config.json より。マルチエージェント時はAPI経由で上書き可）
-    agent_name  TEXT,             -- レコードを書いたAIエージェントの識別子（例：`"claude-code"`）。v1.1以前または指定なしの場合は NULL
+    agent_name  TEXT,             -- レコードを書いたAIエージェントの識別子（例：`"antigravity"`）。v1.1以前または指定なしの場合は NULL
     session_id  TEXT,             -- 会話／タスクのグルーピングキー（§3「識別子」）。b_session を駆動する
     turn_id     TEXT              -- 1 ターンの [user] 行と [claude] 行が共有する Q-A 往復のキー（§5「Q-A ペアリング契約」）
     -- SQLite は全テーブルに暗黙の INTEGER rowid を自動付与する
@@ -694,7 +694,7 @@ ALTER TABLE memories ADD COLUMN turn_id  TEXT;
 CREATE INDEX IF NOT EXISTS idx_memories_turn_id ON memories(turn_id);  -- turn_id ができたあとで
 ```
 
-`agent_name TEXT` — レコードを書いたAIエージェントの識別子（例：`"claude-code"`）。v1.1以前または指定なしの場合は `NULL`。
+`agent_name TEXT` — レコードを書いたAIエージェントの識別子（例：`"antigravity"`）。v1.1以前または指定なしの場合は `NULL`。
 
 また、`migrate_schema()` は既存の `memories_fts` テーブルが `tokenize='porter unicode61'` で作成されている場合を検出し、`tokenize='trigram'` で自動的に再作成して全レコードを再インデックスする。この一度きりのマイグレーションにより、既存データベースも日本語検索精度の向上恩恵を受けられる。
 
@@ -931,7 +931,7 @@ db_path = base_dir + "\\data\\memory.db" # NG
 ```
 
 - 注意: `~/.gemini/config/hooks.json` のフックコマンド内のパスはシェル文字列であり、Pythonコードではない。それらのコンテキストではフォワードスラッシュ (`/`) を使用すること（§4 パス区切り文字の警告を参照）。
-- 対応プラットフォームは **Windows と Linux**（Windows 11 と Ubuntu で確認）。macOS は対象外。どちらの OS でこの指示書からコードを再生成しても、コード変更なしに動作する実装が得られなければならない。
+- 対応プラットフォームは **Windows と Linux**（Windows 11 で確認）。macOS は対象外。どちらの OS でこの指示書からコードを再生成しても、コード変更なしに動作する実装が得られなければならない。
 
 ---
 
@@ -950,19 +950,21 @@ db_path = base_dir + "\\data\\memory.db" # NG
 
 - **両方に当たるとき**（型の違う値か範囲の外の値があり、ID や既定のキーも足りない）: 最後の行のとおり足りないキーを足して保存し、違う値はファイルにそのまま残す（既定値で置き換えない）。その項目だけは既定値を使い、知らせ `config_type` は残る。
 
-- 型の確認（`_config_value_ok(key, value)`）: 既定値が真偽値なら真偽値だけ、文字列なら文字列だけを受け付ける。数値は下の表に従う（真偽値は数値として扱わない）。既定値が `None` の項目（`owner_id`・`local_id`）と、既定値にない項目は確かめない。
+- 型の確認（`_config_value_ok(key, value)`）: 既定値が真偽値なら真偽値だけ、文字列なら文字列だけを受け付ける。数値は下の表に従う（真偽値は数値として扱わない）。既定値が `None` の項目（`owner_id`・`local_id`・`connect_server_port`・`connect_server_root`）と、既定値にない項目は確かめない。
 
 **許される値**:
 
 | キー | 型 | 許される範囲 |
 |---|---|---|
 | `server_port` | 整数 | 1〜65535 |
+| `connect_server_port`、`connect_server_root` | 整数・絶対パス、または `null` | §3「同じ PC のほかの N3MC のサーバーにつなぐ」で確かめる |
 | `search_result_limit` | 整数 | 1〜1365 |
 | `pair_top_n`, `pair_max_chars`, `search_query_max_chars`, `version_min_chars` | 整数 | ≥ 1 |
 | `min_results` | 整数 | ≥ 0 |
-| `half_life_days`, `reply_sim_span`, `bm25_norm_scale` | 数値（int または float） | > 0 |
-| `bm25_min_threshold`, `hybrid_min_bm25`, `fts_only_min_bm25` | 数値 | ≥ 0 |
-| `min_score`, `vector_min_cos`, `cross_lang_cos_delta`, `vector_min_margin`, `hybrid_min_cos`, `fts_only_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `weak_related_bonus` | 数値 | 0〜1 |
+| `half_life_days` | 数値（int または float） | > 0 |
+| `bm25_min_threshold` | 数値 | ≥ 0 |
+| `min_score`, `vector_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `weak_related_bonus` | 数値 | 0〜1 |
+| `reply_sim_span` | 数値 | > 0 |
 
 - 「整数」は JSON の整数（`2000`）のこと。`2000.0` のような float は、値が整数であっても**受け付けない**。これらのキーはスライスの境界や件数として使われる（`user_text[:search_query_max_chars]`）。`2000.0` を受け付けると、そのあと `--hook-submit` はすべて検索の前に `TypeError` で失敗し、ユーザーのメッセージは DB に届かない（`audit.log` にしか残らない）。負の `server_port` や `half_life_days: 0` も確認を通してはならない。
 - 範囲外の値は型の違う値とまったく同じに扱う: そのキーだけ既定値を使い、知らせ `config_type` にそのキーを出す。
@@ -1165,14 +1167,19 @@ OURS = {  # イベント -> (エントリポイント名, モジュール名)
 SHELL_SPECIAL = frozenset(" \t'\"&|;<>()$`\\!#*?[]{}~")
 
 def shell_path(p) -> str:
+    # 常にフォワードスラッシュ。空白や SHELL_SPECIAL の文字を含むときだけ引用符で囲む。
+    # 引用符で始まるコマンドは一部の Windows 環境でフックとして起動しないことがあり、
+    # 素のパスなら動く。一方で引用符なしの ' や & (C:/Users/O'Brien/...) は解析エラーになる。
     s = pathlib.Path(p).as_posix()
     if not any(c in SHELL_SPECIAL for c in s):
         return s
-    for ch in ("\\", '"', "$", "`"):
+    for ch in ("\\", '"', "$", "`"):   # 二重引用符の中でも特別な文字をエスケープ
         s = s.replace(ch, "\\" + ch)
     return f'"{s}"'
 
 def resolve_cmd(script_name: str) -> str:
+    # 1. --init を動かす Python の scripts フォルダ(通常、次にユーザー scheme)を
+    #    PATH より先に探す。Antigravity 起動後に Python を入れた直後など、PATH が古くても見つかる。
     folders = [sysconfig.get_path("scripts")]
     try:
         folders.append(sysconfig.get_path("scripts", sysconfig.get_preferred_scheme("user")))
@@ -1185,19 +1192,48 @@ def resolve_cmd(script_name: str) -> str:
             cand = pathlib.Path(folder) / name
             if cand.is_file():
                 return shell_path(cand)
+    # 2. PATH。
     exe = shutil.which(script_name)
     if exe:
         return shell_path(exe)
+    # 3. 予備: python -m(shell_path が必要なときだけ引用符を付ける)。
     module = {"n3mc-free-antigravity-hook": "n3memorycore_free_antigravity.n3mc_hook",
               "n3mc-free-antigravity-stop-hook": "n3memorycore_free_antigravity.n3mc_stop_hook"}[script_name]
     dash_p = " -P" if sys.version_info >= (3, 11) else ""
     return f"{shell_path(sys.executable)}{dash_p} -m {module}"
+
+# 1. 読み込み。読めないファイルには一切触れない(書き直しも「修復」もしない)。
+if HOOKS_FILE.exists():
+    try:
+        raw = HOOKS_FILE.read_text(encoding="utf-8")
+    except UnicodeDecodeError:                           # cp932 など
+        sys.exit(f"{HOOKS_FILE} is not UTF-8 text. Nothing was changed. "
+                 "Save it as UTF-8, then run n3mc-free-antigravity --init again.")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        sys.exit(f"{HOOKS_FILE} is not valid JSON ({e}). Nothing was changed. "
+                 "Fix the file, then run n3mc-free-antigravity --init again.")
+    if not isinstance(data, dict):
+        sys.exit(f"{HOOKS_FILE} has an unexpected structure. Nothing was changed.")
+    before = json.loads(raw)
+else:
+    raw, data, before = None, {}, None
+
+# 2. HOOK_KEY の下にフックを登録。ほかの最上位キーはすべてそのまま残す。
+#    旧 "n3memorycore" キーは旧フックのみを含む場合だけ外す。
+# 3. 変更があるときだけ書き込む: hooks.json.bak-n3mc-<YYYYmmddHHMMSS> に控えを取り、
+#    同じフォルダの一時ファイル(tempfile.mkstemp)と os.replace で置き換える。
 ```
 
-- **フックの制限時間**: 2 つの項目とも `"timeout": 120`（秒）を持つ。サーバー起動時は `/health` を最大 60 秒待ってから保存し、Stop は `--save-antigravity-turn`（最大 60 秒待ち）のあとに `--stop --hook-input` を実行する。
-- **控えとアトミックな書き込み**: 既存ファイルを変える前に同フォルダへ `hooks.json.bak-n3mc-<YYYYmmddHHMMSS>` の控えを取り、一時ファイルと `os.replace` で置き換える。UTF-8 や JSON として読めない場合、または最上位がオブジェクトでない場合は何も変えず、理由を出して終了ステータス 1 で終わる。
-- **読めないものに触れない**: `command` が文字列でない項目（`null` など）は自分のものではないとして残す。
-- **クロスプラットフォームのパス**: Windows でも `command` 文字列の中はフォワードスラッシュ厳守。`SHELL_SPECIAL` の文字を含むときだけ二重引用符で囲む。
+- **フックの制限時間**: 2 つの項目とも `"timeout": 120`（秒）を持つ。サーバーを起動するフックは `/health` を最大 60 秒待ってから保存し（§3「PID ファイルの扱い」「サーバーの起動」）、Stop は `--save-antigravity-turn`（同じ最大 60 秒待ち）のあとに `--stop --hook-input` を実行する。60 秒では待ちきったあとに保存の時間が残らないため 120 にする。古い版が書いた `timeout` のない自分の項目は、`--init` を実行し直すと新しい項目に置き換わる。以前の版で登録した人は `n3mc-free-antigravity --init` をもう一度実行する。
+- **ほかのプログラムやほかの N3MC のフックは残す**: 自分のフックは最上位キー `"n3memorycore-free-antigravity"` に置く。ほかの最上位キー（ほかのプログラム、プラグイン、別の N3MC の版）には一切触れない。旧 `"n3memorycore"` キーに旧フックだけが入っている場合は取り除き、それ以外のコマンドを含む場合は残して 1 行通知する。
+- **控えとアトミックな書き込み**: 既存ファイルを変える前に同フォルダへ `hooks.json.bak-n3mc-<YYYYmmddHHMMSS>` の控えを取り、同フォルダの一時ファイルと `os.replace` で置き換える。UTF-8 や JSON として読めない場合、または最上位がオブジェクトでない場合は何も変えず、1 行の文を出して終了ステータス 1 で終わる（トレースバックで終えない）。
+- **読めないものに触れない**: `command` が文字列でない項目（`null` など）は自分のものではないとして例外を出さずに残す。
+- **クロスプラットフォームのパス**: Windows でも `command` 文字列の中はフォワードスラッシュ厳守。`shutil.which()` の結果は必ず `pathlib.Path(exe).as_posix()` で正規化する。
+- **コマンドの形**: `resolve_cmd` は `shutil.which` より先に、`--init` を動かす Python の scripts フォルダ（`sysconfig.get_path("scripts")`、次にユーザー scheme）からエントリポイントを探し、パスに空白や `SHELL_SPECIAL` の文字があるときだけ二重引用符で囲み、中の `\`・`"`・`$`・`` ` `` をエスケープする。素のパスを引用符で囲まない。
+
+> **⚠️ 理由**: Python を入れた直後は、起動中の Antigravity が古い `PATH`（`Python3xx/Scripts` なし）を持ったままのことがある。そのままだと `shutil.which("n3mc-free-antigravity-hook")` が見つからず、予備の `"C:/.../python.exe" -m ...` が登録されてしまう。一部の Windows 環境では引用符で始まるフックコマンドが動かない。`sys.executable` の scripts フォルダを先に探せば `PATH` によらずエントリポイントが見つかり、素のパスで動く。
 
 ### ② Antigravity フックの入力・ターン管理・出力・二重互換
 
@@ -1361,8 +1397,9 @@ When prior context would help, run a search proactively. **Always invoke via
 `python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`**, NOT the bare `n3mc-free-antigravity`
 console script. Antigravity spawns a subprocess whose `PATH` does not
 reliably include the Python `Scripts/` directory where the `n3mc-free-antigravity` entry-point
-lives. `python -m` resolves through the Python interpreter (which is on `PATH`)
-and is portable across venvs and platforms.
+lives, so `n3mc-free-antigravity --search ...` works in interactive shells but fails in
+production with `command not found`. `python -m` resolves through the Python
+interpreter (which is on `PATH`) and is portable across venvs and platforms.
 
 ## Cut Exchanges
 A Q-A exchange may end with a line like
@@ -1636,26 +1673,20 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
 
 ### 検索結果の絞り込みと並べ替え
 
-`hybrid_search` は FTS クエリ構築時に、他の語が残る場合に限り一般的な英語機能語（`the`, `is`, `of`, `what`, `who` 等のストップワード）を除外し（日本語のひらがな除外と同じ方針）、ベクトル利用可能かつ非 `small_db` 時の `keyword_relevance` 正規化分母を `max(bm25_norm_scale, max_abs)`（規定値 `8.0`。ベクトル利用不可時は `1.0`）とする。スコアを計算したあと、次の順で結果を整える。
+`hybrid_search` はスコアを計算したあと、次の順で結果を整える。`min_score`（0.2）だけでは、無関係な記録も cos 類似度 0.80〜0.85 で候補に残り、差し込みが長く・関係の薄いものになる。
 
-1. **ベクトル候補の下限・言語横断補正・背景差・ハイブリッド併用**:
-   - ベクトル検索が利用不可（モデル未ロード等）のときは、FTS ヒットのみで手順 2 へ進む。
-   - ベクトル検索が利用可能なとき、クエリと記録本文（`fts_index_text`）で CJK 文字の有無が異なる言語横断ペアには `eff_min_cos = max(0.0, vector_min_cos - cross_lang_cos_delta)`（既定 `0.815 - 0.015 = 0.80`）、同言語には `vector_min_cos`（既定 `0.815`）を適用する。
-   - ベクトル検索結果から `turn_id` ごとの最大 `cos_sim` を取り、10 ターン以上の候補があるときは 5 位ターンの `cos_sim` を背景基準 `baseline_cos` とする（10 ターン未満なら `0.0`）。`cos_sim < 0.85` かつ `baseline_cos > 0` の候補には、異方性による平坦ノイズを除くため `cos_sim - baseline_cos >= vector_min_margin`（既定 `0.015`）を要求する。
-   - 次のいずれかを満たす候補は `(actual_cos, kw_val)` のまま手順 2 へ通す: (i) `actual_cos >= eff_min_cos` かつ `margin_ok`、(ii) ベクトルと FTS の併用一致（`actual_cos >= hybrid_min_cos`（`0.795`）かつ生 `-bm25 >= hybrid_min_bm25`（`7.0`）かつ `margin_ok`）。
-   - 上記を満たさない候補は、強い固有語一致（`small_db` または生 `-bm25 >= fts_only_min_bm25`（`12.0`）、かつ `actual_cos >= fts_only_min_cos`（`0.75`）またはベクトル未取得）のときだけ `cos_sim = 0.0` の FTS 単独ヒットとして手順 2 へ通し、それ以外は弱い候補（手順 7）へ降格する。
+1. **ベクトル候補の下限**: cos_sim が `vector_min_cos`（0.85）未満のベクトル候補は捨てる（FTS にもヒットしていれば、`cos_sim = 0.0` の FTS のみヒットとして残る）。
 2. **スコア計算と `min_score`**: `score` と `filter_score` を計算する（§3「バイアス係数」。`filter_score` には `time_decay` も `b_session` も掛けない）。**`filter_score`** が `min_score` 未満の結果を捨てる。残りを `score` の順に並べる。
    - **2b. 返答との近さで並べ直す（`reply_sim_rerank_enabled` が true のときだけ。既定は false）**: `turn_id` のある結果ごとに、その往復の `[assistant` / `[claude` の行の保存済みの埋め込みを平均し、質問の埋め込みとのコサインを取る。`score = (1 − α) × score ÷ 1 位の score + α × max(0, (コサイン − reply_sim_floor) ÷ reply_sim_span)`（α = `reply_sim_alpha`）として並べ直す。保存済みのベクトルだけを使い（モデルは呼ばない）、SQL は全往復で 1 回。エラーのとき、または質問を埋め込めなかったときは、結果を変えない。`filter_score` は変えない。理由: 往復の中でいちばん点の高い分割は質問のことが多く、言い回しが似ているだけの別の質問が 1 位を取ってしまう。N3MC-Pro（ラベル付きの質問 138 問）で α 0.3 にすると MRR が 0.029 上がった（95% 区間 +0.009〜+0.049）。伸びは主に 1 位。代わりに起きること: `score` が 0〜1 付近の目盛りになる。25 字以下の短い質問では、順位はほとんど動かない。
 3. **同じ内容の版の並べ替え（`_order_versions_newest_first`、`version_order_enabled` が true のとき）**: 設定を作り直すと、古い版と新しい版の両方が出て、古い版が上に来ることがある。Q-A の差し込みは上から `pair_max_chars` まで入れるので、古い版しか入らないおそれがある。そこで:
-   - 結果の各 turn_id について、その往復の「最初の `[assistant` / `[claude` の行で、content が `version_min_chars`（40）字以上のもの」の埋め込み（`memories_vec` に保存済みのもの）を代表とする。代表のない往復・turn_id のない結果は対象外。
-   - **別の turn_id どうし**で代表の cos 類似度が `version_sim_threshold`（0.92）以上なら同じ内容の版とみなし、グループにする（推移的に結ぶ）。
+   - 結果の各 turn_id について、その往復の「最初の `[assistant` / `[claude` の行で、content が `version_min_chars`（100）字以上のもの」の埋め込み（`memories_vec` に保存済みのもの）を代表とする。代表のない往復・turn_id のない結果は対象外。
+   - **別の turn_id どうし**で代表の cos 類似度が `version_sim_threshold`（0.98）以上なら同じ内容の版とみなし、グループにする（推移的に結ぶ）。
    - 各グループの中で、往復を新しい順（その往復の最初の行の `(timestamp, id)` の降順。`id` は UUIDv7 なので同じ秒でも順が決まる）に並べ直す。**結果の位置とその位置のスコアはそのまま残し**（`filter_score` も `score` と同じく位置に残る）、その位置に入る行だけを入れ替える（新しい版がグループの最高スコアを受け継ぐ）。同じ往復の行どうしの順は変えない。
    - 並べ替えた行には `_version_group` の印を付ける。**記録は消さない。**
-   - 0.92 / 40 字の根拠（multilingual-e5-base で測定）: 長文の改訂は 0.98〜0.99、40〜80 字の短い事実訂正（ログ保存期間・ホスト名変更など）は 0.92〜0.96 になる。37 字以下の超短文定型報告は `version_min_chars = 40` で対象外にする。**質問の文だけでは比べない**（「X の設定を作成して」と「Y の設定を作成して」は 0.985 になるため）。
+   - 0.98 の根拠（multilingual-e5-base で測定）: 同じ設定の新旧 1.0、形が同じで中身の違う設定 0.88〜0.91、1 つの返答の中の違う項目は最大 0.95。**質問の文だけでは比べない**（「X の設定を作成して」と「Y の設定を作成して」は 0.985 になるため）。
    - 限界: 書き出しだけ同じ往復も版とみなされうる。全文を書き直さない新版（代表の分割が変わらない）は検出しない。
 4. **相対の足切り**: **`filter_score`** が、最も高い `filter_score` の `relative_min_score_ratio`（0.6）倍未満の結果を捨てる。ただし `_version_group` の印の付いた行は落とさない（古い版も残す）。手順 3 は位置の間で行を動かし、各位置は自分の `score` を保つ。`filter_score` も同じように位置とともに動く。
 5. **完全に同じ content の集約（`_collapse_identical_content`）**: content が完全に同じ結果は、いちばん上の位置に 1 件だけ残す。残す行の**順位の値**（`score`、`filter_score`、`cos_sim`、`keyword_relevance`、`_version_group`）はその位置の行のままにし、**それ以外のすべての値**（`id`、`timestamp`、`turn_id`、`rowid`、`session_id`、`agent_name` など）は**新しい記録**（`timestamp` が新しい。同じなら `id` が大きい）の行から取る。理由: 一部の値だけを移すと、行の `id` は新しい記録なのに `session_id` や `agent_name` は古い記録のものになり、差し込みの出典と、`id` で引いた記録が食い違う。
-   - **5b. 事実質問に対する CPU 根拠検証（`_filter_unsupported_fact_hits`、`fact_evidence_gate_enabled` が true のとき）**: 200 字以下・単一行の直接的な事実質問（疑問詞・疑問終助詞・`を教えて` などを含み、作業・実装依頼でないもの）について、強い候補の各往復（`turn_id` の全兄弟行と保存済み埋め込みを 1 回の SQL で取得。追加モデルは呼ばない）が回答根拠を持つか検証する。`[assistant` / `[claude` 行の非疑問文と、`[user` 行のうち述語を持つ平叙文だけを主張文（`assertion_text`）とし、次のいずれかに反する候補は強い一致から外して実際の `(cos_sim, keyword_relevance)` を持つ弱い候補（手順 7 のプール）へ降格する（これにより手順 8 の `pairs` からも外れる）: (i) 引用符内の語、大文字小文字混在・英数字の技術識別子、同一文字体系での大文字略語・文中固有名詞（`OS`・`AWS`・`GCP`・`DB`・`URL`・`CDN` は具体製品・リージョン・ホスト名等での充足を認める）が往復全文にない、または対立環境・OS（`iOS` vs `Android`、`ステージング/staging` vs `本番/production`、`インバウンド` vs `アウトバウンド`）の逆側しか書かれていない、(ii) 手順質問でない直接の値質問（時刻 `何時/what time`、金額 `いくら/how much`、割合 `何%`、文字数 `何文字`、ピクセル数 `何px`、ファイルサイズ上限、曜日 `何曜日/which weekday`、電話番号、メールアドレス、日数・回数・人数・世代数）で主張文に対応する値表現がない、(iii) 同一文字体系の『主題 の 属性』や英語の `Which/What <属性>`・所有格 `<主題>'s <属性>` で、返答ベクトル類似度 `reply_cos` が高い言い換え域（`0.855`、名前・人物質問は `0.865`）に届かないまま「主題だけ一致して属性の語幹・値がない」または「属性語または値型だけ一致して純粋名詞の主題が一致しない（`reply_cos < 0.85`）」状態にある。SQL エラー時は結果を変えない。
 6. **turn_id ごとの 2 件の上限**（上記「Top-K のチャンク重複対策」）と `search_result_limit`。
 7. **弱い候補による最低件数の補充**: 手順 6 の後に残った結果が `min(min_results, search_result_limit)` 件に満たないとき、**この検索で取得したが手順 1・2・4 で落ちた候補**から、足りない分を足す。
    - 弱い候補になるのは、手順 1 の `vector_min_cos` で落ちたベクトル候補（**実際の `cos_sim` で計算する**。FTS のみヒットとしての `0.0` ではない）と、`min_score`（手順 2）・相対の足切り（手順 4）で落ちた結果。手順 1 で落ちて FTS にもヒットした記録は、実際の `cos_sim` と `keyword_relevance` を持つ 1 件の候補とする。`filter_score` が `1e-6` 未満（類似度もキーワードも寄与なし。float32 のベクトルの L2 → cos の変換では、直交するベクトルでも約 `1e-7` が残るので、ちょうど `0` とは比べない）の候補は足さない。`since` / `until` の範囲は普通の結果と同じく効く（弱い候補も同じ絞り込み済みの検索から来る）。
@@ -1752,6 +1783,13 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
 
 ---
 
+## テストと完了条件
+
+- コード変更後は、変更箇所に対応するテストを実行する。§7 全体の検証を依頼された場合は、一時的なデータフォルダでの回帰テストと、実モデル試験（`TestEmbedding`、`test_api.py`）まで実行する。
+- 失敗したら原因を調べ、依頼の範囲内で修正して再実行する。実行中のテストは結果が出るまで待つ。
+- 必須テストがすべて合格した時点で完了とする。スキップ、期待失敗、未実施は合格件数に含めない。
+- 最終報告には、実際に実行したコマンド、合格・失敗・未実施の件数、ログの場所を記載する。環境上の理由で実行できない場合は、未完了の項目と具体的な理由を記載する。
+
 ## 7. 自動テスト（pytest）
 
 > **目的**: 手動 Evidence Report を補完する、反復実行可能な自動回帰テスト。プロジェクトルートから `python -m pytest tests/ -v` で実行。
@@ -1769,7 +1807,8 @@ n3mc-free-Antigravity/
 └── tests/
     ├── conftest.py          # 共通フィクスチャ：隔離DB、設定、ダミーベクトル
     ├── test_safe_path.py    # 安全なインポートパス: 今のフォルダのファイルが N3MC の中で動かない（モデル不要）
-    ├── test_antigravity_integration.py # Antigravity 固有テスト（名前分離・hooks.json・ターンキー・transcript・接続モード・Claude Code 互換）
+    ├── test_antigravity_integration.py # Antigravity 固有テスト（名前分離・hooks.json・ターンキー・transcript・Claude Code 互換）
+    ├── test_connected_mode.py          # つなぐ形のテスト（モデル不要）
     ├── test_database.py     # Layer 1: DB単体テスト（CRUD、スキーマ、トランザクション）
     ├── test_dedup_concurrent.py # Layer 1: 同じターンの同じ文を同時に 2 回保存する（モデル不要）
     ├── test_processor.py    # Layer 2: ランキング数学、purify `[code omitted]` 置換検証、Refresh
@@ -1885,7 +1924,7 @@ python -m pytest tests/ -v
 | `TestChunkSentences` | 空行のない日本語の文章が、文の途中ではなく `。` / `！` / `？` のあとで分かれる |
 | `TestTimeBounds` | 日付だけの `--since` はローカルの 0 時を UTC に直したもの（その機械のローカルのタイムゾーンで確かめる。プロセスのタイムゾーンを替えられる環境（`TZ` と `time.tzset`。Windows ではできない）では、さらに UTC 以外の固定のタイムゾーンでも）、オフセット付きの値はそのオフセットを守る、`T` と空白の区切りで同じ境界になる、`yesterday` はエラーの行を出して終了ステータス 2、`since > until` はエラー、`astimezone()` が `OSError` を投げるとき（差し替え）、`--since 1969-01-01` と `--until 9999-12-31` は例外にならず UTC として読まれる |
 | `TestDbCorrupt` | 2 回の破損で 2 つのバックアップ（`n3memory.db.corrupt-<time>.bak`）ができ、`-wal` / `-shm` は削除されずに隣へ移される、知らせ `db_corrupt` が出る、`quick_check` は 1 プロセスに 1 回。中身がごみのファイルと、先頭のページが壊れた DB は、次の直接保存と起動時の確認で退避され、`db_corrupt` の通知が出る。`OperationalError` と sqlite-vec の失敗は破損として扱わない。すでにある `n3memory.db-wal.n3mc-hold` / `-shm.n3mc-hold`（使用中のファイルへのハードリンク）は、DB をもう一度開いても変えず、使用中のサイドカーを書き換えない。ハードリンクを作れないときは、控えを通常の `open()` で(`shutil.copy2` を使わず)同じフォルダの一時の名前に写し、`os.replace` で控えの名前に変える。同じ時に別の処理がリンクを作って `os.link` が `FileExistsError` になったときは、控えは使用中のサイドカーと同じファイルのままで、写しは作らず、サイドカーの中身は変わらない。`-wal` または `-shm` をバックアップの隣へ移すのに失敗したときは、控えを残し、新しい DB のファイルを作らず（直接保存は失敗する）、`db_quarantine_incomplete` にバックアップと移す先のパスが出る。原因がなくなると、次に開くときに同じバックアップの隣へ移し、控えとその知らせを消し、`db_corrupt` を出す |
-| `TestInit`（一時的な `hooks.json` だけ） | 他の最上位キーのフックは残す、旧 `"n3memorycore"` キーが旧 Antigravity 版のみなら置き換える、自分のエントリポイント（`.exe` 付きでもなしでも）と `-m` のエントリは重複せず `"n3memorycore-free-antigravity"` に登録される、再実行では何も書かない、変える前に控え（`hooks.json.bak-n3mc-*`）を取る、不正な `hooks.json` や cp932 の `hooks.json` は変えずに終了ステータス 1、`shell_path` は素のパスをそのままにし、`'` や `&` のあるパスを二重引用符で囲み、`$` と `` ` `` をエスケープする、`--init` が書く 2 つの項目に `"timeout": 120` がある |
+| `TestInit`（一時的な `hooks.json` だけ） | 他の最上位キーのフックは残す、旧 `"n3memorycore"` キーが旧 Antigravity 版のみなら置き換える、自分のエントリポイント（`.exe` 付きでもなしでも）と `-m` のエントリは重複せず `"n3memorycore-free-antigravity"` に登録される、再実行では何も書かない、変える前に控え（`hooks.json.bak-n3mc-*`）を取る、不正な `hooks.json` や cp932 の `hooks.json` は変えずに終了ステータス 1、`PATH` を空にしても、差し替えた scripts フォルダにあるエントリポイントが見つかり、素のパスで書かれる、`-m` の形は Python のパスに空白が無ければ引用符で始まらず、空白があれば引用符で囲まれる、`shell_path` は素のパスをそのままにし、`'` や `&` のあるパスを二重引用符で囲み、`$` と `` ` `` をエスケープする、`--init` が書く 2 つの項目に `"timeout": 120` がある、再実行しても項目が増えない、`timeout` のない自分の項目は `timeout` のある項目に置き換わる、`command` が `null` の項目は残り例外にならない |
 | `TestSaveFailedNotice` | 直接の保存が 1 回失敗したあと（`save_failed` がある）、サーバー経由の保存（`/buffer` を `ok` と答える偽物に差し替え）で知らせが消える。`skipped` と答えたときも消える |
 | `TestHousekeeping` | `--stop` が 30 日より古い `turn_id_*.txt` を消し、新しいものは残す、50 MB を超えた `audit.log` を `audit.log.1` にローテーションする（テストではサイズのしきい値を差し替える） |
 | `TestModelRetry` | モデルの読み込みに失敗したあと、`get_model()` は 60 秒間再試行しない（読み込み関数は偽物に差し替え）、`$N3MC_EMBED_MODEL` は効かない |
@@ -1931,6 +1970,17 @@ python -m pytest tests/ -v
 | `TestChunkLimit` | どのチャンクも `max_chars` を超えない（段落と文の経路、`max_chars` が 400 と小さい値、日本語の文）。`chunk_text('x' * 10 + '\n\n' + 'y' * 400)` は 410 個の文字（`x` と `y`）をすべて残し、400 字以下のチャンクを返す |
 | `TestWindowsHookPaths` | `is_own_hook` は、引用符なしで `\` 区切りの `C:\Tools\n3mc-free-antigravity-hook.exe` と `C:\Tools\n3mc-free-antigravity-stop-hook.exe` を自分のフックと認識し、`--init` はそのエントリを足さずに置き換える |
 
+### つなぐ形: `test_connected_mode.py`（モデル不要）
+
+つなぎ先は、`/health` が一時フォルダを `root` として返す偽の HTTP サーバー(または `TestClient` のアプリ)にする。本物の N3MC のサーバーと本物のデータフォルダは使わない。
+
+| テストクラス | テスト | 確かめること |
+|---|---|---|
+| `TestConnectConfig` | `default_is_standalone`、`one_key_only_is_standalone_with_notice`、`invalid_values_are_standalone_with_notice`、`own_root_is_standalone_with_notice`、`notice_cleared_when_valid` | 形の決まり方と `connection_incomplete` |
+| `TestConnectedSaveSearch` | `search_and_save_go_to_target`、`save_body_has_ids_without_owner`、`own_db_not_written`、`audit_log_still_written` | 別の一時フォルダの偽のつなぎ先に対し、フックと CLI が `/search` と `/buffer` を送ること。`agent_name`・`session_id`・`turn_id`・`local_id` を付け、`owner_id` を付けないこと。このフォルダの DB に行が入らないこと |
+| `TestConnectedUnavailable` | `no_answer_no_fallback`、`root_mismatch_no_fallback` | 検索も保存もしない、このフォルダの DB に行が入らない、知らせ `shared_server_unavailable`、`memory search unavailable` の行、ターンが `audit.log` に残る |
+| `TestConnectedNoManagement` | `never_starts_or_stops_target`、`local_commands_refused` | 偽のつなぎ先に `/shutdown`・`/repair`・`/reembed` が届かない。断るコマンドは §3 の文で終了 1 |
+
 ### 安全なインポートパス: `test_safe_path.py`（モデル不要）
 
 プロセスを起動するテストは、どれも一時的なデータフォルダと一時的なホームフォルダを渡す。
@@ -1963,7 +2013,7 @@ python -m pytest tests/ -v --ignore=tests/test_api.py -k "not TestEmbedding"
 
 > **⚠️ Evidence Report との関係**: 自動テストの不合格は §6 の ⭐⭐⭐⭐⭐ 評価をブロックしない。Evidence Report が実装完了の唯一の合否基準である。自動テストは開発者が任意で実行する補助的な回帰テストであり、初回実装時に無限の修正・再試行ループを引き起こしてはならない。
 
-> **記憶装置の設計（事実）**：保存した記録を自動で置き換えたり、まとめたり、消したりしない。§1 の「一生モノの資産」のための設計である。Free には記録を消すコマンドはない（1 件の削除 `/delete` は Pro の機能で、Free は 403 を返す）。ほぼ同じ文面の新しい版（別の往復どうしで、cos 類似度が `version_sim_threshold` の 0.92 以上、40 字以上）は、検索で古い版より先に並ぶ（§5「検索結果の絞り込みと並べ替え」の手順 3）。言い換えた更新は版として扱わないので、どちらが新しいかは `saved` の時刻で見分ける。
+> **記憶装置の設計（事実）**：保存した記録を自動で置き換えたり、まとめたり、消したりしない。§1 の「一生モノの資産」のための設計である。Free には記録を消すコマンドはない（1 件の削除 `/delete` は Pro の機能で、Free は 403 を返す）。ほぼ同じ文面の新しい版（別の往復どうしで、cos 類似度が `version_sim_threshold` の 0.98 以上）は、検索で古い版より先に並ぶ（§5「検索結果の絞り込みと並べ替え」の手順 3）。言い換えた更新は版として扱わないので、どちらが新しいかは `saved` の時刻で見分ける。
 
 ---
 

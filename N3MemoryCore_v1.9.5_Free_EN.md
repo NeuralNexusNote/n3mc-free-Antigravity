@@ -7,7 +7,7 @@
 >
 > **Who is this for?** Antigravity users who want persistent, searchable memory that survives across sessions — without manually maintaining CLAUDE.md.
 >
-> **Tested with**: Antigravity on Windows 11 and Ubuntu.
+> **Tested with**: Antigravity on Windows 11.
 
 ## ⚠️ Disclaimer & Distribution Terms
 
@@ -167,7 +167,8 @@ n3mc-free-Antigravity/                       # Repository root
 │   ├── __init__.py
 │   ├── conftest.py
 │   ├── test_safe_path.py                    # Safe import path: files in the current folder do not run inside N3MC (no model needed, §7)
-│   ├── test_antigravity_integration.py      # Antigravity-specific tests: isolation, hooks.json, turn key, transcript, connection mode, Claude Code dual compatibility
+│   ├── test_antigravity_integration.py      # Antigravity-specific tests: isolation, hooks.json, turn key, transcript, Claude Code dual compatibility
+│   ├── test_connected_mode.py               # Connected mode tests (no model needed, §7)
 │   ├── test_api.py
 │   ├── test_database.py
 │   ├── test_dedup_concurrent.py             # two saves of the same text for the same turn at once (no model needed, §7 Layer 1)
@@ -434,21 +435,6 @@ The names not described elsewhere in this document:
 - `code_version`: first 16 hex chars of a SHA-256 over every `.py` file of the package `n3memorycore_free_antigravity` (excluding `__pycache__`; in the order of the path relative to the package, with `/` as separator, hashing that relative path and the file contents) and the contents of `config.json` (if it parses as JSON, the key-sorted `json.dumps(..., sort_keys=True)`; otherwise the raw bytes). **Differences in whitespace or key order alone do not change it.** If only three files (`n3memory.py`, `core/database.py`, `core/processor.py`) were hashed, an update that changes only another file such as `paths.py` would not replace the server, which would keep running the old code. Recompute it when `_load_config` rewrites `config.json`. **The server computes its `code_version` from the same `config.json` content that `_load_config` used for the configuration it runs with** (the bytes it read, or the content it wrote when it filled in keys), never by opening the file a second time; a change made after that read therefore makes the client's value differ, and the server is replaced as stale (with a second read, a change between the two reads would leave a server running the old settings that reports the new hash, so it would never be replaced and the change would not take effect).
 - `pid`: PID of the server process.
 
-#### Connection to Main Resident Server (§3.7)
-
-N3MemoryCore for Antigravity normally operates standalone with its own resident server (port `18527`) and SQLite database under `~/.n3mc-free-antigravity/`.
-However, users can configure it to connect directly to another N3MC resident server (such as the main Claude Code Free server on port `18520` or Pro on port `18521`) to share memories across AI agents.
-
-| Aspect | Specification |
-|---|---|
-| **Configuration** | Configured in `config.json` via `"connect_server_port": <int>` and `"connect_server_root": "<absolute path>"` (e.g., `"connect_server_port": 18520`, `"connect_server_root": "C:/Users/<you>/.n3mc"`). **Both keys must be present to activate connection mode.** If either is missing or null, operate in standalone mode. |
-| **Partner Verification** | Check `GET /health` on `connect_server_port`. Accept only if the returned `root` matches `connect_server_root` compared via `os.path.normcase(os.path.abspath(...))`. **Do NOT compare `code_version`** (partner runs a different codebase). |
-| **Partner Non-Interference** | **NEVER stop, restart, or send `/shutdown` to the connected server.** The rule of `ensure_server` ("stop and restart if stale") applies ONLY to own local server, NEVER to the connected server. |
-| **Forwarding Operations** | Automatic saves (hooks) and manual saves (`--buffer` / `--buffer -`) are forwarded to the partner's `POST /buffer`. Search requests are forwarded to partner's `POST /search`. Forward `agent_name` (`"antigravity"` or `"claude-code"`), `session_id`, and `turn_id` as specified in §4.5. |
-| **When Partner is Down** | If partner server does not respond: search returns `"memory search unavailable"`. In PreInvocation, the output includes the notice (`> ⚠️ N3MC notice: Connected N3MC server is not reachable.`) within the placeholder context. For both hook saves and manual `--buffer`, utterances are appended to own `audit.log` only and NOT saved to local SQLite DB, nor is an independent local server spawned, returning failure (`saved=0, failed>0`) to maintain strict offline isolation and prevent memory divergence. Do NOT attempt to start partner server. Emit a notice (`connect_server_unavailable`). |
-| **Local Server in Connection Mode** | In connection mode, do NOT start the local resident server. In `Stop` hook cleanup, skip local DB operations. `--repair` also skips without starting a local server (run `--repair` on the connected N3MC instance). |
-| **Read Commands (`--show-turn`, `--list`, `--recall-thread`)** | In connection mode, `--show-turn <turn_id>`, `--list`, and `--recall-thread` read directly from the connected server's DB (`connect_server_root/.memory/n3memory.db`) in read-only mode (`mode=ro`) without modifying PRAGMAs or loading extensions. If the connected DB is inaccessible, output an error to stderr and do NOT fall back silently to the local DB. |
-
 #### Server check and replacement (`ensure_server`)
 
 The CLI classifies the `/health` response as follows (`_health_decision(health)`, which returns one of `'ok'`, `'stale'`, `'foreign'`, `'legacy'`, `'none'`). Only the commands that use the server run this check (`--buffer`, `--search`, `--repair`, `--hook-submit`, `--save-claude-turn`); `--list`, `--recall-thread` and `--show-turn` (which read our own DB directly), `--stop` and `--init` do not:
@@ -495,9 +481,30 @@ The CLI classifies the `/health` response as follows (`_health_decision(health)`
 - `--repair` returns without doing anything and prints the reason as one line to stderr. It does not send `/repair` either.
 - `--list`, `--recall-thread`, and `--show-turn` already read our own DB directly, so they work unchanged.
 
+#### Connecting to another N3MC server on the same PC (optional)
+
+By default this folder keeps its own memory (**standalone mode**). To share the memory of another N3MC Free or Pro (SQLite) that already runs on the same PC — including the edition for another AI agent — set both keys in `config.json`:
+
+```json
+  "connect_server_port":  18521,
+  "connect_server_root":  "C:/Users/<you>/.n3mc-pro"
+```
+
+`connect_server_port` is the target's `server_port` (an integer 1–65535, not a boolean) and `connect_server_root` is the absolute path of the target's data folder (its `HOME_DIR`). Both default to `null`. These keys are checked here, not by `_config_value_ok`.
+
+- **Which mode**: both `null` → standalone. Both valid, and the root is not this folder's own `HOME_DIR` → **connected mode**. Anything else (only one set, a wrong type, a relative path, this folder's own root) → standalone, with the notice `connection_incomplete` ("connect_server_port and connect_server_root must both be set to valid values to share another N3MC server's memory. This folder keeps its own memory until then."). The notice is cleared when both keys are valid or both are `null`.
+- **Check the target every time**: before each search and each save, send `GET /health` to `http://127.0.0.1:<connect_server_port>` (no proxy, `Host: 127.0.0.1:<connect_server_port>`, 5 seconds) and compare `root` with `connect_server_root` after `os.path.normcase(os.path.abspath(...))`. `code_version` is not compared. Connect only to `127.0.0.1`.
+- **Search and save**: the hooks and `--search` send the ordinary `POST /search` body to the target, and the hooks and `--buffer` send the ordinary `POST /buffer` body. A save carries this product's `agent_name`, the hook's `session_id` and `turn_id`, and this folder's `local_id`; it does not send `owner_id`, so the target uses its own owner. The target's ranking and settings decide the result; this folder's search settings are not used.
+- **Project**: when the hook has a project folder, a save also sends `project`: the folder name of the Git top level of that folder (`git rev-parse --show-toplevel`, at most 2 seconds), or the folder's own name when it is not inside a Git repository. Without a project folder, `project` is not sent. A Pro target stores it; a Free target ignores it. This folder's own DB never stores it.
+- **Nothing goes into this folder's DB**: in connected mode, saves are never written to this folder's DB, and the hooks do not start this folder's server. `audit.log` is written in this folder as usual (§5.1).
+- **When the target cannot be used** (no answer, an error, or a different `root`): do not search and do not save, and do not fall back to this folder's DB. Emit the notice `shared_server_unavailable` ("The N3MC server set in connect_server_port/connect_server_root (<root>, port <port>) is not answering or belongs to another folder. This turn was neither searched nor saved; it is kept only in audit.log."), print the reason as one line to stderr, and output `# Recalled Memory Context\n\n_(memory search unavailable: the connected N3MC server is not available)_\n` in place of the search result. The text of the turn remains in `audit.log`.
+- **Never manage the target**: never start, stop, restart or replace the target, and never send it `/shutdown`, `/repair` or `/reembed`. `--repair` and `--reembed` work on this folder's own DB only: in connected mode they print `This command works on this folder's own memory; it is not available while connect_server_port and connect_server_root are set.` to stderr and exit with status 1. `--list`, `--show-turn` and `--recall-thread` keep reading this folder's own DB. To read or manage the shared records, use the target's own commands with its data folder.
+- **No automatic copy**: records are never copied or moved between this folder and the target. To move older records, use the receiving product's import or migration command (Free has none of its own; verify which ids the receiving product keeps).
+- **Backup**: back up the target with the target's own procedure, and this folder's `audit.log` separately.
+
 #### Notices (`_notify`)
 
-Notices that require human action (`stale_server`, `port_conflict`, `server_start_failed`, `config_unreadable`, `config_type`, `db_corrupt`, `embed_model_mismatch`, `save_failed`, `behavior_md_edited:<hash>`) are emitted with `_notify(key, message)`:
+Notices that require human action (`stale_server`, `port_conflict`, `connection_incomplete`, `shared_server_unavailable`, `server_start_failed`, `config_unreadable`, `config_type`, `db_corrupt`, `embed_model_mismatch`, `save_failed`, `behavior_md_edited:<hash>`) are emitted with `_notify(key, message)`:
 
 1. Print to stderr.
 2. Record `{"ts", "hook": "notice", "key", "message"}` in `audit.log` (only once for the same key and message).
@@ -546,34 +553,28 @@ Complete `config.json` schema (auto-initialize any missing fields with the defau
   "local_id":             "<UUIDv4 auto-generated>",
   "bind_host":            "127.0.0.1",
   "server_port":          18527,
+  "connect_server_port":  null,
+  "connect_server_root":  null,
   "embed_model":          "intfloat/multilingual-e5-base",
   "half_life_days":       90,
   "bm25_min_threshold":   0.1,
-  "bm25_norm_scale":      8.0,
   "search_result_limit":  20,
   "min_score":            0.2,
   "search_query_max_chars": 2000,
-  "vector_min_cos":       0.815,
-  "cross_lang_cos_delta": 0.015,
-  "vector_min_margin":    0.015,
-  "hybrid_min_cos":       0.795,
-  "hybrid_min_bm25":      7.0,
-  "fts_only_min_bm25":    12.0,
-  "fts_only_min_cos":     0.75,
+  "vector_min_cos":       0.85,
   "relative_min_score_ratio": 0.6,
   "min_results":          3,
   "pair_top_n":           3,
   "pair_max_chars":       3000,
   "version_order_enabled": true,
-  "version_sim_threshold": 0.92,
-  "version_min_chars":    40,
+  "version_sim_threshold": 0.98,
+  "version_min_chars":    100,
   "reply_sim_rerank_enabled": false,
   "reply_sim_alpha":      0.3,
   "reply_sim_floor":      0.80,
   "reply_sim_span":       0.15,
   "weak_related_bonus":   0.025,
-  "pair_dedupe_enabled":  true,
-  "fact_evidence_gate_enabled": true
+  "pair_dedupe_enabled":  true
 }
 ```
 
@@ -581,16 +582,14 @@ Complete `config.json` schema (auto-initialize any missing fields with the defau
 - `search_result_limit`: Maximum number of results returned by `--search` (1–1365, §3.5 "Allowed values").
 - `min_score`: Excludes results whose `filter_score` (the score without `time_decay` and `b_session`; §3 "Ranking Formula") is below this value from `--search` output (default `0.2`). Set to `0.0` to disable.
 - `search_query_max_chars`: Maximum characters used from a search query (default `2000`). The embedding model (512 tokens) cannot process more than ~2000 chars meaningfully. Increase at the cost of slower FTS queries.
-- `vector_min_cos` / `cross_lang_cos_delta` / `vector_min_margin`: Minimum cosine similarity for a vector-search candidate (default `0.815`), cross-script relaxation when query and record differ in CJK script presence (default `0.015`, effective `0.80`), and required margin over the 5th-ranked turn baseline when the DB has ≥ 10 candidate turns and `cos_sim < 0.85` (default `0.015`). **Measured with `multilingual-e5-base`.** Re-measure for other embedding models.
-- `hybrid_min_cos` / `hybrid_min_bm25` / `fts_only_min_bm25` / `fts_only_min_cos` / `bm25_norm_scale`: Combined vector+FTS pass thresholds (defaults `0.795` / `7.0`), FTS-only promotion thresholds when below the vector floor (defaults `12.0` / `0.75`), and BM25 normalization floor scale when vector search is available (default `8.0`). See §5 "Search Result Filtering and Ordering", step 1.
+- `vector_min_cos`: Minimum cosine similarity for a vector-search candidate (default `0.85`). With multilingual-e5, even unrelated records score 0.80–0.85, so candidates below this are discarded. **0.85 was measured with `multilingual-e5-base`.** Re-measure for other embedding models. A reasonable range is 0.80–0.88 (lower picks up more but mixes in weakly related records; higher shortens the injected context but is more likely to drop relevant records).
 - `relative_min_score_ratio`: Discards results whose `filter_score` is below this fraction of the highest `filter_score` (default `0.6`; §5 "Search Result Filtering and Ordering"). Set to `0.0` to disable.
 - `min_results`: When fewer results than this pass the floors, the shortfall is filled with **weak matches** — candidates the floors dropped, shown under a separate heading (default `3`; §5 "Search Result Filtering and Ordering", step 7). Set to `0` to disable the fill.
 - `pair_top_n` / `pair_max_chars`: Only the exchanges of the top `pair_top_n` results are injected as Q-A exchanges, up to `pair_max_chars` characters in total (§5 "Q-A Pairing Contract").
-- `version_order_enabled` / `version_sim_threshold` / `version_min_chars`: Ordering newer versions of the same content first (§5). `0.92` / `40` were measured with `multilingual-e5-base` including short factual updates (40–80 chars).
+- `version_order_enabled` / `version_sim_threshold` / `version_min_chars`: Ordering newer versions of the same content first (§5). `0.98` was also measured with `multilingual-e5-base`.
 - `reply_sim_rerank_enabled` / `reply_sim_alpha` / `reply_sim_floor` / `reply_sim_span`: Re-ranking by similarity to the reply (§5 "Search Result Filtering and Ordering", step 2b). Off by default. `0.80` and `0.15` were measured with `multilingual-e5-base`; another embedding model changes the cosine range, so re-measure them.
 - `weak_related_bonus`: The weight of the related-term bonus used when weak matches are filled in (default `0.025`; §5 "Search Result Filtering and Ordering", step 7). Set to `0` to disable the bonus.
 - `pair_dedupe_enabled`: a chunk printed under Top matches is not printed again in the Q-A exchanges (§5 "Q-A Pairing Contract", 5).
-- `fact_evidence_gate_enabled`: CPU-only fact evidence verification that demotes related-only records lacking support for the queried identifier, expected value shape, or subject–attribute pair from Top matches to weak matches on short fact questions (default `true`; §5 "Search Result Filtering and Ordering", step 5b). Set to `false` to disable.
 - `dedup_threshold` and `context_char_limit` from v1.3.x are **removed**. If they remain in an existing `config.json`, they are ignored (no need to delete them).
 - Write values without quotes (`"vector_min_cos": 0.83`). Values of the wrong type or outside the allowed range are ignored (§3.5 "Allowed values").
 - Editing `config.json` changes `code_version`, so the next command automatically restarts the server and the new values take effect.
@@ -656,7 +655,7 @@ CREATE TABLE memories (
     timestamp TEXT NOT NULL,
     owner_id  TEXT NOT NULL,
     local_id  TEXT,             -- N3MC install identifier (from config.json; can be overridden via API for multi-agent scenarios)
-    agent_name  TEXT,             -- Identifies the AI agent that wrote the record (e.g. "claude-code"). NULL for records written before v1.1 or without agent tagging
+    agent_name  TEXT,             -- Identifies the AI agent that wrote the record (e.g. "antigravity"). NULL for records written before v1.1 or without agent tagging
     session_id  TEXT,             -- Conversation / task grouping key (§3 "Identifiers"); drives b_session
     turn_id     TEXT              -- Q-A exchange key shared by the [user] and [claude] rows of one turn (§5 "Q-A Pairing Contract")
     -- SQLite automatically assigns an implicit INTEGER rowid to every table
@@ -697,7 +696,7 @@ CREATE INDEX IF NOT EXISTS idx_memories_turn_id ON memories(turn_id);  -- after 
 
 Additionally, `migrate_schema()` detects if the existing `memories_fts` table was created with `tokenize='porter unicode61'` and automatically recreates it with `tokenize='trigram'`, re-indexing all records. This one-time migration lets existing databases benefit from the improved Japanese search precision.
 
-`agent_name TEXT` — identifies the AI agent that wrote the record (e.g. `"claude-code"`). `NULL` for records written before v1.1 or without agent tagging.
+`agent_name TEXT` — identifies the AI agent that wrote the record (e.g. `"antigravity"`). `NULL` for records written before v1.1 or without agent tagging.
 
 > **Note: Rationale for FTS5 Tokenizer Selection**
 > `trigram` is adopted for substring matching optimized for Japanese text. Japanese has no spaces between words, so a word-boundary tokenizer such as `porter unicode61` treats a whole sentence as one token and effectively disables FTS. `trigram` indexes 3-character substrings, so Japanese keyword search works without morphological analysis. It also works for space-separated languages such as English, and the Free edition is published on PyPI and used in every country, so the default must work in any language (English word-form normalization such as "running" → "run" is not performed; the vector search covers it). Users adapt the final tokenizer to their own language and environment (e.g. `porter unicode61` for English-centric use, or a morphological analyzer); the README says so.
@@ -934,7 +933,7 @@ db_path = base_dir + "\\data\\memory.db" # NG
 ```
 
 - Note: Paths in `~/.gemini/config/hooks.json` hook commands are shell strings, not Python code. Use forward slashes (`/`) in those contexts (see §4 path separator warning).
-- Supported platforms are **Windows and Linux** (tested on Windows 11 and Ubuntu). macOS is not a target. Regenerating from this spec on either OS must produce a working implementation without code changes.
+- Supported platforms are **Windows and Linux** (tested on Windows 11). macOS is not a target. Regenerating from this spec on either OS must produce a working implementation without code changes.
 
 ---
 
@@ -953,19 +952,21 @@ Users edit `config.json` by hand (e.g. to tune `vector_min_cos`), so assume it m
 
 - **Both at once** (a value of a wrong type or out of range, and missing IDs or default keys): add the missing keys and save as in the last row, and leave the wrong value in the file as it is (it is not replaced by its default). That key alone still uses its default, and the `config_type` notice stays.
 
-- Type check (`_config_value_ok(key, value)`): if the default is a boolean, accept only booleans; if a string, accept only strings; numbers follow the table below (booleans are never numbers). Keys whose default is `None` (`owner_id`, `local_id`) and keys not in the defaults are not checked.
+- Type check (`_config_value_ok(key, value)`): if the default is a boolean, accept only booleans; if a string, accept only strings; numbers follow the table below (booleans are never numbers). Keys whose default is `None` (`owner_id`, `local_id`, `connect_server_port`, `connect_server_root`) and keys not in the defaults are not checked.
 
 **Allowed values**:
 
 | Keys | Type | Allowed range |
 |---|---|---|
 | `server_port` | integer | 1–65535 |
+| `connect_server_port`, `connect_server_root` | integer / absolute path, or `null` | checked in §3 "Connecting to another N3MC server on the same PC" |
 | `search_result_limit` | integer | 1–1365 |
 | `pair_top_n`, `pair_max_chars`, `search_query_max_chars`, `version_min_chars` | integer | ≥ 1 |
 | `min_results` | integer | ≥ 0 |
-| `half_life_days`, `reply_sim_span`, `bm25_norm_scale` | number (int or float) | > 0 |
-| `bm25_min_threshold`, `hybrid_min_bm25`, `fts_only_min_bm25` | number | ≥ 0 |
-| `min_score`, `vector_min_cos`, `cross_lang_cos_delta`, `vector_min_margin`, `hybrid_min_cos`, `fts_only_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `weak_related_bonus` | number | 0–1 |
+| `half_life_days` | number (int or float) | > 0 |
+| `bm25_min_threshold` | number | ≥ 0 |
+| `min_score`, `vector_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `weak_related_bonus` | number | 0–1 |
+| `reply_sim_span` | number | > 0 |
 
 - "Integer" means a JSON integer (`2000`). A float such as `2000.0` is **not** accepted, even when its value is whole: these keys are used as slice bounds and counts (`user_text[:search_query_max_chars]`): accepting `2000.0` would make every `--hook-submit` fail with `TypeError` before searching, and the user message would never reach the DB (it would only be in `audit.log`). A negative `server_port` or `half_life_days: 0` must not pass the check either.
 - Out-of-range values are treated exactly like wrongly typed ones: that key alone uses its default and the `config_type` notice names it.
@@ -1168,14 +1169,21 @@ OURS = {  # event -> (entry-point name, module name)
 SHELL_SPECIAL = frozenset(" \t'\"&|;<>()$`\\!#*?[]{}~")
 
 def shell_path(p) -> str:
+    # Forward slashes always. Quote ONLY when the path has a space or another
+    # character in SHELL_SPECIAL: a command that starts with a quote can fail
+    # as a hook on some Windows setups, while a bare path works; an unquoted '
+    # or & (C:/Users/O'Brien/...) breaks shell parsing.
     s = pathlib.Path(p).as_posix()
     if not any(c in SHELL_SPECIAL for c in s):
         return s
-    for ch in ("\\", '"', "$", "`"):
+    for ch in ("\\", '"', "$", "`"):   # still special inside double quotes
         s = s.replace(ch, "\\" + ch)
     return f'"{s}"'
 
 def resolve_cmd(script_name: str) -> str:
+    # 1. The scripts folder of the Python running --init (normal, then user
+    #    install). Found even when PATH is stale, e.g. Python was installed
+    #    after Antigravity started and Scripts/ is not on PATH yet.
     folders = [sysconfig.get_path("scripts")]
     try:
         folders.append(sysconfig.get_path("scripts", sysconfig.get_preferred_scheme("user")))
@@ -1188,19 +1196,48 @@ def resolve_cmd(script_name: str) -> str:
             cand = pathlib.Path(folder) / name
             if cand.is_file():
                 return shell_path(cand)
+    # 2. PATH.
     exe = shutil.which(script_name)
     if exe:
         return shell_path(exe)
+    # 3. Last resort: python -m (unquoted unless shell_path has to quote the path).
     module = {"n3mc-free-antigravity-hook": "n3memorycore_free_antigravity.n3mc_hook",
               "n3mc-free-antigravity-stop-hook": "n3memorycore_free_antigravity.n3mc_stop_hook"}[script_name]
     dash_p = " -P" if sys.version_info >= (3, 11) else ""
     return f"{shell_path(sys.executable)}{dash_p} -m {module}"
+
+# 1. Read. An unreadable file is never touched (no rewrite, no "repair").
+if HOOKS_FILE.exists():
+    try:
+        raw = HOOKS_FILE.read_text(encoding="utf-8")
+    except UnicodeDecodeError:                           # cp932 and the like
+        sys.exit(f"{HOOKS_FILE} is not UTF-8 text. Nothing was changed. "
+                 "Save it as UTF-8, then run n3mc-free-antigravity --init again.")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        sys.exit(f"{HOOKS_FILE} is not valid JSON ({e}). Nothing was changed. "
+                 "Fix the file, then run n3mc-free-antigravity --init again.")
+    if not isinstance(data, dict):
+        sys.exit(f"{HOOKS_FILE} has an unexpected structure. Nothing was changed.")
+    before = json.loads(raw)
+else:
+    raw, data, before = None, {}, None
+
+# 2. Merge hooks under HOOK_KEY; keep all other top-level entries intact.
+#    Replace a legacy "n3memorycore" key only if it holds solely legacy hook commands.
+# 3. Write only when something changed: back up to hooks.json.bak-n3mc-<YYYYmmddHHMMSS>,
+#    then write via tempfile.mkstemp in the same folder and os.replace.
 ```
 
-- **Hook time limit**: both entries carry `"timeout": 120` (seconds). A hook that starts the server waits up to 60 seconds for `/health` and saves after that; the Stop entry runs `--save-antigravity-turn` (up to 60 seconds wait) and then `--stop --hook-input`.
-- **Backup and atomic write**: before changing an existing file, copy it to `hooks.json.bak-n3mc-<YYYYmmddHHMMSS>` in the same folder; write through a temporary file and `os.replace`. If the file cannot be read as UTF-8 or valid JSON, or the top level is not a JSON object, change nothing, print the reason and exit with status 1.
-- **Leave what cannot be read**: a hook item whose `command` is not a string (`null` and the like) is not ours and is kept.
-- **Cross-platform path**: forward slashes only inside `command`, even on Windows. Quote only when `SHELL_SPECIAL` characters are present.
+- **Hook time limit**: both entries carry `"timeout": 120` (seconds). A hook that has to start the server waits up to 60 seconds for it (§3 "PID file handling", "Starting the server") and saves after that; the Stop entry runs `--save-antigravity-turn` (the same wait of up to 60 seconds) and then `--stop --hook-input`. 60 seconds would not leave time for the save after a full wait, so the value is 120. An entry of ours written by an older version without `timeout` is replaced by the new one when `--init` runs again; users who registered with an older version run `n3mc-free-antigravity --init` once more.
+- **Other programs and other N3MC hooks stay**: our hooks live under the top-level key `"n3memorycore-free-antigravity"`. Every other top-level key (other programs, other plugins, other N3MC editions) is kept untouched. If a legacy `"n3memorycore"` top-level key exists and contains **only** legacy hook commands, remove it; if it contains anything else, keep it and print a line to notify the user.
+- **Backup and atomic write**: before changing an existing file, copy it to `hooks.json.bak-n3mc-<YYYYmmddHHMMSS>` in the same folder; write through a temporary file in the same folder and `os.replace`. If the file cannot be read as UTF-8 or valid JSON, or the top level is not a JSON object, change nothing, print a one-line message and exit with status 1 (never end with a traceback).
+- **Leave what cannot be read**: a hook item whose `command` is not a string (`null` and the like) is not ours and is kept without raising an exception.
+- **Cross-platform path**: forward slashes only inside the `command` string, even on Windows. Always normalize `shutil.which()` results via `pathlib.Path(exe).as_posix()`.
+- **Command form**: `resolve_cmd` looks for the entry point in the scripts folder of the Python running `--init` (`sysconfig.get_path("scripts")`, then the user scheme) **before** `shutil.which`, and puts the path in double quotes **only when it contains a space or another character in `SHELL_SPECIAL`**, escaping `\`, `"`, `$` and `` ` `` inside the quotes. Never wrap a plain path in quotes.
+
+> **⚠️ Why**: when Python has just been installed, the running Antigravity may still have the old `PATH` without `Python3xx/Scripts`. `shutil.which("n3mc-free-antigravity-hook")` then returns nothing, and `--init` would register the fallback `"C:/.../python.exe" -m ...`; on some Windows PCs a hook command with leading quotes fails to run. Looking in the scripts folder of `sys.executable` finds the entry point regardless of `PATH`, and a bare path works there.
 
 ### ② Antigravity Hook Event Protocol, Turn Tracking & Dual Compatibility
 
@@ -1364,8 +1401,9 @@ When prior context would help, run a search proactively. **Always invoke via
 `python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`**, NOT the bare `n3mc-free-antigravity`
 console script. Antigravity spawns a subprocess whose `PATH` does not
 reliably include the Python `Scripts/` directory where the `n3mc-free-antigravity` entry-point
-lives. `python -m` resolves through the Python interpreter (which is on `PATH`)
-and is portable across venvs and platforms.
+lives, so `n3mc-free-antigravity --search ...` works in interactive shells but fails in
+production with `command not found`. `python -m` resolves through the Python
+interpreter (which is on `PATH`) and is portable across venvs and platforms.
 
 ## Cut Exchanges
 A Q-A exchange may end with a line like
@@ -1639,26 +1677,20 @@ When a long Antigravity turn is split into many chunks, hybrid search can fill t
 
 ### Search Result Filtering and Ordering
 
-When building FTS queries, drop common English function words (stopwords such as `the`, `is`, `of`, `what`, `who`) whenever other tokens remain (mirroring the Japanese hiragana-only filter). When vector search is available and the DB is not `small_db`, normalize `keyword_relevance` with denominator `max(bm25_norm_scale, max_abs)` (default `8.0`; `1.0` when vector search is unavailable). After computing scores, `hybrid_search` shapes the results in the following order.
+After computing scores, `hybrid_search` shapes the results in the following order. With `min_score` (0.2) alone, unrelated records with cos similarity 0.80–0.85 would stay in the candidates and the injected context would become long and weakly related.
 
-1. **Vector candidate floor, cross-script offset, baseline margin, and hybrid pass**:
-   - When vector search is unavailable (model not loaded, etc.), proceed directly to step 2 with FTS hits.
-   - When vector search is available, apply `eff_min_cos = max(0.0, vector_min_cos - cross_lang_cos_delta)` (default `0.815 - 0.015 = 0.80`) for cross-script pairs (query and `fts_index_text(content)` differ in CJK script presence), and `vector_min_cos` (`0.815`) for same-script pairs.
-   - Compute per-`turn_id` maximum `cos_sim` from vector candidates; when ≥ 10 turns are present, take the 5th-ranked turn's `cos_sim` as `baseline_cos` (otherwise `0.0`). For candidates with `cos_sim < 0.85` and `baseline_cos > 0`, require `cos_sim - baseline_cos >= vector_min_margin` (default `0.015`) to filter flat anisotropy noise.
-   - Candidates pass to step 2 with `(actual_cos, kw_val)` if either: (i) `actual_cos >= eff_min_cos` and `margin_ok`, or (ii) combined vector+FTS match (`actual_cos >= hybrid_min_cos` (`0.795`), raw `-bm25 >= hybrid_min_bm25` (`7.0`), and `margin_ok`).
-   - All other candidates are promoted as FTS-only hits (`cos_sim = 0.0`) only on a strong exact-term match (`small_db` or raw `-bm25 >= fts_only_min_bm25` (`12.0`), and `actual_cos >= fts_only_min_cos` (`0.75`) or no vector row); otherwise they are demoted to weak candidates (step 7).
+1. **Vector candidate floor**: discard vector candidates with cos_sim below `vector_min_cos` (0.85) (if the record also hit FTS, it remains as an FTS-only hit with `cos_sim = 0.0`).
 2. **Score calculation and `min_score`**: compute `score` and `filter_score` (§3 "Bias coefficients"; `filter_score` has neither `time_decay` nor `b_session`). Discard results whose **`filter_score`** is below `min_score`. Order the rest by `score`.
    - **2b. Re-rank by similarity to the reply (only when `reply_sim_rerank_enabled` is true, default false)**: for each result with a `turn_id`, average the stored embeddings of the exchange's `[assistant` / `[claude` rows and take the cosine with the query embedding; then `score = (1 − α) × score ÷ best score + α × max(0, (cos − reply_sim_floor) ÷ reply_sim_span)` (α = `reply_sim_alpha`) and re-order. Stored vectors only (no model call), one SQL query for all exchanges; on any error, or when the query could not be embedded, keep the results unchanged. `filter_score` is not changed. Why: the best chunk of an exchange is often its request, so a similarly worded but unrelated request takes first place; in N3MC-Pro (138 labeled questions) α 0.3 raised MRR by 0.029 (95% interval +0.009 to +0.049), mostly at rank 1. Costs: `score` moves to a 0–1 scale, and with short queries (25 characters or less) the order rarely changes.
 3. **Ordering versions of the same content (`_order_versions_newest_first`, when `version_order_enabled` is true)**: Recreating settings can surface both the old and new versions, with the old one ranked higher. Since Q-A injection fills from the top up to `pair_max_chars`, only the old version might get in. Therefore:
-   - For each turn_id in the results, the representative is the embedding (already stored in `memories_vec`) of the exchange's "first `[assistant` / `[claude` row whose content is at least `version_min_chars` (40) characters". Exchanges without a representative and results without a turn_id are excluded.
-   - If the representatives of **different turn_ids** have cos similarity ≥ `version_sim_threshold` (0.92), treat them as versions of the same content and group them (linked transitively).
+   - For each turn_id in the results, the representative is the embedding (already stored in `memories_vec`) of the exchange's "first `[assistant` / `[claude` row whose content is at least `version_min_chars` (100) characters". Exchanges without a representative and results without a turn_id are excluded.
+   - If the representatives of **different turn_ids** have cos similarity ≥ `version_sim_threshold` (0.98), treat them as versions of the same content and group them (linked transitively).
    - Within each group, reorder the exchanges newest first (descending `(timestamp, id)` of each exchange's first row; `id` is UUIDv7, so the order is determined even within the same second). **The result positions and the scores at those positions stay as they are** (`filter_score` stays with its position, like `score`); only the rows placed into those positions are swapped (the newest version inherits the group's highest score). The order of rows within the same exchange is not changed.
    - Reordered rows are tagged with `_version_group`. **No record is deleted.**
-   - Basis for 0.92 / 40 chars (measured with multilingual-e5-base): long revisions score 0.98–0.99, while short factual updates (40–80 chars, e.g., retention periods or staging hostnames) score 0.92–0.96; very short boilerplate status lines (≤ 37 chars) are excluded by `version_min_chars = 40`. **Do not compare by the question text alone** ("create settings for X" vs. "create settings for Y" score 0.985).
+   - Basis for 0.98 (measured with multilingual-e5-base): old vs. new version of the same settings 1.0; settings of the same shape but different content 0.88–0.91; different items within one reply up to 0.95. **Do not compare by the question text alone** ("create settings for X" vs. "create settings for Y" score 0.985).
    - Limitations: exchanges that share only their opening may be treated as versions. A new version that does not rewrite the whole text (the representative chunk unchanged) is not detected.
 4. **Relative cutoff**: discard results whose **`filter_score`** is below `relative_min_score_ratio` (0.6) × the highest `filter_score`. Rows tagged `_version_group` are not dropped (old versions are kept too). Step 3 moves rows between positions while each position keeps its `score`; `filter_score` moves with the position in the same way.
 5. **Collapsing identical content (`_collapse_identical_content`)**: results with exactly the same content are reduced to a single entry at the highest position. That entry keeps the **ranking values** of its position (`score`, `filter_score`, `cos_sim`, `keyword_relevance`, `_version_group`) and takes **every other value** (`id`, `timestamp`, `turn_id`, `rowid`, `session_id`, `agent_name` and so on) from the **newest record** (newer `timestamp`; on a tie, the larger `id`). Why: moving only some values gives a row whose `id` is the newer record while its `session_id` or `agent_name` is the older one's, so the source in the injected block disagrees with the record looked up by `id`.
-   - **5b. CPU-only fact evidence verification (`_filter_unsupported_fact_hits`, when `fact_evidence_gate_enabled` is true)**: for direct single-line fact questions of up to 200 characters (carrying an interrogative word, question ending, or `を教えて`, and excluding action/implementation requests), verify whether each strong candidate exchange (fetching all sibling rows of `turn_id` and their stored embeddings in one SQL query, with no extra model call) holds evidence for the queried fact. Treating non-question sentences of `[assistant` / `[claude` rows and declarative predicate sentences of `[user` rows as `assertion_text`, demote any candidate from strong matches into the weak-candidate pool (step 7) with its actual `(cos_sim, keyword_relevance)` (which also excludes it from `pairs` in step 8) when any of the following holds: (i) a quoted term, a mixed-case or alphanumeric technical identifier, or (within the same script) an uppercase acronym or mid-sentence proper noun (`OS`, `AWS`, `GCP`, `DB`, `URL`, `CDN` may be satisfied by concrete product/region/hostname instances) is absent from the exchange text, or only the opposite side of a contrasting platform/environment (`iOS` vs `Android`, `staging` vs `production`, `inbound` vs `outbound`) appears; (ii) a non-procedural direct value question (clock time, price/budget, percentage, character count, pixel size, file-size limit, weekday, phone number, email address, or count/days/generations) lacks a matching value expression in `assertion_text`; or (iii) in same-script subject–attribute questions (`<Subject> の <Attribute>`, `Which/What <Attribute>`, `<Owner>'s <Attribute>`), the reply embedding cosine `reply_cos` is below the paraphrase ceiling (`0.855`, or `0.865` for name/person questions) while either the subject matched without any attribute stem/value in `assertion_text`, or the attribute word / typed value matched without any pure-noun subject match (`reply_cos < 0.85`). On any SQL error, keep the results unchanged.
 6. **Per-turn_id cap of 2** (see "Top-K Chunk-Duplication Cap" above) and `search_result_limit`.
 7. **Minimum-results fill with weak matches**: when fewer than `min(min_results, search_result_limit)` results remain after step 6, add the shortfall from the candidates that **this search fetched but steps 1, 2 or 4 dropped**:
    - Weak candidates are: vector candidates dropped by `vector_min_cos` in step 1, **with their actual `cos_sim`** (not the `0.0` they get as FTS-only hits), and results dropped by `min_score` (step 2) or the relative cutoff (step 4). A record dropped in step 1 that also hit FTS is one candidate with its actual `cos_sim` and its `keyword_relevance`. Candidates whose `filter_score` is below `1e-6` (no similarity and no keyword signal; the L2 → cos conversion of float32 vectors leaves about `1e-7` for orthogonal vectors, so do not compare with exactly `0`) are never added. The `since` / `until` range applies as for normal results (weak candidates come from the same filtered search).
@@ -1758,6 +1790,13 @@ After implementation is complete, autonomously resolve the following tests and r
 
 ---
 
+## Tests and completion criteria
+
+- After changing code, run the tests that cover the changed parts. When verification of the whole of §7 is requested, run everything up to the regression tests in temporary data folders and the real-model tests (`TestEmbedding`, `test_api.py`).
+- When a test fails, investigate the cause, fix it within the scope of the request, and run it again. Wait for a running test until it gives its result.
+- The work is complete when every required test passes. Skipped tests, expected failures and tests not run are not counted as passed.
+- The final report states the commands actually run, the numbers passed, failed and not run, and where the logs are. When something cannot be run because of the environment, it lists the unfinished items and the concrete reason.
+
 ## 7. Automated Tests (pytest)
 
 > **Purpose**: Supplement the manual Evidence Report with repeatable, automated regression tests. Run with `python -m pytest tests/ -v` from the project root.
@@ -1775,7 +1814,8 @@ n3mc-free-Antigravity/
 └── tests/
     ├── conftest.py          # Shared fixtures: isolated DB, config, dummy vectors
     ├── test_safe_path.py    # Safe import path: files in the current folder do not run inside N3MC (no model needed)
-    ├── test_antigravity_integration.py # Antigravity-specific tests (isolation, hooks.json, turn key, transcript, connection mode, Claude Code compat)
+    ├── test_antigravity_integration.py # Antigravity-specific tests (isolation, hooks.json, turn key, transcript, Claude Code compat)
+    ├── test_connected_mode.py          # Connected mode tests (no model needed)
     ├── test_database.py     # Layer 1: DB unit tests (CRUD, schema, transactions)
     ├── test_dedup_concurrent.py # Layer 1: two saves of the same text for the same turn at once (no model needed)
     ├── test_processor.py    # Layer 2: Ranking math, purify `[code omitted]` substitution, Refresh
@@ -1891,7 +1931,7 @@ Embeddings are replaced with deterministic fake vectors built from `zlib.crc32` 
 | `TestChunkSentences` | Japanese text without blank lines is split after `。` / `！` / `？`, not mid-sentence |
 | `TestTimeBounds` | A date-only `--since` is local midnight converted to UTC (checked in the machine's local time zone; where the process time zone can be changed (`TZ` with `time.tzset`, not on Windows), also in a fixed non-UTC time zone); an offset value is honoured; `T` and space separators give the same bound; `yesterday` exits with status 2 and an error line; `since > until` is an error; when `astimezone()` raises `OSError` (replaced), `--since 1969-01-01` and `--until 9999-12-31` raise no exception and are read as UTC |
 | `TestDbCorrupt` | Two corruptions give two backups (`n3memory.db.corrupt-<time>.bak`) with their `-wal` / `-shm` moved alongside, not deleted; the `db_corrupt` notice appears; `quick_check` runs once per process; a file of garbage and a DB with a damaged first page are set aside on the next direct save and on the startup check, with the `db_corrupt` notice; `OperationalError` and the sqlite-vec failure are not treated as corruption; an existing `n3memory.db-wal.n3mc-hold` / `-shm.n3mc-hold` (a hard link to the live file) is left unchanged and no byte of the live sidecar is rewritten when the DB is opened again; when a hard link cannot be made, the hold is copied through an ordinary `open()` (not `shutil.copy2`) under a temporary name in the same folder and renamed to the hold name with `os.replace`; when `os.link` raises `FileExistsError` because another opening made the link at the same moment, the hold stays the same file as the live sidecar, no copy is made, and the sidecar's bytes are unchanged; when moving the `-wal` or the `-shm` next to the backup fails, the held sidecar is kept, no new DB file is created (a direct save fails), `db_quarantine_incomplete` names the backup and the target path, and once the cause is gone the next opening moves it next to the same backup, removes the held links and that notice, and emits `db_corrupt` |
-| `TestInit` (temporary `hooks.json` only) | Hooks under other top-level keys are kept; a legacy `"n3memorycore"` entry holding only legacy Antigravity commands is replaced; our entry-point (`.exe` or not) and `-m` entries are registered under `"n3memorycore-free-antigravity"` without duplication; re-running writes nothing; a backup (`hooks.json.bak-n3mc-*`) is made before a change; an invalid or cp932 `hooks.json` is left unchanged with exit status 1; `shell_path` leaves a plain path bare and double-quotes a path with `'` or `&`, escaping `$` and `` ` ``; both entries `--init` writes carry `"timeout": 120` |
+| `TestInit` (temporary `hooks.json` only) | Hooks under other top-level keys are kept; a legacy `"n3memorycore"` entry holding only legacy Antigravity commands is replaced; our entry-point (`.exe` or not) and `-m` entries are registered under `"n3memorycore-free-antigravity"` without duplication; re-running writes nothing; a backup (`hooks.json.bak-n3mc-*`) is made before a change; an invalid or cp932 `hooks.json` is left unchanged with exit status 1; with `PATH` emptied, an entry point in the patched scripts folder is still found and written as a bare path; the `-m` fallback starts without a quote when the Python path has no space, and is quoted when it has one; `shell_path` leaves a plain path bare and double-quotes a path with `'` or `&`, escaping `$` and `` ` ``; both entries `--init` writes carry `"timeout": 120`, a re-run does not add entries, and an entry of ours without `timeout` is replaced by one with it; an item whose `command` is `null` is kept without an exception |
 | `TestSaveFailedNotice` | After one direct save fails (`save_failed` is set), a later save through the server (`/buffer` replaced by a fake that answers `ok`) removes the notice, and so does one that answers `skipped` |
 | `TestHousekeeping` | `--stop` deletes `turn_id_*.txt` older than 30 days and keeps newer ones; `audit.log` over 50 MB is rotated to `audit.log.1` (size threshold patched for the test) |
 | `TestModelRetry` | After a failed model load, `get_model()` does not try again for 60 seconds (load function replaced by a fake); `$N3MC_EMBED_MODEL` has no effect |
@@ -1937,6 +1977,17 @@ Embeddings are replaced with deterministic fake vectors built from `zlib.crc32` 
 | `TestChunkLimit` | No chunk is longer than `max_chars` (paragraph and sentence paths, `max_chars` 400 and small values, Japanese text); `chunk_text('x' * 10 + '\n\n' + 'y' * 400)` keeps all 410 letters and returns chunks of at most 400 |
 | `TestWindowsHookPaths` | `is_own_hook` recognizes `C:\Tools\n3mc-free-antigravity-hook.exe` and `C:\Tools\n3mc-free-antigravity-stop-hook.exe` written with backslashes and no quotes, and `--init` then replaces such an entry instead of adding a second one |
 
+### Connected mode: `test_connected_mode.py` (no model needed)
+
+The target is a stub HTTP server (or a `TestClient` app) whose `/health` returns a temporary folder as `root`. No real N3MC server and no real data folder are used.
+
+| Test Class | Tests | Coverage |
+|---|---|---|
+| `TestConnectConfig` | `default_is_standalone`, `one_key_only_is_standalone_with_notice`, `invalid_values_are_standalone_with_notice`, `own_root_is_standalone_with_notice`, `notice_cleared_when_valid` | Mode selection and `connection_incomplete` |
+| `TestConnectedSaveSearch` | `search_and_save_go_to_target`, `save_body_has_ids_without_owner`, `own_db_not_written`, `audit_log_still_written` | With a stub target server in another temporary folder: the hooks and the CLI send `/search` and `/buffer` there, with `agent_name`, `session_id`, `turn_id` and `local_id` and without `owner_id`; this folder's DB gets no row |
+| `TestConnectedUnavailable` | `no_answer_no_fallback`, `root_mismatch_no_fallback` | No search and no save, no local DB row, the `shared_server_unavailable` notice, the `memory search unavailable` line, the turn in `audit.log` |
+| `TestConnectedNoManagement` | `never_starts_or_stops_target`, `local_commands_refused` | No `/shutdown`, `/repair` or `/reembed` reaches the stub; the refused commands exit 1 with the message of §3 |
+
 ### Safe import path: `test_safe_path.py` (no model needed)
 
 Every test that starts a process gives it a temporary data folder and a temporary home folder.
@@ -1969,7 +2020,7 @@ python -m pytest tests/ -v --ignore=tests/test_api.py -k "not TestEmbedding"
 
 > **⚠️ Relationship to Evidence Report**: Automated test failures do **not** block the ⭐⭐⭐⭐⭐ evaluation in §6. The Evidence Report is the sole pass/fail criterion for implementation completion. Automated tests are a supplementary regression suite that developers run at their discretion — they must not cause an infinite fix-and-retry loop during initial implementation.
 
-> **Memory system design (facts)**: stored records are never replaced, merged or deleted automatically; this is the design for §1's "lifelong asset". Free has no command that deletes records (deleting one record, `/delete`, is a Pro feature; Free returns 403). A newer version of nearly the same text (records of different exchanges whose cosine similarity is at least `version_sim_threshold`, 0.92, and length at least 40 chars) is listed before the older version in search (§5 "Search Result Filtering and Ordering", step 3). A reworded update is not treated as a version; which one is newer is told by its `saved` time.
+> **Memory system design (facts)**: stored records are never replaced, merged or deleted automatically; this is the design for §1's "lifelong asset". Free has no command that deletes records (deleting one record, `/delete`, is a Pro feature; Free returns 403). A newer version of nearly the same text (records of different exchanges whose cosine similarity is at least `version_sim_threshold`, 0.98) is listed before the older version in search (§5 "Search Result Filtering and Ordering", step 3). A reworded update is not treated as a version; which one is newer is told by its `saved` time.
 
 ---
 
