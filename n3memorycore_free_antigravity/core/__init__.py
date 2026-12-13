@@ -1,1 +1,1 @@
-"""N3MemoryCore core package."""
+"""N3MemoryCore Free for Antigravity コアパッケージ."""

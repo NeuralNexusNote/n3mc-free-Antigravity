@@ -1,1 +1,1 @@
-"""N3MemoryCore Antigravity Free test suite."""
+"""N3MemoryCore Free for Antigravity テストスイート."""
