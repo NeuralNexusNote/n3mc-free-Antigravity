@@ -1,4 +1,4 @@
-"""PreInvocation フックエントリポイント: 除外判定 → audit.log 書き込み → --hook-submit 呼び出し。"""
+"""N3MemoryCore Free for Antigravity — PreInvocation フックエントリポイント."""
 
 import os as _os
 import sys as _sys
@@ -16,114 +16,129 @@ if __name__ == "__main__":
     except Exception:  # noqa: BLE001
         pass
 
-import sys
-
 for _stream_name in ("stdin", "stdout", "stderr"):
-    _s = getattr(sys, _stream_name, None)
+    _s = getattr(_sys, _stream_name, None)
     if _s is not None and hasattr(_s, "reconfigure"):
         try:
             _s.reconfigure(encoding="utf-8")
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
 
-import datetime
+import hashlib
 import json
 import os
+import re
 import subprocess
-from typing import Any, Dict, Optional
+import sys
+from datetime import datetime, timezone
+from typing import Any
 
 from . import exclusion
 from .paths import AUDIT_LOG, MEMORY_DIR, TURN_ID_FILE, python_cmd
 
+_SESSION_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
-def _read_prev_turn_id(session_id: Optional[str]) -> Optional[str]:
-    if not session_id:
-        path = TURN_ID_FILE
-    else:
-        import hashlib
-        import re
 
-        sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", session_id)
-        truncated = sanitized[:64]
-        if truncated != session_id:
-            suffix = hashlib.sha256(session_id.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
-            tok = f"{truncated}-{suffix}"
+def _session_suffix(session_id: str) -> str:
+    cleaned = _SESSION_SAFE_RE.sub("_", session_id)[:64]
+    if cleaned != session_id:
+        h = hashlib.sha256(session_id.encode("utf-8", errors="replace")).hexdigest()[:16]
+        return f"{cleaned}-{h}"
+    return cleaned
+
+
+def _read_prev_turn_id(session_id: str | None) -> str | None:
+    try:
+        mdir = os.path.dirname(AUDIT_LOG) or MEMORY_DIR
+        if session_id:
+            p = os.path.join(mdir, f"turn_id_{_session_suffix(session_id)}.txt")
         else:
-            tok = truncated
-        path = os.path.join(MEMORY_DIR, f"turn_id_{tok}.txt")
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read().strip() or None
+            p = os.path.join(mdir, os.path.basename(TURN_ID_FILE))
+        if os.path.isfile(p):
+            val = open(p, "r", encoding="utf-8", errors="replace").read().strip()
+            return val or None
     except OSError:
-        return None
+        pass
+    return None
 
 
-def _write_audit(raw_stdin: str, payload: Any) -> None:
+def _write_audit(raw_text: str, payload: Any) -> None:
     try:
-        os.makedirs(os.path.dirname(os.path.abspath(AUDIT_LOG)), exist_ok=True)
-        record = {
-            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        parent = os.path.dirname(AUDIT_LOG)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        rec = {
+            "ts": datetime.now(timezone.utc).isoformat(),
             "hook": "PreInvocation",
-            "raw": raw_stdin[:4096],
+            "raw": raw_text[:4096],
             "payload": payload,
         }
         with open(AUDIT_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=True) + "\n")
-    except Exception as exc:
-        print(f"N3MC: failed to write audit.log: {exc}", file=sys.stderr)
+            f.write(json.dumps(rec, ensure_ascii=True) + "\n")
+    except Exception as exc:  # noqa: BLE001
+        print(f"N3MC: audit.log write failed: {exc}", file=sys.stderr)
 
 
-def main() -> None:
-    raw = sys.stdin.read()
-    parsed: Any = None
-    is_json_dict = False
+def _run_hook_submit(raw_stdin: str) -> int:
+    proc = subprocess.run(
+        [*python_cmd(), "-m", "n3memorycore_free_antigravity.n3memory", "--hook-submit"],
+        input=raw_stdin,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return int(proc.returncode)
+
+
+def main() -> int:
+    raw_bytes = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read().encode("utf-8", errors="replace")
+    raw_stdin = raw_bytes.decode("utf-8", errors="replace")
+
+    payload: Any
+    parsed_dict: dict[str, Any] | None = None
     try:
-        parsed = json.loads(raw) if raw.strip() else {}
+        parsed = json.loads(raw_stdin)
+        payload = parsed
         if isinstance(parsed, dict):
-            is_json_dict = True
-    except Exception:
-        parsed = {"raw": raw}
+            parsed_dict = parsed
+    except Exception:  # noqa: BLE001
+        payload = {"raw": raw_stdin}
 
-    # Step 0 の前に除外判定（保存拒否・資格情報なら audit.log に残さない）
     skip_audit = False
-    audit_payload: Any = parsed
-    audit_raw = raw
+    audit_raw = raw_stdin
+    audit_payload = payload
 
-    if is_json_dict:
-        if exclusion.current_event_excluded(parsed):
+    if parsed_dict is not None:
+        user_text = exclusion.extract_user_text(parsed_dict)
+        if exclusion.current_event_excluded(parsed_dict, user_text):
             skip_audit = True
-        elif "last_assistant_message" in parsed and parsed["last_assistant_message"] is not None:
-            # 前回応答のみ除外対象（前のターンが skip、または last_assistant_message に秘密・拒否）
-            session_id = parsed.get("conversationId") or parsed.get("session_id")
-            if not isinstance(session_id, str):
-                session_id = None
-            prev_tid = _read_prev_turn_id(session_id)
-            prev_txt = exclusion.extract_text(parsed["last_assistant_message"])
-            if (
-                exclusion.is_turn_excluded(session_id, prev_tid, memory_dir=MEMORY_DIR)
-                or exclusion.has_secrets(prev_txt)
-            ):
-                redacted = {k: v for k, v in parsed.items() if k != "last_assistant_message"}
-                audit_payload = redacted
-                audit_raw = json.dumps(redacted, ensure_ascii=True)
+        else:
+            # 前回応答の補完（last_assistant_message）だけが除外対象なら audit から外す
+            last_msg = parsed_dict.get("last_assistant_message")
+            if last_msg is not None:
+                is_ag = exclusion.is_antigravity_payload(parsed_dict)
+                sess = parsed_dict.get("conversationId") if is_ag else parsed_dict.get("session_id")
+                sess_str = str(sess) if sess else None
+                mdir = os.path.dirname(AUDIT_LOG) or MEMORY_DIR
+                prev_tid = exclusion.resolve_stop_turn_id(
+                    sess_str, is_ag, memory_dir=mdir, turn_id_file=TURN_ID_FILE
+                )
+                last_text = exclusion.strip_images(last_msg)
+                if exclusion.is_turn_excluded(sess_str, prev_tid, memory_dir=mdir) or exclusion.has_secrets(last_text):
+                    stripped_payload = {k: v for k, v in parsed_dict.items() if k != "last_assistant_message"}
+                    audit_payload = stripped_payload
+                    audit_raw = json.dumps(stripped_payload, ensure_ascii=True)
     else:
-        if exclusion.is_save_refusal(raw) or exclusion.has_secrets(raw):
+        if exclusion.is_save_refusal(raw_stdin) or exclusion.has_secrets(raw_stdin):
             skip_audit = True
 
     if not skip_audit:
         _write_audit(audit_raw, audit_payload)
 
-    res = subprocess.run(
-        [*python_cmd(), "-m", "n3memorycore_free_antigravity.n3memory", "--hook-submit"],
-        input=raw,
-        text=True,
-        encoding="utf-8",
-        errors="surrogatepass",
-    )
-    raise SystemExit(res.returncode)
+    rc = _run_hook_submit(raw_stdin)
+    return rc
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

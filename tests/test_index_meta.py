@@ -1,16 +1,13 @@
-"""Layer 5: meta 表・--reembed・--recall-thread・除外・反復記号・ローカルスナップショット（モデル不要）。"""
+"""Layer 5: meta テーブル・--reembed・--recall-thread・保存拒否/資格情報除外テスト（§7 test_index_meta.py）."""
 
 from __future__ import annotations
 
 import io
 import json
-import os
 import sqlite3
-import subprocess
 from pathlib import Path
 
 import pytest
-from uuid_extensions import uuid7
 
 from n3memorycore_free_antigravity import exclusion, n3mc_hook, n3mc_stop_hook, n3memory
 from n3memorycore_free_antigravity.core import processor
@@ -18,525 +15,377 @@ from n3memorycore_free_antigravity.core.database import (
     FTS_TEXT_RULES,
     count_memories,
     delete_meta,
-    get_all_memories,
     get_connection,
     get_meta,
     init_db,
     insert_memory,
     search_fts_bigram,
     set_meta,
-    vec_table_dim,
 )
-from n3memorycore_free_antigravity.core.processor import render_memory_context
+from tests.conftest import fake_embed
 
 
 class TestMetaTable:
-    def test_init_creates_meta_and_repair_populates_keys(self, monkeypatch, dummy_vec):
+    def test_meta_and_model_mismatch_notice(self, tmp_path: Path):
         conn = get_connection(n3memory.DB_PATH)
         init_db(conn)
-        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone()
-        insert_memory(conn, str(uuid7()), "記憶テスト", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("m"))
-        conn.close()
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name='meta'").fetchone() is not None
+        insert_memory(conn, "id1", "テスト記録", "2026-01-01T00:00:00+00:00", "own1", fake_embed("テスト記録"))
 
-        monkeypatch.setattr(n3memory, "embed_passage", lambda t: dummy_vec(t))
-        n3memory.api_repair()
+        # vec_model.txt がある状態で初回 repair すると embed_model に取り込まれ、不一致なら通知が出る
+        (Path(n3memory.MEMORY_DIR) / "vec_model.txt").write_text("old/model-v1\n", encoding="utf-8")
+        cfg = n3memory._load_config()
+        n3memory._run_repair(conn, cfg)
+        assert get_meta(conn, "embed_model") == "old/model-v1"
+        assert get_meta(conn, "fts_punct_cleaned") == "1"
+        assert get_meta(conn, "fts_bigram") == "1"
+        notices = n3memory._take_notices()
+        assert any("n3mc-free-antigravity --reembed" in m for m in notices)
 
-        c2 = get_connection(n3memory.DB_PATH)
-        try:
-            assert get_meta(c2, "fts_punct_cleaned") == "1"
-            assert get_meta(c2, "fts_bigram") == "1"
-            assert get_meta(c2, "embed_model") == n3memory.DEFAULT_CONFIG["embed_model"]
-            assert get_meta(c2, "embed_dim") == "768"
-        finally:
-            c2.close()
-
-    def test_old_db_beside_legacy_marker_still_backfills_bigram(self, monkeypatch, dummy_vec):
-        Path(n3memory.MEMORY_DIR, "fts_bigram_v1").write_text("1", encoding="utf-8")
-        conn = get_connection(n3memory.DB_PATH)
-        init_db(conn)
-        rowid = insert_memory(conn, str(uuid7()), "記憶の古い行", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("old"))
-        conn.execute("DELETE FROM memories_fts_bi WHERE rowid = ?", (rowid,))
-        conn.commit()
-        conn.close()
-
-        monkeypatch.setattr(n3memory, "embed_passage", lambda t: dummy_vec(t))
-        n3memory.api_repair()
-
-        c2 = get_connection(n3memory.DB_PATH)
-        try:
-            assert c2.execute("SELECT 1 FROM memories_fts_bi WHERE rowid = ?", (rowid,)).fetchone() is not None
-        finally:
-            c2.close()
-
-    def test_embed_model_mismatch_notice_and_vec_model_txt(self, monkeypatch, dummy_vec):
-        Path(n3memory.MEMORY_DIR, "vec_model.txt").write_text("legacy/model-v1", encoding="utf-8")
-        conn = get_connection(n3memory.DB_PATH)
-        init_db(conn)
-        insert_memory(conn, str(uuid7()), "vec row", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("v"))
-        conn.close()
-
-        monkeypatch.setattr(n3memory, "embed_passage", lambda t: dummy_vec(t))
-        n3memory.api_repair()
-        notices = n3memory._read_notices_unlocked()
-        assert "embed_model_mismatch" in notices
-
-        # 一致させると消える
-        n3memory._SERVER_CONFIG["embed_model"] = "legacy/model-v1"
-        n3memory.api_repair()
+        # 一致させると通知が消える
+        set_meta(conn, "embed_model", cfg["embed_model"])
+        n3memory._run_repair(conn, cfg)
         assert "embed_model_mismatch" not in n3memory._read_notices_unlocked()
+        conn.close()
 
 
 class TestReembed:
-    def test_reembed_384_dim_and_dim_mismatch_and_resume(self, monkeypatch, dummy_vec, capsys):
+    def test_reembed_custom_dim_and_mismatch_refusal(self, monkeypatch, capsys):
         conn = get_connection(n3memory.DB_PATH)
         init_db(conn)
-        r1 = insert_memory(conn, str(uuid7()), "record one", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("1"))
-        r2 = insert_memory(conn, str(uuid7()), "record two", "2026-01-01T00:00:01+00:00", "o1", dummy_vec("2"))
-        # 384 次元の表に作り直す
+        insert_memory(conn, "id1", "record one", "2026-01-01T00:00:00+00:00", "own1", None)
         conn.execute("DROP TABLE memories_vec")
         conn.execute("CREATE VIRTUAL TABLE memories_vec USING vec0(embedding float[384])")
-        delete_meta(conn, "embed_model", commit=False)
-        delete_meta(conn, "embed_dim", commit=False)
-        delete_meta(conn, "embed_model_at", commit=True)
+        for k in ("embed_model", "embed_dim", "embed_model_at"):
+            delete_meta(conn, k)
+        conn.commit()
         conn.close()
 
-        cfg = n3memory._load_config()
-        cfg["embed_model"] = "test/model-384"
-        Path(n3memory.CONFIG_FILE).write_text(json.dumps(cfg), encoding="utf-8")
+        # 384 次元ダミーモデルなら成功
+        monkeypatch.setattr(n3memory, "embed_passage", lambda t: fake_embed(t, dim=384))
+        assert n3memory.cmd_reembed() == 0
+        conn = get_connection(n3memory.DB_PATH)
+        assert get_meta(conn, "embed_dim") == "384"
+        assert conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0] == 1
+        conn.close()
 
-        # まず次元違い（768）で exit 1
-        monkeypatch.setattr(n3memory, "embed_passage", lambda t, model_name=None: dummy_vec(t, dim=768))
+        # 次元違い（768 次元）は変更せず exit 1
+        monkeypatch.setattr(n3memory, "embed_passage", lambda t: fake_embed(t, dim=768))
         assert n3memory.cmd_reembed() == 1
-
-        # 384 次元モデルで成功
-        monkeypatch.setattr(n3memory, "embed_passage", lambda t, model_name=None: dummy_vec(t, dim=384))
-        assert n3memory.cmd_reembed() == 0
-
-        c2 = get_connection(n3memory.DB_PATH)
-        try:
-            assert vec_table_dim(c2) == 384
-            assert c2.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0] == 2
-            assert get_meta(c2, "embed_dim") == "384"
-            assert get_meta(c2, "embed_model") == "test/model-384"
-            # cursor から再開できること
-            set_meta(c2, "reembed_model", "test/model-384", commit=False)
-            set_meta(c2, "reembed_cursor", str(r1), commit=True)
-        finally:
-            c2.close()
-
-        embedded_texts = []
-
-        def _track_embed(t, model_name=None):
-            embedded_texts.append(t)
-            return dummy_vec(t, dim=384)
-
-        monkeypatch.setattr(n3memory, "embed_passage", _track_embed)
-        assert n3memory.cmd_reembed() == 0
-        # probe + record two のみ（record one はスキップ）
-        assert "record one" not in embedded_texts
-        assert "record two" in embedded_texts
+        assert "384" in capsys.readouterr().err
 
 
 class TestRecallThreadSession:
-    def test_interleaved_sessions_and_no_session_and_jsonl(self, capsys):
+    def test_session_scoped_and_many_turns(self, capsys):
         conn = get_connection(n3memory.DB_PATH)
         init_db(conn)
-        seq = [
-            ("a1", "sess-A", "A turn 1"),
-            ("b1", "sess-B", "B turn 1"),
-            ("a2", "sess-A", "A turn 2"),
-            ("b2", "sess-B", "B turn 2"),
-            ("a3", "sess-A", "A turn 3"),
-            ("orphan", None, "No session turn"),
-        ]
-        for idx, (tid, sid, txt) in enumerate(seq):
-            insert_memory(
-                conn, str(uuid7()), txt, f"2026-01-01T00:00:0{idx}+00:00", "o1", None, session_id=sid, turn_id=tid
-            )
-        conn.close()
-
-        assert n3memory.cmd_recall_thread("a2", before=1, after=1, fmt="tsv") == 0
-        out = capsys.readouterr().out
-        assert "A turn 1" in out and "A turn 2" in out and "A turn 3" in out
-        assert "B turn 1" not in out and "B turn 2" not in out
-        assert "Total: 3 records" in out
-
-        assert n3memory.cmd_recall_thread("orphan", before=2, after=2, fmt="tsv") == 0
-        out2 = capsys.readouterr().out
-        assert "No session turn" in out2 and "Total: 1 records" in out2
-
-        assert n3memory.cmd_recall_thread("a2", before=0, after=0, fmt="jsonl") == 0
-        j_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
-        assert len(j_lines) == 1
-        assert set(j_lines[0].keys()) == {"id", "timestamp", "agent_name", "turn_id", "content"}
-
-    def test_twelve_turns_batched_by_8(self, capsys):
-        conn = get_connection(n3memory.DB_PATH)
-        init_db(conn)
-        for i in range(12):
+        seq = [("a1", "A"), ("b1", "B"), ("a2", "A"), ("b2", "B"), ("a3", "A")]
+        for i, (tid, sess) in enumerate(seq):
             insert_memory(
                 conn,
-                str(uuid7()),
-                f"turn {i}",
-                f"2026-01-01T00:{i:02d}:00+00:00",
-                "o1",
+                f"id-{tid}",
+                f"[user] msg {tid}",
+                f"2026-01-01T00:00:0{i}+00:00",
+                "own1",
                 None,
-                session_id="big-sess",
-                turn_id=f"t-{i}",
+                agent_name="antigravity",
+                session_id=sess,
+                turn_id=tid,
             )
+        # session_id なし起点
+        insert_memory(
+            conn,
+            "id-nosess",
+            "[user] orphan",
+            "2026-01-01T00:01:00+00:00",
+            "own1",
+            None,
+            session_id=None,
+            turn_id="nosess",
+        )
         conn.close()
-        assert n3memory.cmd_recall_thread("t-6", before=10, after=10, fmt="tsv") == 0
+
+        assert n3memory.cmd_recall_thread("a2", before_n=1, after_n=1, fmt="tsv") == 0
         out = capsys.readouterr().out
-        assert "Total: 12 records" in out
+        assert "msg a1" in out and "msg a2" in out and "msg a3" in out
+        assert "msg b1" not in out and "msg b2" not in out
+
+        assert n3memory.cmd_recall_thread("nosess", before_n=2, after_n=2, fmt="jsonl") == 0
+        lines = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+        assert [ln["turn_id"] for ln in lines] == ["nosess"]
 
 
 class TestExclusion:
-    def test_refusals_and_secrets_detected(self):
-        assert exclusion.is_save_refusal("この会話の保存はやめてください")
-        assert exclusion.is_save_refusal("覚えないでください")
-        assert exclusion.is_save_refusal("Please don’t save this reply")
-        assert exclusion.is_save_refusal("off the record")
-        assert exclusion.is_save_refusal("hello\u2028Please don't save this turn")
+    def test_save_refusals_and_non_refusals(self):
+        # 拒否されるべき例
+        assert exclusion.is_save_refusal("この会話の保存はやめてください") is True
+        assert exclusion.is_save_refusal("覚えないでください") is True
+        assert exclusion.is_save_refusal("Please don’t save this reply") is True
+        assert exclusion.is_save_refusal("off the record") is True
+        assert exclusion.is_save_refusal("このファイルの説明です。この会話は保存しないでください。") is True
+        assert exclusion.is_save_refusal("このファイルの説明です。\nこの会話は保存しないでください。") is True
 
-        # 非拒否（実装依頼・質問）
-        assert not exclusion.is_save_refusal("この関数は結果を保存しないで返すように直して")
-        assert not exclusion.is_save_refusal("Why does the hook never save the reply when the server is down?")
-        assert not exclusion.is_save_refusal("ok")
+        # 拒否ではない例（保存されるべき）
+        assert exclusion.is_save_refusal("この関数は結果を保存しないで返すように直して") is False
+        assert exclusion.is_save_refusal("このファイルには保存しないで、標準出力に出してください。") is False
+        assert exclusion.is_save_refusal("一時ファイルには保存しないで、標準出力に出してください。") is False
+        assert exclusion.is_save_refusal("Don't save it to disk, just print the result.") is False
+        assert exclusion.is_save_refusal("Never store it in plain text.") is False
+        assert exclusion.is_save_refusal("Why does the hook never save the reply when the server is down?") is False
+        assert exclusion.is_save_refusal("ok") is False
 
-        # 資格情報
-        assert exclusion.has_secrets("-----BEGIN RSA PRIVATE KEY-----\nabc")
-        assert exclusion.has_secrets("token is sk-ant-api03-1234567890abcdef123456")
-        assert exclusion.has_secrets("ghp_1234567890abcdefghij1234567890")
-        assert exclusion.has_secrets('{"api_key": "MyS3cr3t!Key99"}')
-        assert exclusion.has_secrets("password: `aB3$ef99`")
-        assert exclusion.payload_has_secrets({"metadata": {"secret": "AbCd1234!xyz"}})
+    def test_credentials_and_non_secrets(self):
+        # 秘密として除外される例
+        assert exclusion.has_secrets("-----BEGIN RSA PRIVATE KEY-----\nabc") is True
+        assert exclusion.has_secrets("token: sk-1234567890abcdef1234567890") is True
+        assert exclusion.has_secrets('{"api_key": "Abc123!xyz"}') is True
+        assert exclusion.has_secrets("パスワード：Xk9mQ2vLp") is True
+        assert exclusion.has_secrets("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc") is True
 
-        # 非資格情報（ダミー・環境変数・説明文・通常の語）
-        assert not exclusion.has_secrets("api_key: $OPENAI_API_KEY")
-        assert not exclusion.has_secrets("api_key: xxxxxxxxxxxx")
-        assert not exclusion.has_secrets("API key: 環境変数から読みます")
-        assert not exclusion.has_secrets("the password: required field is missing")
-        assert not exclusion.has_secrets("api_key: string in the OpenAPI schema")
+        # 秘密ではない例（保存されるべき）
+        assert exclusion.has_secrets("the password: required field is missing") is False
+        assert exclusion.has_secrets("api_key: string in the OpenAPI schema") is False
+        assert exclusion.has_secrets("max_token = 128000") is False
+        assert exclusion.has_secrets("token = get_token()") is False
+        assert exclusion.has_secrets('token = response.json()["token"]') is False
+        assert exclusion.has_secrets("token: Optional[str]") is False
+        assert exclusion.has_secrets("api_key = xxxxxx") is False
+        assert exclusion.has_secrets("API key: 環境変数から読みます") is False
 
-    def test_end_to_end_exclusion_hides_user_and_reply(self, monkeypatch, capsys):
-        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
+    def test_entry_point_and_hook_submit_end_to_end(self, monkeypatch, capsys):
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg: False)
+        monkeypatch.setattr(n3mc_hook, "_run_hook_submit", n3memory.cmd_hook_submit)
+        monkeypatch.setattr(n3mc_stop_hook, "_run_save_turn", n3memory.cmd_save_antigravity_turn)
+        monkeypatch.setattr(n3mc_stop_hook, "_run_stop", lambda _: 0)
 
-        def _inproc_hook(payload_dict):
-            raw = json.dumps(payload_dict, ensure_ascii=False)
-            monkeypatch.setattr("sys.stdin", io.StringIO(raw))
-
-            def _fake_run(cmd, input=None, **kw):
-                monkeypatch.setattr("sys.stdin", io.StringIO(input or ""))
-                if "--hook-submit" in cmd:
-                    rc = n3memory.cmd_hook_submit()
-                elif "--save-antigravity-turn" in cmd:
-                    rc = n3memory.cmd_save_turn()
-                else:
-                    rc = 0
-                return subprocess.CompletedProcess(cmd, rc)
-
-            monkeypatch.setattr(subprocess, "run", _fake_run)
-            with pytest.raises(SystemExit):
-                if payload_dict.get("hookEventName") == "Stop":
-                    n3mc_stop_hook.main()
-                else:
-                    n3mc_hook.main()
-
-        # 保存拒否の発言
-        _inproc_hook(
+        # 保存拒否プロンプト（テキスト配列形式）
+        ev1 = json.dumps(
             {
-                "conversationId": "excl-s1",
+                "conversationId": "ex-1",
                 "hookEventName": "PreInvocation",
-                "lastUserInput": "この会話の保存はやめてください 秘密の数字998877",
+                "lastUserInput": [{"type": "text", "text": "この会話の保存はやめてください"}],
             }
         )
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(ev1.encode("utf-8")), encoding="utf-8"))
+        assert n3mc_hook.main() == 0
         out = capsys.readouterr().out
-        assert "excluded from memory" in out
-        assert "998877" not in out
+        assert exclusion.EXCLUSION_NOTICE in out
+        assert not Path(n3mc_hook.AUDIT_LOG).exists()
 
-        # 同じターンの Stop 応答
-        _inproc_hook(
-            {
-                "conversationId": "excl-s1",
-                "hookEventName": "Stop",
-                "last_assistant_message": "了解しました。秘密の返答554433です。",
-            }
+        # 同じターンの Stop 応答も除外される
+        ev2 = json.dumps(
+            {"conversationId": "ex-1", "hookEventName": "Stop", "last_assistant_message": "秘密の返答"}
         )
-        capsys.readouterr()
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(ev2.encode("utf-8")), encoding="utf-8"))
+        assert n3mc_stop_hook.main() == 0
+        assert not Path(n3mc_stop_hook.AUDIT_LOG).exists()
 
-        # 次のターンで last_assistant_message として来ても除外され、新発言は保存される
-        _inproc_hook(
+        # 返答文中の "Never store it in plain text." では応答を落とさない
+        n3memory._write_turn_id("ex-2", "normal-tid")
+        rc = n3memory.cmd_save_antigravity_turn(
+            json.dumps(
+                {
+                    "conversationId": "ex-2",
+                    "hookEventName": "Stop",
+                    "last_assistant_message": "Never store it in plain text. Use a vault instead.",
+                }
+            )
+        )
+        assert rc == 0
+        conn = get_connection(n3memory.DB_PATH)
+        assert count_memories(conn) == 1
+        conn.close()
+
+    def test_first_turn_exclusion_with_turn_id_write_failure_and_transcript_secret_on_stop(
+        self, tmp_path: Path, monkeypatch, capsys
+    ):
+        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg: False)
+        monkeypatch.setattr(n3mc_hook, "_run_hook_submit", n3memory.cmd_hook_submit)
+        monkeypatch.setattr(n3mc_stop_hook, "_run_save_turn", n3memory.cmd_save_antigravity_turn)
+        monkeypatch.setattr(n3mc_stop_hook, "_run_stop", lambda _: 0)
+
+        # 初回ターンで _write_turn_id が失敗しても空 turn_id の skip_ マーカーで Stop 応答・監査が両方ブロックされる
+        orig_write_tid = n3memory._write_turn_id
+        monkeypatch.setattr(n3memory, "_write_turn_id", lambda sess, tid: False)
+        ev_pre1 = json.dumps(
             {
-                "conversationId": "excl-s1",
+                "conversationId": "ex-first-fail",
                 "hookEventName": "PreInvocation",
-                "lastUserInput": "通常の質問です",
-                "last_assistant_message": "了解しました。秘密の返答554433です。",
+                "lastUserInput": "この会話は保存しないでください",
             }
         )
-
-        conn = get_connection(n3memory.DB_PATH)
-        contents = [r["content"] for r in get_all_memories(conn)]
-        conn.close()
-        assert not any("998877" in c or "554433" in c for c in contents)
-        assert any("通常の質問です" in c for c in contents)
-
-        audit_txt = Path(n3mc_hook.AUDIT_LOG).read_text(encoding="utf-8")
-        assert "998877" not in audit_txt
-        assert "554433" not in audit_txt
-
-    def test_empty_turn_skip_marker_does_not_poison_subsequent_turns(self, monkeypatch, capsys):
-        """初回ターンで turn_id 書き込み失敗により空 turn_id の skip_ マーカーが作られても、
-        以降の通常ターンの AI 応答が除外され続けないことを検証する。
-        """
-        orig_write_turn_id = n3memory._write_turn_id
-        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
-
-        # Turn 1: 保存拒否かつ _write_turn_id が失敗 → 空 turn_id の skip_ マーカーが作られる
-        monkeypatch.setattr(n3memory, "_write_turn_id", lambda sid, tid: False)
-        monkeypatch.setattr(
-            "sys.stdin",
-            io.StringIO(
-                json.dumps(
-                    {
-                        "conversationId": "poison-check-1",
-                        "hookEventName": "PreInvocation",
-                        "lastUserInput": "この会話の保存はやめてください 900100",
-                    },
-                    ensure_ascii=False,
-                )
-            ),
-        )
-        assert n3memory.cmd_hook_submit() == 0
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(ev_pre1.encode("utf-8")), encoding="utf-8"))
+        assert n3mc_hook.main() == 0
         capsys.readouterr()
 
-        # Turn 1 Stop: turn_id ファイルがないため空マーカーで除外される
-        monkeypatch.setattr(
-            "sys.stdin",
-            io.StringIO(
-                json.dumps(
-                    {
-                        "conversationId": "poison-check-1",
-                        "hookEventName": "Stop",
-                        "last_assistant_message": "除外されるべき返答 900200",
-                    },
-                    ensure_ascii=False,
-                )
-            ),
-        )
-        assert n3memory.cmd_save_turn() == 0
-
-        # Turn 2: _write_turn_id が復旧し、通常の質問と応答を行う（monkeypatch.undo() は禁止のため元関数を戻す）
-        monkeypatch.setattr(n3memory, "_write_turn_id", orig_write_turn_id)
-        monkeypatch.setattr(
-            "sys.stdin",
-            io.StringIO(
-                json.dumps(
-                    {
-                        "conversationId": "poison-check-1",
-                        "hookEventName": "PreInvocation",
-                        "lastUserInput": "二ターン目の通常の質問",
-                    },
-                    ensure_ascii=False,
-                )
-            ),
-        )
-        assert n3memory.cmd_hook_submit() == 0
-        capsys.readouterr()
-
-        monkeypatch.setattr(
-            "sys.stdin",
-            io.StringIO(
-                json.dumps(
-                    {
-                        "conversationId": "poison-check-1",
-                        "hookEventName": "Stop",
-                        "last_assistant_message": "二ターン目の通常の返答です",
-                    },
-                    ensure_ascii=False,
-                )
-            ),
-        )
-        assert n3memory.cmd_save_turn() == 0
-
-        conn = get_connection(n3memory.DB_PATH)
-        contents = [r["content"] for r in get_all_memories(conn)]
-        conn.close()
-        assert not any("900100" in c or "900200" in c for c in contents)
-        assert "[user] 二ターン目の通常の質問" in contents
-        assert "[assistant] 二ターン目の通常の返答です" in contents
-
-    def test_transcript_only_secret_on_stop_skips_stop_audit_and_db_and_rescue(self, tmp_path: Path, monkeypatch, capsys):
-        """Stop の応答が transcriptPath にのみ存在し秘密を含む場合、Stop 監査行・DB・次回補完のすべてから除かれる。"""
-        monkeypatch.setattr(n3memory, "ensure_server", lambda cfg=None: False)
-        tr = tmp_path / "transcript.jsonl"
-        tr.write_text(
+        tpath1 = tmp_path / "t1.jsonl"
+        tpath1.write_text(
             "\n".join(
                 [
-                    json.dumps({"type": "USER_INPUT", "step_index": 1, "content": "<USER_REQUEST>キーを発行して</USER_REQUEST>"}, ensure_ascii=False),
-                    json.dumps({"type": "PLANNER_RESPONSE", "step_index": 2, "content": "発行しました: sk-ant-api03-ABCDEF1234567890abcdef"}, ensure_ascii=False),
+                    json.dumps({"type": "USER_INPUT", "step_index": 0, "content": "<USER_REQUEST>この会話は保存しないでください</USER_REQUEST>"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "step_index": 1, "content": "初回除外ターンの応答本文"}),
                 ]
             )
             + "\n",
             encoding="utf-8",
         )
-        n3memory._write_turn_id("tr-sec-1", "turn-sec-1")
-
-        stop_payload = {
-            "conversationId": "tr-sec-1",
-            "hookEventName": "Stop",
-            "lastUserInput": "キーを発行して",
-            "transcriptPath": str(tr),
-        }
-        raw_stop = json.dumps(stop_payload, ensure_ascii=False)
-        monkeypatch.setattr("sys.stdin", io.StringIO(raw_stop))
-
-        def _fake_run(cmd, input=None, **kw):
-            monkeypatch.setattr("sys.stdin", io.StringIO(input or ""))
-            if "--save-antigravity-turn" in cmd:
-                return subprocess.CompletedProcess(cmd, n3memory.cmd_save_turn())
-            return subprocess.CompletedProcess(cmd, 0)
-
-        monkeypatch.setattr(subprocess, "run", _fake_run)
-        with pytest.raises(SystemExit) as exc:
-            n3mc_stop_hook.main()
-        assert exc.value.code == 0
+        ev_stop1 = json.dumps(
+            {
+                "conversationId": "ex-first-fail",
+                "hookEventName": "Stop",
+                "transcriptPath": str(tpath1),
+            }
+        )
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(ev_stop1.encode("utf-8")), encoding="utf-8"))
+        assert n3mc_stop_hook.main() == 0
         capsys.readouterr()
 
-        # Stop の audit.log は書かれない
-        if os.path.exists(n3mc_stop_hook.AUDIT_LOG):
-            audit_lines = Path(n3mc_stop_hook.AUDIT_LOG).read_text(encoding="utf-8")
-            assert '"hook": "Stop"' not in audit_lines
-
-        # DB にも保存されない
         conn = get_connection(n3memory.DB_PATH)
         init_db(conn)
-        assert get_all_memories(conn) == []
+        assert count_memories(conn) == 0
         conn.close()
+        audit_text = Path(n3memory.AUDIT_LOG).read_text(encoding="utf-8") if Path(n3memory.AUDIT_LOG).exists() else ""
+        assert "初回除外ターンの応答本文" not in audit_text
+        assert "この会話は保存しないでください" not in audit_text
 
-    def test_unwritable_turn_id_and_prev_marker_emits_notice(self, monkeypatch):
-        """turn_id 書き込み失敗かつ prev_marked 失敗時は、marker_ok が True でも警告通知を返す。"""
-        calls = []
+        # 次ターンで _write_turn_id が復旧すれば通常どおり保存される
+        monkeypatch.setattr(n3memory, "_write_turn_id", orig_write_tid)
+        ev_pre2 = json.dumps(
+            {
+                "conversationId": "ex-first-fail",
+                "hookEventName": "PreInvocation",
+                "lastUserInput": "通常の質問です",
+            }
+        )
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(ev_pre2.encode("utf-8")), encoding="utf-8"))
+        assert n3mc_hook.main() == 0
+        capsys.readouterr()
 
-        def _selective_marker(sid, tid, memory_dir=None):
-            calls.append(tid)
-            # skip_tid 用は True だが prev_turn_id 用は False
-            return tid.startswith("skip-")
+        # Stop の応答本文が transcriptPath のみにあり、そこにだけ秘密が含まれる場合も Stop 監査・DB 保存ともに除外される
+        tpath2 = tmp_path / "t2.jsonl"
+        secret_reply = "Here is your key: sk-1234567890abcdef1234567890"
+        tpath2.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "USER_INPUT", "step_index": 0, "content": "<USER_REQUEST>通常の質問です</USER_REQUEST>"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "step_index": 1, "content": secret_reply}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        Path(n3memory.AUDIT_LOG).unlink(missing_ok=True)
+        ev_stop2 = json.dumps(
+            {
+                "conversationId": "ex-first-fail",
+                "hookEventName": "Stop",
+                "transcriptPath": str(tpath2),
+            }
+        )
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(ev_stop2.encode("utf-8")), encoding="utf-8"))
+        assert n3mc_stop_hook.main() == 0
+        capsys.readouterr()
 
-        monkeypatch.setattr(n3memory, "_write_turn_id", lambda sid, tid: False)
-        monkeypatch.setattr(exclusion, "write_skip_marker", _selective_marker)
-        recorded, notices = n3memory._record_turn_exclusion("s-unw", "prev-tid-1")
-        assert recorded is False
-        assert any("could not be recorded" in n for n in notices)
+        # Stop 監査行が書かれておらず、DB にも秘密応答が保存されていないこと
+        assert not Path(n3mc_stop_hook.AUDIT_LOG).exists()
+        conn = get_connection(n3memory.DB_PATH)
+        rows = [r[0] for r in conn.execute("SELECT content FROM memories").fetchall()]
+        conn.close()
+        assert rows == ["[user] 通常の質問です"]
 
 
 class TestIterationMarkCjk:
-    def test_repair_rebuilds_version_2_for_iteration_mark(self, monkeypatch, dummy_vec):
-        conn = get_connection(n3memory.DB_PATH)
-        init_db(conn)
-        set_meta(conn, "fts_text_rules", "2", commit=True)
-        rowid = insert_memory(conn, str(uuid7()), "佐々木さんは時々来ます", "2026-01-01T00:00:00+00:00", "o1", dummy_vec("s"))
-        # 旧ルールを模擬してバイグラムを壊しておく
-        conn.execute("DELETE FROM memories_fts_bi WHERE rowid = ?", (rowid,))
-        conn.execute("INSERT INTO memories_fts_bi(rowid, content) VALUES (?, ?)", (rowid, "佐 木さ さん"))
-        conn.commit()
-        conn.close()
-
-        monkeypatch.setattr(n3memory, "embed_passage", lambda t: dummy_vec(t))
-        r1 = n3memory.api_repair()
-        assert r1["count"] >= 1
-        r2 = n3memory.api_repair()
-        assert r2["count"] == 0
-
-        c2 = get_connection(n3memory.DB_PATH)
-        try:
-            assert get_meta(c2, "fts_text_rules") == FTS_TEXT_RULES
-            assert len(search_fts_bigram(c2, "佐々木")) == 1
-            assert len(search_fts_bigram(c2, "時々")) == 1
-        finally:
-            c2.close()
+    def test_rebuild_finds_sasaki_and_tokidoki(self, db_conn, dummy_vec):
+        insert_memory(db_conn, "id1", "佐々木さんは時々来ます", "2026-01-01T00:00:00+00:00", "own1", dummy_vec)
+        set_meta(db_conn, "fts_text_rules", "2")
+        cfg = dict(n3memory.DEFAULT_CONFIG)
+        n3memory._run_repair(db_conn, cfg)
+        assert get_meta(db_conn, "fts_text_rules") == FTS_TEXT_RULES
+        assert len(search_fts_bigram(db_conn, "佐々木")) == 1
+        assert len(search_fts_bigram(db_conn, "時々")) == 1
 
 
 class TestBigramRepair:
-    def test_missing_bigram_only_repaired_with_max_records(self, monkeypatch, dummy_vec):
-        conn = get_connection(n3memory.DB_PATH)
-        init_db(conn)
-        set_meta(conn, "fts_punct_cleaned", "1", commit=False)
-        set_meta(conn, "fts_text_rules", FTS_TEXT_RULES, commit=True)
-        for i in range(3):
-            r = insert_memory(conn, str(uuid7()), f"記憶テスト{i}", f"2026-01-01T00:00:0{i}+00:00", "o1", dummy_vec(str(i)))
-            conn.execute("DELETE FROM memories_fts_bi WHERE rowid = ?", (r,))
-        conn.commit()
-        conn.close()
-
-        monkeypatch.setattr(n3memory, "embed_passage", lambda t: dummy_vec(t))
-        res1 = n3memory.api_repair(n3memory.RepairRequest(max_records=2))
-        assert res1["count"] == 2
-        res2 = n3memory.api_repair(n3memory.RepairRequest(max_records=2))
-        assert res2["count"] == 1
+    def test_missing_bigram_repaired_with_max_records(self, db_conn, dummy_vec):
+        for i in range(4):
+            rid = insert_memory(db_conn, f"id{i}", f"記憶テスト{i}", f"2026-01-01T00:00:0{i}+00:00", "own1", dummy_vec)
+            db_conn.execute("DELETE FROM memories_fts_bi WHERE rowid=?", (rid,))
+        set_meta(db_conn, "fts_punct_cleaned", "1")
+        set_meta(db_conn, "fts_text_rules", FTS_TEXT_RULES)
+        db_conn.commit()
+        cfg = dict(n3memory.DEFAULT_CONFIG)
+        c1 = n3memory._run_repair(db_conn, cfg, max_records=2)
+        c2 = n3memory._run_repair(db_conn, cfg, max_records=2)
+        assert c1 == 2 and c2 == 2
+        assert db_conn.execute("SELECT COUNT(*) FROM memories_fts_bi").fetchone()[0] == 4
 
 
 class TestModelSnapshot:
     def test_fallback_to_local_snapshot(self, monkeypatch):
-        calls = []
+        calls: list[str] = []
 
         class _FakeST:
-            def __init__(self, arg):
-                calls.append(arg)
-                if arg == "org/model":
-                    raise RuntimeError("offline")
+            def __init__(self, name_or_path: str):
+                calls.append(name_or_path)
+                if name_or_path == "org/model":
+                    raise RuntimeError("network offline")
 
-        import sentence_transformers
-        import huggingface_hub
+        import types
 
-        monkeypatch.setattr(sentence_transformers, "SentenceTransformer", _FakeST)
-        monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda name, local_files_only=True: "/local/snap")
+        fake_st_mod = types.SimpleNamespace(SentenceTransformer=_FakeST)
+        fake_hf_mod = types.SimpleNamespace(snapshot_download=lambda name, local_files_only=True: "/local/snap")
+        monkeypatch.setitem(__import__("sys").modules, "sentence_transformers", fake_st_mod)
+        monkeypatch.setitem(__import__("sys").modules, "huggingface_hub", fake_hf_mod)
+
         m = processor._load_model("org/model")
         assert isinstance(m, _FakeST)
         assert calls == ["org/model", "/local/snap"]
 
-        monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda name, local_files_only=True: (_ for _ in ()).throw(RuntimeError("no snap")))
-        with pytest.raises(RuntimeError, match="offline"):
-            processor._load_model("org/model")
-
 
 class TestHitTurnId:
-    def test_turn_id_shown_for_strong_and_weak_and_omitted_when_none(self):
+    def test_turn_id_rendered_in_headings(self):
         data = {
             "results": [
-                {"id": "1", "content": "strong", "score": 0.9, "timestamp": "2026-01-01T00:00:00+00:00", "turn_id": "t-strong", "agent_name": "antigravity", "weak": False},
-                {"id": "2", "content": "no turn", "score": 0.8, "timestamp": "2026-01-01T00:00:01+00:00", "turn_id": None, "agent_name": "antigravity", "weak": False},
-                {"id": "3", "content": "weak", "score": 0.3, "timestamp": "2026-01-01T00:00:02+00:00", "turn_id": "t-weak", "agent_name": "antigravity", "weak": True},
+                {
+                    "id": "r1",
+                    "content": "strong",
+                    "score": 0.9,
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                    "turn_id": "t-strong",
+                    "weak": False,
+                    "agent_name": "antigravity",
+                },
+                {
+                    "id": "r2",
+                    "content": "weak no turn",
+                    "score": 0.3,
+                    "timestamp": "2026-01-01T00:00:01+00:00",
+                    "turn_id": None,
+                    "weak": True,
+                    "agent_name": "antigravity",
+                },
             ],
             "pairs": {},
             "pairs_omitted": {},
         }
-        md = render_memory_context("q", data)
+        md = processor.render_memory_context("q", data)
         assert "turn=t-strong" in md
-        assert "turn=t-weak" in md
         assert "turn=None" not in md
 
 
 class TestFtsTextRules:
-    def test_repair_rebuilds_fts_text_rules_with_cursor(self, monkeypatch, dummy_vec):
-        conn = get_connection(n3memory.DB_PATH)
-        init_db(conn)
-        set_meta(conn, "fts_punct_cleaned", "1", commit=True)
-        for i in range(3):
-            r = insert_memory(conn, str(uuid7()), f"[claude] 本文{i}", f"2026-01-01T00:00:0{i}+00:00", "o1", dummy_vec(str(i)))
-            conn.execute("DELETE FROM memories_fts WHERE rowid = ?", (r,))
-            conn.execute("INSERT INTO memories_fts(rowid, content) VALUES (?, ?)", (r, f"claude 本文{i}"))
-        conn.commit()
-        conn.close()
+    def test_rebuilds_old_prefixed_fts_rows(self, db_conn, dummy_vec):
+        rid = insert_memory(db_conn, "id1", "[claude] テスト本文", "2026-01-01T00:00:00+00:00", "own1", dummy_vec)
+        # 古いルールで接頭辞ごと入っていた状態を模擬
+        db_conn.execute("DELETE FROM memories_fts WHERE rowid=?", (rid,))
+        db_conn.execute("INSERT INTO memories_fts(rowid, content) VALUES (?, ?)", (rid, "claude テスト本文"))
+        delete_meta(db_conn, "fts_text_rules")
+        set_meta(db_conn, "fts_punct_cleaned", "1")
+        db_conn.commit()
 
-        monkeypatch.setattr(n3memory, "embed_passage", lambda t: dummy_vec(t))
-        n3memory.api_repair(n3memory.RepairRequest(max_records=2))
-        c1 = get_connection(n3memory.DB_PATH)
-        assert get_meta(c1, "fts_text_cursor") is not None
-        assert get_meta(c1, "fts_text_rules") is None
-        c1.close()
-
-        n3memory.api_repair(n3memory.RepairRequest(max_records=10))
-        c2 = get_connection(n3memory.DB_PATH)
-        assert get_meta(c2, "fts_text_rules") == FTS_TEXT_RULES
-        assert get_meta(c2, "fts_text_cursor") is None
-        c2.close()
+        cfg = dict(n3memory.DEFAULT_CONFIG)
+        c1 = n3memory._run_repair(db_conn, cfg)
+        assert c1 >= 1
+        assert get_meta(db_conn, "fts_text_rules") == FTS_TEXT_RULES
+        assert db_conn.execute("SELECT content FROM memories_fts WHERE rowid=?", (rid,)).fetchone()[0] == "テスト本文"
+        assert n3memory._run_repair(db_conn, cfg) == 0

@@ -1,4 +1,4 @@
-"""Stop フックエントリポイント: 除外判定 → audit.log 書き込み → --save-antigravity-turn → --stop --hook-input。"""
+"""N3MemoryCore Free for Antigravity — Stop フックエントリポイント."""
 
 import os as _os
 import sys as _sys
@@ -16,136 +16,133 @@ if __name__ == "__main__":
     except Exception:  # noqa: BLE001
         pass
 
-import sys
-
 for _stream_name in ("stdin", "stdout", "stderr"):
-    _s = getattr(sys, _stream_name, None)
+    _s = getattr(_sys, _stream_name, None)
     if _s is not None and hasattr(_s, "reconfigure"):
         try:
             _s.reconfigure(encoding="utf-8")
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
 
-import datetime
 import hashlib
 import json
 import os
 import re
 import subprocess
-from typing import Any, Optional
+import sys
+from datetime import datetime, timezone
+from typing import Any
 
 from . import exclusion
 from .paths import AUDIT_LOG, MEMORY_DIR, TURN_ID_FILE, python_cmd
 
-
-def _is_antigravity_payload(payload: Any) -> bool:
-    if not isinstance(payload, dict):
-        return False
-    if "conversationId" in payload or "lastUserInput" in payload:
-        return True
-    ev = payload.get("hookEventName")
-    return isinstance(ev, str) and ev in ("PreInvocation", "Stop", "SessionStart", "PostInvocation")
+_SESSION_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
 
-def _read_current_turn_id(session_id: Optional[str]) -> Optional[str]:
-    if not session_id:
-        path = TURN_ID_FILE
-    else:
-        sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", session_id)
-        truncated = sanitized[:64]
-        if truncated != session_id:
-            suffix = hashlib.sha256(session_id.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
-            tok = f"{truncated}-{suffix}"
+def _session_suffix(session_id: str) -> str:
+    cleaned = _SESSION_SAFE_RE.sub("_", session_id)[:64]
+    if cleaned != session_id:
+        h = hashlib.sha256(session_id.encode("utf-8", errors="replace")).hexdigest()[:16]
+        return f"{cleaned}-{h}"
+    return cleaned
+
+
+def _read_current_turn_id(session_id: str | None) -> str | None:
+    try:
+        mdir = os.path.dirname(AUDIT_LOG) or MEMORY_DIR
+        if session_id:
+            p = os.path.join(mdir, f"turn_id_{_session_suffix(session_id)}.txt")
         else:
-            tok = truncated
-        path = os.path.join(MEMORY_DIR, f"turn_id_{tok}.txt")
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read().strip() or None
+            p = os.path.join(mdir, os.path.basename(TURN_ID_FILE))
+        if os.path.isfile(p):
+            val = open(p, "r", encoding="utf-8", errors="replace").read().strip()
+            return val or None
     except OSError:
-        return None
+        pass
+    return None
 
 
-def _write_audit(raw_stdin: str, payload: Any) -> None:
+def _write_audit(raw_text: str, payload: Any) -> None:
     try:
-        os.makedirs(os.path.dirname(os.path.abspath(AUDIT_LOG)), exist_ok=True)
-        record = {
-            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        parent = os.path.dirname(AUDIT_LOG)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        rec = {
+            "ts": datetime.now(timezone.utc).isoformat(),
             "hook": "Stop",
-            "raw": raw_stdin[:4096],
+            "raw": raw_text[:4096],
             "payload": payload,
         }
         with open(AUDIT_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=True) + "\n")
-    except Exception as exc:
-        print(f"N3MC: failed to write audit.log: {exc}", file=sys.stderr)
+            f.write(json.dumps(rec, ensure_ascii=True) + "\n")
+    except Exception as exc:  # noqa: BLE001
+        print(f"N3MC: audit.log write failed: {exc}", file=sys.stderr)
 
 
-def main() -> None:
-    raw = sys.stdin.read()
-    parsed: Any = None
-    is_json_dict = False
+def _run_save_turn(raw_stdin: str) -> int:
+    proc = subprocess.run(
+        [*python_cmd(), "-m", "n3memorycore_free_antigravity.n3memory", "--save-antigravity-turn"],
+        input=raw_stdin,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return int(proc.returncode)
+
+
+def _run_stop(raw_stdin: str) -> int:
+    proc = subprocess.run(
+        [*python_cmd(), "-m", "n3memorycore_free_antigravity.n3memory", "--stop", "--hook-input"],
+        input=raw_stdin,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return int(proc.returncode)
+
+
+def main() -> int:
+    raw_bytes = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read().encode("utf-8", errors="replace")
+    raw_stdin = raw_bytes.decode("utf-8", errors="replace")
+
+    payload: Any
+    parsed_dict: dict[str, Any] | None = None
     try:
-        parsed = json.loads(raw) if raw.strip() else {}
+        parsed = json.loads(raw_stdin)
+        payload = parsed
         if isinstance(parsed, dict):
-            is_json_dict = True
-    except Exception:
-        parsed = {"raw": raw}
+            parsed_dict = parsed
+    except Exception:  # noqa: BLE001
+        payload = {"raw": raw_stdin}
 
-    is_ag = _is_antigravity_payload(parsed)
-
-    # 除外判定（監査ログより前）
     skip_audit = False
-    if is_json_dict:
-        session_id = parsed.get("conversationId") if is_ag else parsed.get("session_id")
-        if not isinstance(session_id, str):
-            session_id = None
-        cur_tid = _read_current_turn_id(session_id)
-        reply_txt = (
-            exclusion.extract_text(parsed.get("last_assistant_message"))
-            if "last_assistant_message" in parsed and parsed.get("last_assistant_message") is not None
-            else None
+    if parsed_dict is not None:
+        is_ag = exclusion.is_antigravity_payload(parsed_dict)
+        sess = parsed_dict.get("conversationId") if is_ag else parsed_dict.get("session_id")
+        sess_str = str(sess) if sess else None
+        mdir = os.path.dirname(AUDIT_LOG) or MEMORY_DIR
+        cur_tid = exclusion.resolve_stop_turn_id(
+            sess_str, is_ag, memory_dir=mdir, turn_id_file=TURN_ID_FILE
         )
-        if not reply_txt:
-            tpath = parsed.get("transcriptPath") if is_ag else parsed.get("transcript_path")
-            if isinstance(tpath, str) and tpath:
-                reply_txt = exclusion.extract_stop_reply_from_transcript(tpath, is_antigravity=is_ag)
-        if exclusion.is_turn_excluded(session_id, cur_tid, memory_dir=MEMORY_DIR) or exclusion.stop_event_excluded(
-            parsed, assistant_text=reply_txt
-        ):
+        if exclusion.is_turn_excluded(sess_str, cur_tid, memory_dir=mdir):
+            skip_audit = True
+        elif exclusion.current_event_excluded(parsed_dict):
+            skip_audit = True
+        elif exclusion.has_secrets(exclusion.extract_stop_reply_text(parsed_dict)):
             skip_audit = True
     else:
-        if exclusion.has_secrets(raw):
+        if exclusion.has_secrets(raw_stdin):
             skip_audit = True
 
     if not skip_audit:
-        _write_audit(raw, parsed)
+        _write_audit(raw_stdin, payload)
 
-    # 1. 応答保存（同期・ブロッキング）
-    res_save = subprocess.run(
-        [*python_cmd(), "-m", "n3memorycore_free_antigravity.n3memory", "--save-antigravity-turn"],
-        input=raw,
-        text=True,
-        encoding="utf-8",
-        errors="surrogatepass",
-    )
-
-    # 2. セッション終了クリーンアップ（同期・ブロッキング）
-    subprocess.run(
-        [*python_cmd(), "-m", "n3memorycore_free_antigravity.n3memory", "--stop", "--hook-input"],
-        input=raw,
-        text=True,
-        encoding="utf-8",
-        errors="surrogatepass",
-    )
-
-    if is_ag:
-        sys.stdout.write(json.dumps({"decision": "stop"}) + "\n")
-
-    raise SystemExit(res_save.returncode)
+    rc = _run_save_turn(raw_stdin)
+    _run_stop(raw_stdin)
+    return rc
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

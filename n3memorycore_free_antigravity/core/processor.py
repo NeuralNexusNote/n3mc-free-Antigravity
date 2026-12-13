@@ -1,24 +1,26 @@
-"""埋め込み生成・ランキング計算・テキスト浄化・チャンク分割・描画。"""
+"""N3MemoryCore Free for Antigravity の埋め込み・検索・順位付け・整形層."""
 
 from __future__ import annotations
 
-import datetime
 import math
 import re
 import sys
-import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from datetime import datetime, timezone
+from typing import Any
 
 from .database import (
-    _EN_STOPWORDS,
+    _EN_FTS_STOPWORDS,
+    bigram_query_terms,
+    bigram_text,
+    build_bigram_query,
     check_exact_duplicate,
     count_memories,
     delete_memory,
     deserialize_vector,
-    extract_bigram_tokens,
     find_unindexed_memories,
     fts_index_text,
+    fts_query_terms,
     get_all_memories,
     get_connection,
     get_memories_by_turn_id,
@@ -33,286 +35,226 @@ from .database import (
 )
 
 DEFAULT_EMBED_MODEL = "intfloat/multilingual-e5-base"
-MODEL_RETRY_SECONDS = 60.0
+MODEL_RETRY_SECONDS = 60
 NO_RESULTS = "_No relevant memories found._"
 
-_model_lock = threading.Lock()
-_configured_model_name: str = DEFAULT_EMBED_MODEL
-_loaded_model: Any = None
-_loaded_model_name: Optional[str] = None
-_last_load_failure_ts: Optional[float] = None
-_last_load_error: Optional[Exception] = None
+_EMBED_MODEL_NAME: str = DEFAULT_EMBED_MODEL
+_MODEL_INSTANCE: Any = None
+_MODEL_LOADED_NAME: str | None = None
+_MODEL_LAST_FAILED_AT: float | None = None
+_MODEL_LAST_FAILED_ERR: Exception | None = None
 
-# サロゲート処理用
-_SURROGATE_PAIR_RE = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
+_OPEN_FENCE_RE = re.compile(r"^ {0,3}(`{3,})([^`]*)$")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])")
+_SURROGATE_PAIR_RE = re.compile(r"([\ud800-\udbff])([\udc00-\udfff])")
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
-# フェンス検出用（§5.4）
-_OPEN_FENCE_RE = re.compile(r"^ {0,3}(`{3,})[^`]*$")
-_CLOSE_FENCE_RE = re.compile(r"^[ \t]*(`{3,})[ \t]*$")
 
-# 文分割（§5.1）
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？])|(?<=[.!?])\s+")
+def _combine_surrogate_pair(match: re.Match[str]) -> str:
+    hi = ord(match.group(1)) - 0xD800
+    lo = ord(match.group(2)) - 0xDC00
+    return chr(0x10000 + (hi << 10) + lo)
 
 
 def set_embed_model(name: str) -> None:
-    """config.json の embed_model を設定する。"""
-    global _configured_model_name, _loaded_model, _loaded_model_name, _last_load_failure_ts, _last_load_error
-    with _model_lock:
-        if name and name != _configured_model_name:
-            _configured_model_name = name
-            if _loaded_model_name != name:
-                _loaded_model = None
-                _loaded_model_name = None
-            _last_load_failure_ts = None
-            _last_load_error = None
+    """使用する埋め込みモデル名を設定する."""
+    global _EMBED_MODEL_NAME, _MODEL_INSTANCE, _MODEL_LOADED_NAME, _MODEL_LAST_FAILED_AT, _MODEL_LAST_FAILED_ERR
+    if name and name != _EMBED_MODEL_NAME:
+        _EMBED_MODEL_NAME = name
+        _MODEL_INSTANCE = None
+        _MODEL_LOADED_NAME = None
+        _MODEL_LAST_FAILED_AT = None
+        _MODEL_LAST_FAILED_ERR = None
 
 
 def _load_model(name: str) -> Any:
-    """SentenceTransformer をロードする。失敗時はオフラインのローカルスナップショットを試す。"""
-    from sentence_transformers import SentenceTransformer
+    """SentenceTransformer をロードする. 失敗時は完全なローカルスナップショットへフォールバック."""
+    from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
 
     try:
         return SentenceTransformer(name)
-    except Exception as orig_exc:
+    except Exception as orig_exc:  # noqa: BLE001
         try:
-            from huggingface_hub import snapshot_download
+            from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
 
-            snap_path = snapshot_download(name, local_files_only=True)
-            if snap_path:
-                return SentenceTransformer(snap_path)
-        except Exception:
+            local_path = snapshot_download(name, local_files_only=True)
+            if local_path:
+                return SentenceTransformer(local_path)
+        except Exception:  # noqa: BLE001
             pass
         raise orig_exc
 
 
-def get_model(name: Optional[str] = None) -> Any:
-    """埋め込みモデルを取得する。失敗後は MODEL_RETRY_SECONDS 秒間再試行しない。"""
-    global _loaded_model, _loaded_model_name, _last_load_failure_ts, _last_load_error
-    target = name or _configured_model_name
-    with _model_lock:
-        if _loaded_model is not None and _loaded_model_name == target:
-            return _loaded_model
-        now = time.monotonic()
-        if (
-            _last_load_failure_ts is not None
-            and _last_load_error is not None
-            and (now - _last_load_failure_ts) < MODEL_RETRY_SECONDS
-        ):
-            raise _last_load_error
-        try:
-            model = _load_model(target)
-        except Exception as exc:
-            _last_load_failure_ts = time.monotonic()
-            _last_load_error = exc
-            print(f"N3MC: failed to load embedding model '{target}': {exc}", file=sys.stderr)
-            raise
-        _loaded_model = model
-        _loaded_model_name = target
-        _last_load_failure_ts = None
-        _last_load_error = None
+def get_model(name: str | None = None) -> Any:
+    """埋め込みモデルをキャッシュ付きで取得する（失敗後 60 秒は再試行しない）."""
+    global _MODEL_INSTANCE, _MODEL_LOADED_NAME, _MODEL_LAST_FAILED_AT, _MODEL_LAST_FAILED_ERR
+    target = name or _EMBED_MODEL_NAME
+    if _MODEL_INSTANCE is not None and _MODEL_LOADED_NAME == target:
+        return _MODEL_INSTANCE
+
+    now = time.monotonic()
+    if (
+        _MODEL_LAST_FAILED_AT is not None
+        and _MODEL_LOADED_NAME == target
+        and (now - _MODEL_LAST_FAILED_AT) < MODEL_RETRY_SECONDS
+    ):
+        raise RuntimeError(f"Embedding model unavailable (cooldown): {_MODEL_LAST_FAILED_ERR}")
+
+    try:
+        model = _load_model(target)
+        _MODEL_INSTANCE = model
+        _MODEL_LOADED_NAME = target
+        _MODEL_LAST_FAILED_AT = None
+        _MODEL_LAST_FAILED_ERR = None
         return model
+    except Exception as exc:  # noqa: BLE001
+        _MODEL_INSTANCE = None
+        _MODEL_LOADED_NAME = target
+        _MODEL_LAST_FAILED_AT = now
+        _MODEL_LAST_FAILED_ERR = exc
+        print(f"N3MC: failed to load embedding model '{target}': {exc}", file=sys.stderr)
+        raise
 
 
-def embed_passage(text: str, model_name: Optional[str] = None) -> List[float]:
-    """保存用テキストに 'passage: ' を付けて L2 正規化済みベクトルを生成する。"""
-    model = get_model(model_name)
+def embed_passage(text: str) -> list[float]:
+    """保存用テキストを 'passage: ' 接頭辞付き・L2 正規化で埋め込む."""
+    model = get_model()
     vec = model.encode("passage: " + (text or ""), normalize_embeddings=True)
     return [float(x) for x in vec]
 
 
-def embed_query(text: str, model_name: Optional[str] = None) -> List[float]:
-    """検索クエリに 'query: ' を付けて L2 正規化済みベクトルを生成する。"""
-    model = get_model(model_name)
+def embed_query(text: str) -> list[float]:
+    """検索クエリを 'query: ' 接頭辞付き・L2 正規化で埋め込む."""
+    model = get_model()
     vec = model.encode("query: " + (text or ""), normalize_embeddings=True)
     return [float(x) for x in vec]
 
 
-# --- サロゲート除去・テキスト浄化・チャンク分割 ---
-
-
-def _sanitize_str(s: str) -> str:
-    if not s or not _LONE_SURROGATE_RE.search(s):
-        return s
-
-    # そろったサロゲート対を通常の Unicode 文字に復元してから孤立サロゲートを除く
-    def _combine(m: re.Match[str]) -> str:
-        hi = ord(m.group(0)[0])
-        lo = ord(m.group(0)[1])
-        cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-        return chr(cp)
-
-    combined = _SURROGATE_PAIR_RE.sub(_combine, s)
-    return _LONE_SURROGATE_RE.sub("", combined)
-
-
 def sanitize_surrogates(obj: Any) -> Any:
-    """文字列・dict・list から再帰的に孤立サロゲートを取り除く。"""
+    """単独サロゲートを文字列・dict・list から再帰的に除去する（揃ったサロゲート対はその文字にする）."""
     if obj is None:
         return None
     if isinstance(obj, str):
-        return _sanitize_str(obj)
-    if isinstance(obj, list):
-        return [sanitize_surrogates(item) for item in obj]
+        combined = _SURROGATE_PAIR_RE.sub(_combine_surrogate_pair, obj)
+        return _LONE_SURROGATE_RE.sub("", combined)
     if isinstance(obj, dict):
-        return {
-            (sanitize_surrogates(k) if isinstance(k, str) else k): sanitize_surrogates(v)
-            for k, v in obj.items()
-        }
+        return {sanitize_surrogates(k): sanitize_surrogates(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sanitize_surrogates(v) for v in obj]
     return obj
 
 
-def _split_crlf_lines_keepends(s: str) -> List[str]:
-    """CRLF / LF / CR のみで行分割し（U+2028 等の Unicode 改行は分割しない）、行末文字を保持する。"""
-    if not s:
-        return []
-    parts = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)", s)
-    consumed = sum(len(p) for p in parts)
-    if consumed < len(s):
-        parts.append(s[consumed:])
-    return parts
-
-
 def purify_text(text: str) -> str:
-    """孤立サロゲートを除き、閉じた複数行バッククォートコードブロックを [code omitted] に置換する。"""
+    """単独サロゲートを除去し、閉じたフェンスコードブロックを [code omitted] に置換する."""
     if not text:
         return ""
-    clean = _sanitize_str(text)
-    lines = _split_crlf_lines_keepends(clean)
-    out: List[str] = []
+    cleaned = sanitize_surrogates(text)
+    lines = cleaned.split("\n")
+    out: list[str] = []
     i = 0
     n = len(lines)
     while i < n:
-        line = lines[i]
-        line_no_eol = line.rstrip("\r\n")
-        m_open = _OPEN_FENCE_RE.match(line_no_eol)
-        if m_open:
-            fence_len = len(m_open.group(1))
-            # 閉じフェンスを探す
+        raw_line = lines[i]
+        line_no_cr = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        m = _OPEN_FENCE_RE.match(line_no_cr)
+        if m:
+            ticks = len(m.group(1))
             close_idx = -1
             for j in range(i + 1, n):
-                cand = lines[j].rstrip("\r\n")
-                m_close = _CLOSE_FENCE_RE.match(cand)
-                if m_close and len(m_close.group(1)) >= fence_len:
+                cand = lines[j][:-1] if lines[j].endswith("\r") else lines[j]
+                stripped = cand.strip(" \t")
+                if len(stripped) >= ticks and set(stripped) == {"`"}:
                     close_idx = j
                     break
             if close_idx != -1:
-                # 閉じ行の末尾の改行を残す
-                close_line = lines[close_idx]
-                eol = close_line[len(close_line.rstrip("\r\n")) :]
-                out.append("[code omitted]" + eol)
+                out.append("[code omitted]")
                 i = close_idx + 1
                 continue
-        out.append(line)
+        out.append(raw_line)
         i += 1
-    return "".join(out)
+    return "\n".join(out)
 
 
-def _hard_window(text: str, max_chars: int, overlap: int) -> List[str]:
+def _hard_window(text: str, max_chars: int, overlap: int) -> list[str]:
     if len(text) <= max_chars:
         return [text]
-    step = max(1, max_chars - max(0, min(overlap, max_chars - 1)))
-    chunks: List[str] = []
+    step = max(1, max_chars - min(overlap, max_chars - 1))
+    chunks: list[str] = []
     start = 0
-    n = len(text)
-    while start < n:
-        end = min(n, start + max_chars)
+    while start < len(text):
+        end = min(start + max_chars, len(text))
         chunks.append(text[start:end])
-        if end >= n:
+        if end >= len(text):
             break
         start += step
     return chunks
 
 
-def _pack_units(units: List[str], sep: str, max_chars: int, overlap: int) -> List[str]:
-    """単位リストを max_chars 以下に収まるようパックし、チャンク境界に overlap を付ける。"""
-    chunks: List[str] = []
-    current = ""
+def _pack_units(units: list[str], sep: str, max_chars: int, overlap: int) -> list[str]:
+    chunks: list[str] = []
+    cur = ""
     for unit in units:
         if not unit:
             continue
         if len(unit) > max_chars:
-            if current:
-                chunks.append(current)
-                current = ""
-            # 長すぎる単位はハード窓へ
-            sub_chunks = _hard_window(unit, max_chars, overlap)
-            chunks.extend(sub_chunks)
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.extend(_hard_window(unit, max_chars, overlap))
             continue
-        if not current:
-            current = unit
-            continue
-        candidate = current + sep + unit
-        if len(candidate) <= max_chars:
-            current = candidate
+        if not cur:
+            cur = unit
+        elif len(cur) + len(sep) + len(unit) <= max_chars:
+            cur = cur + sep + unit
         else:
-            chunks.append(current)
-            # 前のチャンクの末尾から overlap を取るが、max_chars を超えないように縮める
-            if overlap > 0 and len(unit) < max_chars:
-                avail = max_chars - len(unit) - len(sep)
-                if avail > 0:
-                    tail = current[-min(overlap, avail) :]
-                    current = tail + sep + unit
-                else:
-                    current = unit
+            chunks.append(cur)
+            tail = cur[-overlap:] if overlap > 0 else ""
+            # オーバーラップ＋区切り＋次ユニットが max_chars を超えないように短縮
+            avail = max_chars - len(unit) - len(sep)
+            if tail and avail > 0:
+                cur = tail[-avail:] + sep + unit
             else:
-                current = unit
-    if current:
-        chunks.append(current)
+                cur = unit
+    if cur:
+        chunks.append(cur)
     return chunks
 
 
-def chunk_text(text: str, max_chars: int = 400, overlap: int = 40) -> List[str]:
-    """長文を段落 → 文 → ハード窓の優先順位で max_chars 以下のチャンクに分割する。"""
-    if not text or not text.strip():
+def chunk_text(text: str, max_chars: int = 400, overlap: int = 40) -> list[str]:
+    """テキストを段落→文→ハードウィンドウ階層で max_chars 以内に分割する."""
+    if not text:
         return []
-    if max_chars <= 0:
-        return [text]
     if len(text) <= max_chars:
         return [text]
 
-    # 段落に分割（空行）
-    paragraphs = [p.strip() for p in re.split(r"\r?\n\s*\r?\n", text) if p.strip()]
-    if len(paragraphs) > 1:
-        # 長い段落は文分割してから扱う
-        expanded: List[Tuple[str, str]] = []  # (text, sep_to_next)
-        # まず段落単位で収まるものはそのまま、超える段落は文で分割
-        all_chunks: List[str] = []
-        pending_paras: List[str] = []
-        for p in paragraphs:
-            if len(p) <= max_chars:
-                pending_paras.append(p)
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    if not paragraphs:
+        return _hard_window(text, max_chars, overlap)
+
+    # 段落単位で max_chars を超えるものは文単位へ分解
+    flat_units: list[str] = []
+    use_para_sep = True
+    for p in paragraphs:
+        if len(p) <= max_chars:
+            flat_units.append(p)
+        else:
+            sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(p) if s.strip()]
+            if len(sents) > 1:
+                use_para_sep = False
+                for s in sents:
+                    if len(s) <= max_chars:
+                        flat_units.append(s)
+                    else:
+                        flat_units.extend(_hard_window(s, max_chars, overlap))
             else:
-                if pending_paras:
-                    all_chunks.extend(_pack_units(pending_paras, "\n\n", max_chars, overlap))
-                    pending_paras = []
-                # 段落内を文分割
-                sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(p) if s.strip()]
-                if len(sents) > 1:
-                    all_chunks.extend(_pack_units(sents, " ", max_chars, overlap))
-                else:
-                    all_chunks.extend(_hard_window(p, max_chars, overlap))
-        if pending_paras:
-            all_chunks.extend(_pack_units(pending_paras, "\n\n", max_chars, overlap))
-        # 最終安全チェック: どのチャンクも max_chars 以下
-        final_chunks: List[str] = []
-        for c in all_chunks:
-            if len(c) <= max_chars:
-                final_chunks.append(c)
-            else:
-                final_chunks.extend(_hard_window(c, max_chars, overlap))
-        return final_chunks
+                flat_units.extend(_hard_window(p, max_chars, overlap))
 
-    # 単一段落: 文で分割
-    single = paragraphs[0] if paragraphs else text
-    sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(single) if s.strip()]
-    if len(sents) > 1:
-        return _pack_units(sents, " ", max_chars, overlap)
-    return _hard_window(single, max_chars, overlap)
+    sep = "\n\n" if use_para_sep else " "
+    return _pack_units(flat_units, sep, max_chars, overlap)
 
 
-def add_chunk_prefixes(chunks: List[str], role: str) -> List[str]:
-    """単一チャンクなら '[role] '、複数なら '[role i/N] ' を付与する。"""
+def add_chunk_prefixes(chunks: list[str], role: str) -> list[str]:
+    """チャンクへ [role] または [role i/N] 接頭辞を付与する."""
     n = len(chunks)
     if n == 0:
         return []
@@ -321,35 +263,33 @@ def add_chunk_prefixes(chunks: List[str], role: str) -> List[str]:
     return [f"[{role} {i}/{n}] {c}" for i, c in enumerate(chunks, start=1)]
 
 
-# --- スコアリング数学 ---
-
-
 def cosine_sim_from_l2(l2_distance: float) -> float:
-    """L2 正規化済みベクトルの L2 距離からコサイン類似度を算出する。"""
-    return max(0.0, 1.0 - (float(l2_distance) ** 2) / 2.0)
+    """L2 正規化ベクトルのユークリッド距離からコサイン類似度を算出する."""
+    val = 1.0 - (float(l2_distance) ** 2) / 2.0
+    return max(0.0, val)
 
 
 def compute_time_decay(
     ts: str,
     half_life_days: float,
-    now: Optional[datetime.datetime] = None,
+    now: datetime | None = None,
 ) -> float:
-    """半減期 half_life_days の時間減衰係数を返す。読めない ts では 1.0。"""
-    if not ts or not isinstance(ts, str):
+    """半減期 half_life_days に基づく時間減衰係数を算出する."""
+    if not ts or half_life_days <= 0:
         return 1.0
     try:
-        s = ts.strip()
+        s = str(ts).strip()
         if s.endswith("Z"):
             s = s[:-1] + "+00:00"
-        dt = datetime.datetime.fromisoformat(s)
+        dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.timezone.utc)
-        ref = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+            dt = dt.replace(tzinfo=timezone.utc)
+        ref = now if now is not None else datetime.now(timezone.utc)
         if ref.tzinfo is None:
-            ref = ref.replace(tzinfo=datetime.timezone.utc)
+            ref = ref.replace(tzinfo=timezone.utc)
         days = max(0.0, (ref - dt).total_seconds() / 86400.0)
         return float(2.0 ** (-days / float(half_life_days)))
-    except Exception:
+    except Exception:  # noqa: BLE001
         return 1.0
 
 
@@ -358,24 +298,20 @@ def keyword_relevance(
     max_abs: float,
     threshold: float,
     small_db: bool = False,
-    norm_scale: float = 1.0,
 ) -> float:
-    """FTS5 BM25 スコアを [0.0, 1.0] に正規化する。"""
+    """FTS5 の負の bm25() スコアを [0.0, 1.0] に正規化する."""
     abs_val = -float(bm25)
-    if abs_val <= 0.0:
+    if abs_val <= 0.0 or max_abs <= 0.0:
         return 0.0
     if small_db:
-        if max_abs <= 0.0:
-            return 0.0
-        return min(1.0, abs_val / float(max_abs))
+        return min(1.0, abs_val / max_abs)
     if abs_val < float(threshold):
         return 0.0
-    denom = max(float(norm_scale), float(max_abs))
-    return min(1.0, abs_val / denom)
+    return min(1.0, abs_val / max(1.0, float(max_abs)))
 
 
-def b_session(record_session: Optional[str], current_session: Optional[str]) -> float:
-    """セッション一致なら 1.0、不一致または NULL なら 0.6。"""
+def b_session(record_session: str | None, current_session: str | None) -> float:
+    """Free 版のセッション一致バイアス（一致=1.0、不一致または NULL=0.6）."""
     if current_session is not None and record_session == current_session:
         return 1.0
     return 0.6
@@ -383,1395 +319,1086 @@ def b_session(record_session: Optional[str], current_session: Optional[str]) -> 
 
 def combined_score(
     cos_sim: float,
-    keyword_rel: float,
+    keyword_relevance_val: float,
     time_decay_val: float,
     b_session_val: float,
-) -> Tuple[float, float]:
-    """(score, filter_score) を返す。"""
-    filter_score = float(cos_sim) * 0.7 + float(keyword_rel) * 0.3
+) -> tuple[float, float]:
+    """(score, filter_score) の組を返す."""
+    filter_score = float(cos_sim) * 0.7 + float(keyword_relevance_val) * 0.3
     score = filter_score * float(time_decay_val) * float(b_session_val)
-    return (score, filter_score)
+    return score, filter_score
 
 
-# --- 検索結果の整形ヘルパー ---
+def _fmt_saved(ts: str) -> str:
+    """UTC ISO タイムスタンプをローカル時刻 'YYYY-MM-DD HH:MM (UTC±hhmm)' へ整形する."""
+    if not ts:
+        return "-"
+    try:
+        s = str(ts).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone()
+        offset = local_dt.strftime("%z") or "+0000"
+        return f"{local_dt.strftime('%Y-%m-%d %H:%M')} (UTC{offset})"
+    except Exception:  # noqa: BLE001
+        return str(ts)
 
 
-def _dot(a: Sequence[float], b: Sequence[float]) -> float:
-    return float(sum(x * y for x, y in zip(a, b)))
+def _dot(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
 
 
-def _cos_vecs(a: Sequence[float], b: Sequence[float]) -> float:
+def _vec_cosine(a: list[float], b: list[float]) -> float:
     na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
+    nb = math.sqrt(sum(x * x for x in b))
     if na <= 0.0 or nb <= 0.0:
         return 0.0
-    return max(0.0, _dot(a, b) / (na * nb))
+    return max(0.0, min(1.0, _dot(a, b) / (na * nb)))
 
 
-def _is_assistant_content(content: str) -> bool:
-    return content.startswith("[assistant") or content.startswith("[claude")
+def _is_assistant_row(content: str) -> bool:
+    c = str(content or "")
+    return c.startswith("[assistant") or c.startswith("[claude")
 
 
-def _reply_sim_rerank(
+def _rerank_by_reply_similarity(
     conn: Any,
-    items: List[Dict[str, Any]],
-    query_vec: Optional[Sequence[float]],
-    cfg: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    """手順 2b: 返答との類似度でスコアを再計算して並べ直す。"""
-    if not items or query_vec is None:
-        return items
-    turn_ids = sorted({it["turn_id"] for it in items if it.get("turn_id")})
+    results: list[dict[str, Any]],
+    query_vec: list[float] | None,
+    cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if not results or query_vec is None or not cfg.get("reply_sim_rerank_enabled", False):
+        return results
+    turn_ids = list({r["turn_id"] for r in results if r.get("turn_id")})
     if not turn_ids:
-        return items
-    alpha = float(cfg.get("reply_sim_alpha", 0.3))
-    floor = float(cfg.get("reply_sim_floor", 0.80))
-    span = float(cfg.get("reply_sim_span", 0.15))
-    if span <= 0.0:
-        return items
+        return results
     try:
         placeholders = ",".join("?" for _ in turn_ids)
         rows = conn.execute(
             f"""
             SELECT m.turn_id, m.content, mv.embedding
-            FROM memories AS m
-            JOIN memories_vec AS mv ON mv.rowid = m.rowid
-            WHERE m.turn_id IN ({placeholders})
+              FROM memories m
+              JOIN memories_vec mv ON mv.rowid = m.rowid
+             WHERE m.turn_id IN ({placeholders})
             """,
             turn_ids,
         ).fetchall()
-    except Exception:
-        return items
+    except Exception:  # noqa: BLE001
+        return results
 
-    vecs_by_turn: Dict[str, List[List[float]]] = {}
-    for r in rows:
-        if _is_assistant_content(r["content"]) and r["embedding"] is not None:
-            vecs_by_turn.setdefault(r["turn_id"], []).append(deserialize_vector(r["embedding"]))
+    vecs_by_turn: dict[str, list[list[float]]] = {}
+    for row in rows:
+        tid, content, blob = row[0], row[1], row[2]
+        if _is_assistant_row(content) and blob is not None:
+            vecs_by_turn.setdefault(tid, []).append(deserialize_vector(bytes(blob)))
 
-    if not vecs_by_turn:
-        return items
+    alpha = float(cfg.get("reply_sim_alpha", 0.3))
+    floor = float(cfg.get("reply_sim_floor", 0.80))
+    span = float(cfg.get("reply_sim_span", 0.15))
+    best_score = max((float(r["score"]) for r in results), default=0.0)
+    if best_score <= 0.0 or span <= 0.0:
+        return results
 
-    reply_cos_by_turn: Dict[str, float] = {}
-    for tid, vecs in vecs_by_turn.items():
-        dim = len(vecs[0])
-        avg = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
-        reply_cos_by_turn[tid] = _cos_vecs(avg, query_vec)
-
-    top_score = max(it["score"] for it in items)
-    if top_score <= 0.0:
-        return items
-
-    new_items = []
-    for it in items:
-        copy_it = dict(it)
-        tid = copy_it.get("turn_id")
-        if tid and tid in reply_cos_by_turn:
-            rcos = reply_cos_by_turn[tid]
-            reply_term = max(0.0, (rcos - floor) / span)
-            copy_it["score"] = (1.0 - alpha) * (copy_it["score"] / top_score) + alpha * reply_term
+    for r in results:
+        tid = r.get("turn_id")
+        vecs = vecs_by_turn.get(tid) if tid else None
+        if not vecs:
+            cos_r = 0.0
         else:
-            copy_it["score"] = (1.0 - alpha) * (copy_it["score"] / top_score)
-        new_items.append(copy_it)
+            dim = len(vecs[0])
+            avg = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
+            cos_r = _vec_cosine(avg, query_vec)
+        norm_s = float(r["score"]) / best_score
+        reply_term = max(0.0, (cos_r - floor) / span)
+        r["score"] = (1.0 - alpha) * norm_s + alpha * reply_term
 
-    new_items.sort(key=lambda x: (x["score"], x["timestamp"], x["id"]), reverse=True)
-    return new_items
-
-
-_CJK_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]")
-
-
-def _is_cross_script(query: str, content: str) -> bool:
-    """クエリと記録本文で CJK 文字の有無が異なる（言語横断）かを判定する。"""
-    return bool(_CJK_SCRIPT_RE.search(query or "")) != bool(
-        _CJK_SCRIPT_RE.search(fts_index_text(content))
-    )
+    results.sort(key=lambda r: (r["score"], r.get("timestamp", ""), r.get("id", "")), reverse=True)
+    return results
 
 
 def _order_versions_newest_first(
     conn: Any,
-    items: List[Dict[str, Any]],
-    cfg: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    """手順 3: 同じ内容の新しい版を上に並べる（記録は消さない）。"""
-    if len(items) < 2:
-        return items
-    threshold = float(cfg.get("version_sim_threshold", 0.92))
-    min_chars = int(cfg.get("version_min_chars", 40))
+    results: list[dict[str, Any]],
+    cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """同じ内容の新しい版を上に並べる（§5 手順 3）."""
+    if not results or not cfg.get("version_order_enabled", True):
+        return results
+    threshold = float(cfg.get("version_sim_threshold", 0.98))
+    min_chars = int(cfg.get("version_min_chars", 100))
 
-    turn_ids = sorted({it["turn_id"] for it in items if it.get("turn_id")})
+    turn_ids: list[str] = []
+    seen_tids: set[str] = set()
+    for r in results:
+        tid = r.get("turn_id")
+        if tid and tid not in seen_tids:
+            seen_tids.add(tid)
+            turn_ids.append(tid)
     if len(turn_ids) < 2:
-        return items
+        return results
 
-    rep_vec: Dict[str, List[float]] = {}
-    turn_first_key: Dict[str, Tuple[str, str]] = {}
-
+    rep_vec: dict[str, list[float]] = {}
+    turn_key: dict[str, tuple[str, str]] = {}
     for tid in turn_ids:
         siblings = get_memories_by_turn_id(conn, tid)
         if not siblings:
             continue
-        first = siblings[0]
-        turn_first_key[tid] = (first["timestamp"], first["id"])
-        for sib in siblings:
-            if _is_assistant_content(sib["content"]) and len(sib["content"]) >= min_chars:
-                v = get_vector(conn, sib["rowid"])
-                if v is not None:
-                    rep_vec[tid] = v
-                break
+        turn_key[tid] = (str(siblings[0].get("timestamp", "")), str(siblings[0].get("id", "")))
+        for s in siblings:
+            if _is_assistant_row(s.get("content", "")) and len(str(s.get("content", ""))) >= min_chars:
+                vec = get_vector(conn, int(s["rowid"]))
+                if vec is not None:
+                    rep_vec[tid] = vec
+                    break
 
-    eligible = sorted(rep_vec.keys())
-    if len(eligible) < 2:
-        return items
+    valid_tids = [t for t in turn_ids if t in rep_vec]
+    if len(valid_tids) < 2:
+        return results
 
     # Union-Find で推移的にグループ化
-    parent = {tid: tid for tid in eligible}
+    parent = {t: t for t in valid_tids}
 
-    def _find(x: str) -> str:
+    def find(x: str) -> str:
         while parent[x] != x:
             parent[x] = parent[parent[x]]
             x = parent[x]
         return x
 
-    def _union(a: str, b: str) -> None:
-        ra, rb = _find(a), _find(b)
-        if ra != rb:
-            parent[ra] = rb
+    for i in range(len(valid_tids)):
+        for j in range(i + 1, len(valid_tids)):
+            ta, tb = valid_tids[i], valid_tids[j]
+            if _vec_cosine(rep_vec[ta], rep_vec[tb]) >= threshold:
+                ra, rb = find(ta), find(tb)
+                if ra != rb:
+                    parent[rb] = ra
 
-    for i in range(len(eligible)):
-        for j in range(i + 1, len(eligible)):
-            t1, t2 = eligible[i], eligible[j]
-            if _cos_vecs(rep_vec[t1], rep_vec[t2]) >= threshold:
-                _union(t1, t2)
+    groups: dict[str, list[str]] = {}
+    for t in valid_tids:
+        groups.setdefault(find(t), []).append(t)
 
-    groups: Dict[str, List[str]] = {}
-    for tid in eligible:
-        groups.setdefault(_find(tid), []).append(tid)
-
-    multi_groups = [g for g in groups.values() if len(g) >= 2]
-    if not multi_groups:
-        return items
-
-    result = [dict(it) for it in items]
-    for grp in multi_groups:
-        grp_set = set(grp)
-        # このグループに属する結果の位置と行を集める
-        positions = [idx for idx, it in enumerate(result) if it.get("turn_id") in grp_set]
+    out = list(results)
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        member_set = set(members)
+        positions = [idx for idx, r in enumerate(out) if r.get("turn_id") in member_set]
         if len(positions) < 2:
             continue
-        # 位置が持つ score / filter_score を保持
-        slot_scores = [(result[p]["score"], result[p]["filter_score"]) for p in positions]
-        # 往復を新しい順に並べる（同じ往復の行どうしの順は維持）
-        sorted_tids = sorted(grp, key=lambda t: turn_first_key.get(t, ("", "")), reverse=True)
-        reordered_rows: List[Dict[str, Any]] = []
-        for tid in sorted_tids:
-            for p in positions:
-                if result[p].get("turn_id") == tid:
-                    row_copy = dict(result[p])
-                    row_copy["_version_group"] = True
-                    reordered_rows.append(row_copy)
-        for pos, row_obj, (sc, fsc) in zip(positions, reordered_rows, slot_scores):
-            row_obj["score"] = sc
-            row_obj["filter_score"] = fsc
-            result[pos] = row_obj
+        saved_scores = [(out[p]["score"], out[p]["filter_score"]) for p in positions]
+        rows_by_tid: dict[str, list[dict[str, Any]]] = {}
+        for p in positions:
+            r = out[p]
+            rows_by_tid.setdefault(r["turn_id"], []).append(r)
 
-    return result
+        ordered_tids = sorted(rows_by_tid.keys(), key=lambda t: turn_key.get(t, ("", "")), reverse=True)
+        reordered_rows: list[dict[str, Any]] = []
+        for t in ordered_tids:
+            for r in rows_by_tid[t]:
+                r["_version_group"] = True
+                reordered_rows.append(r)
 
+        for pos, row, (pos_score, pos_filter) in zip(positions, reordered_rows, saved_scores):
+            row["score"] = pos_score
+            row["filter_score"] = pos_filter
+            out[pos] = row
 
-def _collapse_identical_content(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """手順 5: content が完全に同じ結果は最初の位置に 1 件残し、メタデータは最新記録から取る。"""
-    if len(items) < 2:
-        return items
-    rank_keys = ("score", "filter_score", "cos_sim", "keyword_relevance", "_version_group")
-    seen_idx: Dict[str, int] = {}
-    newest_by_content: Dict[str, Dict[str, Any]] = {}
-    out: List[Dict[str, Any]] = []
-
-    for it in items:
-        c = it["content"]
-        if c not in seen_idx:
-            seen_idx[c] = len(out)
-            newest_by_content[c] = it
-            out.append(dict(it))
-        else:
-            prev = newest_by_content[c]
-            if (it["timestamp"], it["id"]) > (prev["timestamp"], prev["id"]):
-                newest_by_content[c] = it
-
-    for c, idx in seen_idx.items():
-        newest = newest_by_content[c]
-        slot = out[idx]
-        merged = dict(newest)
-        for rk in rank_keys:
-            if rk in slot:
-                merged[rk] = slot[rk]
-            elif rk in merged:
-                del merged[rk]
-        out[idx] = merged
     return out
 
 
+def _collapse_identical_content(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """完全に同じ content を最上位位置へ 1 件に集約し、順位値以外は最新レコードから取る."""
+    by_content: dict[str, list[int]] = {}
+    for idx, r in enumerate(results):
+        by_content.setdefault(str(r.get("content", "")), []).append(idx)
+
+    ranking_keys = ("score", "filter_score", "cos_sim", "keyword_relevance", "_version_group")
+    collapsed: list[dict[str, Any]] = []
+    emitted: set[str] = set()
+    for idx, r in enumerate(results):
+        content = str(r.get("content", ""))
+        if content in emitted:
+            continue
+        emitted.add(content)
+        idxs = by_content[content]
+        if len(idxs) == 1:
+            collapsed.append(r)
+            continue
+        top_row = results[idxs[0]]
+        newest_row = max(
+            (results[i] for i in idxs),
+            key=lambda x: (str(x.get("timestamp", "")), str(x.get("id", ""))),
+        )
+        merged = dict(newest_row)
+        for k in ranking_keys:
+            if k in top_row:
+                merged[k] = top_row[k]
+            else:
+                merged.pop(k, None)
+        collapsed.append(merged)
+    return collapsed
+
+
+def _bigram_terms(text: str) -> set[str]:
+    q = build_bigram_query(fts_index_text(text))
+    if not q:
+        return set()
+    terms: set[str] = set()
+    for part in q.split(" OR "):
+        t = part.strip().strip('"').replace('""', '"').lower()
+        if t:
+            terms.add(t)
+    return terms
+
+
 def _compute_weak_related_bonuses(
-    strong_results: List[Dict[str, Any]],
-    weak_candidates: List[Dict[str, Any]],
+    normal_results: list[dict[str, Any]],
+    weak_candidates: list[dict[str, Any]],
     query: str,
-    weight: float,
-) -> Dict[str, float]:
-    """手順 7: 上位 3 件の別々の 2 往復以上が共有する関連語による加点を計算する。"""
-    if weight <= 0.0 or not strong_results or not weak_candidates:
+    bonus_weight: float,
+) -> dict[str, float]:
+    """弱い候補の関連語 IDF 加点を計算する（§5 手順 7）."""
+    if bonus_weight <= 0.0 or not weak_candidates:
         return {}
-    # 先頭 3 行のうち turn_id のある行を turn_id ごとに最初の 1 行だけ取る
-    seed_rows: List[Dict[str, Any]] = []
-    seen_turns: set[str] = set()
-    for r in strong_results[:3]:
+    seed_rows: list[dict[str, Any]] = []
+    seen_tids: set[str] = set()
+    for r in normal_results[:3]:
         tid = r.get("turn_id")
-        if tid and tid not in seen_turns:
-            seen_turns.add(tid)
+        if tid and tid not in seen_tids:
+            seen_tids.add(tid)
             seed_rows.append(r)
     if len(seed_rows) < 2:
         return {}
 
-    query_tokens = {t.lower() for t in extract_bigram_tokens(fts_index_text(query), max_terms=None)}
+    query_terms = _bigram_terms(query)
+    term_seed_counts: dict[str, int] = {}
+    for sr in seed_rows:
+        for t in _bigram_terms(str(sr.get("content", ""))):
+            if t not in query_terms:
+                term_seed_counts[t] = term_seed_counts.get(t, 0) + 1
 
-    def _row_tokens(content: str) -> set[str]:
-        return {t.lower() for t in extract_bigram_tokens(fts_index_text(content), max_terms=None)}
-
-    # 種の往復の 2 つ以上に現れ、質問にない語を関連語とする
-    seed_df: Dict[str, int] = {}
-    for r in seed_rows:
-        for tok in _row_tokens(r["content"]):
-            if tok not in query_tokens:
-                seed_df[tok] = seed_df.get(tok, 0) + 1
-    related_terms = {tok for tok, cnt in seed_df.items() if cnt >= 2}
+    related_terms = {t for t, cnt in term_seed_counts.items() if cnt >= 2}
     if not related_terms:
         return {}
 
-    # 強い結果 + 採用できる弱い候補を合わせた N 行で df / IDF を計算
-    all_rows = list(strong_results) + list(weak_candidates)
+    all_rows = list(normal_results) + list(weak_candidates)
     n_total = len(all_rows)
     if n_total == 0:
         return {}
 
-    df: Dict[str, int] = {}
-    weak_tok_map: Dict[str, set[str]] = {}
+    row_terms: list[set[str]] = []
+    df_counts: dict[str, int] = {}
     for r in all_rows:
-        toks = _row_tokens(r["content"]) & related_terms
-        for t in toks:
-            df[t] = df.get(t, 0) + 1
-        weak_tok_map[r["id"]] = toks
+        rt = _bigram_terms(str(r.get("content", ""))) & related_terms
+        row_terms.append(rt)
+        for t in rt:
+            df_counts[t] = df_counts.get(t, 0) + 1
 
-    idf: Dict[str, float] = {}
-    for t, count in df.items():
-        if count <= n_total / 4.0:
-            idf[t] = math.log(1.0 + (n_total - count + 0.5) / (count + 0.5))
+    idf_map: dict[str, float] = {}
+    for t, df in df_counts.items():
+        if df <= n_total / 4.0:
+            idf_map[t] = math.log(1.0 + (n_total - df + 0.5) / (df + 0.5))
 
-    if not idf:
-        return {}
-
-    bonuses: Dict[str, float] = {}
-    for wc in weak_candidates:
-        toks = weak_tok_map.get(wc["id"], set())
-        scores = sorted((idf[t] for t in toks if t in idf), reverse=True)
-        if scores:
-            bonuses[wc["id"]] = weight * sum(scores[:2])
+    bonuses: dict[str, float] = {}
+    offset = len(normal_results)
+    for i, cand in enumerate(weak_candidates):
+        rt = row_terms[offset + i]
+        idfs = sorted((idf_map[t] for t in rt if t in idf_map), reverse=True)
+        if idfs:
+            bonuses[str(cand["id"])] = bonus_weight * sum(idfs[:2])
     return bonuses
 
 
-# --- 手順 5b: 未登録事実への関連記録誤提示を抑止する CPU 根拠検証 ---
+# ---------------------------------------------------------------------------
+# CPU 根拠検証ゲート（未登録事実に対する関連記録の誤提示抑止）
+# ---------------------------------------------------------------------------
 
-_JA_ACTION_REQ_RE = re.compile(
-    r"(?:して|やって|作って|書いて|直して|修正して|追加して|削除して|変更して|更新して|実装して|"
-    r"試して|確認して|見て|整理して|まとめて|反映して)"
-    r"(?:ください|もらえ|くれ|ほしい|いただけ|[。！!]?$)|"
-    r"(?:しても|やっても)(?:いい|よい|大丈夫)(?:ですか|[？?])"
+_FACT_QUERY_JA_RE = re.compile(
+    r"(?:[?？]\s*$|"
+    r"(?:何|なに|なんの|どこ|いつ|誰|だれ|どなた|いくら|いくつ|どの|どれ|なぜ|"
+    r"教えて|おしえて|知りたい|わかる|分かる|確認したい|したっけ|だっけ|ですか|ますか|でしょうか))"
 )
-_EN_ACTION_REQ_RE = re.compile(
-    r"^\s*(?:please\b|(?:can|could|would|will)\s+you\b|let'?s\b|"
-    r"(?:summarise|summarize|update|fix|create|write|add|remove|delete|implement|refactor)\b)",
+_FACT_QUERY_EN_RE = re.compile(
+    r"(?:\?\s*$|^\s*(?:what|which|who|whom|whose|where|when|why|how)\b)",
     re.IGNORECASE,
 )
-_JA_FACT_QUESTION_RE = re.compile(
-    r"(?:何|なに|なんの|なぜ|なんで|どうして|いつ|どこ|どれ|どの|どっち|どちら|"
-    r"誰|だれ|いくら|いくつ|どのくらい|どれくらい)|"
-    r"[？?]$|(?:ですか|ますか|ましたか|でしたか|だっけ|っけ|かな|かしら)[。！!]?$|"
-    r"を教えて(?:ください)?[。！!]?$"
-)
-_EN_FACT_QUESTION_RE = re.compile(
-    r"^\s*(?:(?:what|which|who|whom|whose|when|where|why|how)\b|"
-    r"(?:is|are|was|were|do|does|did|has|have|had|can|could|should|would)\b.+\?\s*$)",
+_INTERROGATIVE_USER_RE = re.compile(
+    r"(?:[?？]\s*[。！!]*$|"
+    r"(?:ですか|ますか|でしょうか|かな|っけ|かい|教えて(?:ください)?)\s*[。！!]*$|"
+    r"^\s*(?:what|which|who|where|when|why|how|is|are|do|does|did|can|could|would|should)\b)",
     re.IGNORECASE,
 )
-_PROCEDURAL_QUERY_RE = re.compile(
-    r"(?:手順|やり方|直し方|設定方法|変更方法|\bhow\s+to\b)",
-    re.IGNORECASE,
+_JA_TRAILING_BOILERPLATE_RE = re.compile(
+    r"(?:について(?:も)?|に関して)?\s*(?:は|って|を|が)?\s*"
+    r"(?:何(?:曜日|番|日|時(?:間)?|度|分|秒|件|個|人|名|円|割|%|回|年|月|歳)?|"
+    r"なに|どこ|いつ|誰|だれ|いくら|いくつ|どのくらい|どれくらい|どう|"
+    r"教えて(?:ください|下さい)?|おしえて(?:ください)?|知りたい(?:です)?|わかる|分かる|"
+    r"したっけ|だっけ|ですか|ますか|でしょうか|かな|かい)+\s*[?？。！!]*$"
 )
-_EVIDENCE_SENT_SPLIT_RE = re.compile(r"(?<=[。！？!?])|(?<=\.)\s+|\r?\n")
-_DECLARATIVE_USER_RE = re.compile(
-    r"(?:です|ます|でした|ました|である|だ[。！!]|にした|にします|に決めた|に決めました|を採用)[。！!]?$|"
-    r"\b(?:is|are|was|were|chose|uses?|runs?|keeps?|allows?|moved)\b",
-    re.IGNORECASE,
-)
-_QUOTED_IDENT_RE = re.compile(
-    r"「([^」]{2,40})」|『([^』]{2,40})』|`([^`]{2,40})`|(?<![A-Za-z0-9])\"([^\"]{2,40})\"(?![A-Za-z0-9])"
-)
-_MIXED_CASE_IDENT_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Z]{2,}[a-z]+[A-Za-z0-9]*)(?![A-Za-z0-9])"
-)
-_ALNUM_IDENT_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:v\d+(?:\.\d+)+|[A-Za-z]{2,}\d+[A-Za-z0-9]*|\d+[A-Za-z]{2,}[A-Za-z0-9]*)(?![A-Za-z0-9])"
-)
-_UNIT_TOKEN_RE = re.compile(
-    r"^\d+(?:px|pt|em|rem|ms|sec|s|min|m|hr|hrs|h|b|kb|mb|gb|tb|kib|mib|gib|tib|hz|fps|am|pm|st|nd|rd|th)$",
-    re.IGNORECASE,
-)
-_UPPER_ACRONYM_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,6}(?![A-Za-z0-9])")
-_UPPER_SKIP = frozenset(
+
+_QUOTED_ENTITY_RE = re.compile(r"[「『]([^」』]{2,32})[」』]")
+_ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9._+-]*")
+_KATAKANA_RUN_RE = re.compile(r"[\u30a1-\u30faー]{2,}")
+_KANJI_RUN_RE = re.compile(r"[\u3005-\u3007\u3400-\u9fff\uf900-\ufaff]+")
+
+_EN_GENERIC_QUERY_WORDS = frozenset(
     {
-        "WHAT", "WHICH", "WHO", "WHOM", "WHOSE", "WHEN", "WHERE", "WHY", "HOW",
-        "AND", "OR", "NOT", "THE", "FOR", "ARE", "WAS", "WERE", "DID", "DOES", "CAN",
+        "app", "application", "call", "called", "change", "charge", "check", "choose", "chosen",
+        "code", "config", "configuration", "current", "currently", "data", "date", "default",
+        "detail", "details", "does", "file", "files", "find", "give", "info", "information",
+        "item", "items", "kind", "latest", "level", "list", "made", "main", "make", "many",
+        "maximum", "mean", "minimum", "mode", "much", "name", "named", "number", "option",
+        "options", "part", "person", "primary", "project", "rule", "rules", "select", "selected",
+        "server", "service", "set", "setting", "settings", "show", "size", "status", "support",
+        "supported", "system", "team", "text", "thing", "time", "tool", "total", "type", "unit",
+        "user", "users", "value", "values", "version", "versions", "way", "work", "works",
     }
 )
-_MID_PROPER_NOUN_RE = re.compile(r"\b[A-Z][a-z]{2,}\b")
-_EN_PROPER_SKIP = frozenset(
+
+_JA_SKIP_1CHAR_KANJI = frozenset(
+    "何誰私僕俺今前後中上下内外用版系側時日年月分秒回件個人名数値度番目方事物所場点他各全"
+    "教知使動決聞見出入作書読置取持行来言思"
+)
+_JA_META_NOUNS = frozenset(
     {
-        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
-        "January", "February", "March", "April", "May", "June", "July", "August",
-        "September", "October", "November", "December",
+        "名前", "氏名", "番号", "方法", "手順", "設定", "内容", "詳細", "情報",
+        "一覧", "種類", "理由", "数値", "値", "数", "件数", "回数", "台数", "対象",
     }
 )
-_CATEGORY_INSTANCE_PATTERNS: Dict[str, re.Pattern[str]] = {
-    "os": re.compile(
-        r"\b(?:os|windows(?:-\w+)?|linux|ubuntu|debian|macos|darwin|centos|rhel|alpine|android|ios)\b",
-        re.IGNORECASE,
-    ),
-    "aws": re.compile(
-        r"\b(?:aws|amazon|s3|ec2|ecs|eks|rds|lambda|cloudfront|dynamodb|route\s*53|iam|"
-        r"[a-z]{2}-(?:north|south|east|west|central)[a-z]*-\d)\b",
-        re.IGNORECASE,
-    ),
-    "gcp": re.compile(
-        r"\b(?:gcp|google\s+cloud|bigquery|gke|gcs|cloud\s+run|firestore)\b",
-        re.IGNORECASE,
-    ),
-    "db": re.compile(
-        r"\b(?:db|database|postgres\w*|mysql|mariadb|sqlite\w*|redis|mongodb|dynamodb|oracle)\b|データベース",
-        re.IGNORECASE,
-    ),
-    "url": re.compile(r"https?://|\b[a-z0-9-]+(?:\.[a-z0-9-]+){2,}\b", re.IGNORECASE),
-    "uri": re.compile(r"https?://|\b[a-z0-9-]+(?:\.[a-z0-9-]+){2,}\b", re.IGNORECASE),
-    "cdn": re.compile(r"\b(?:cdn|cloudfront|cloudflare|fastly|akamai)\b", re.IGNORECASE),
+_JA_HONORIFIC_SUFFIX_RE = re.compile(r"(?:さん|様|氏|君|ちゃん|先生|殿)$")
+
+_CONCEPT_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "db": ("データベース", "database", "postgresql", "postgres", "sqlite", "mysql", "mariadb"),
+    "データベース": ("db", "database", "postgresql", "postgres", "sqlite", "mysql"),
+    "database": ("db", "データベース", "postgresql", "postgres", "sqlite", "mysql"),
+    "バックアップ": ("backup", "dump", "退避"),
+    "backup": ("バックアップ",),
+    "キャッシュ": ("cache", "redis"),
+    "cache": ("キャッシュ", "redis"),
+    "有効期限": ("ttl", "expire", "expiration", "日間", "期限"),
+    "期限": ("ttl", "expire", "expiration", "有効期限"),
+    "ttl": ("有効期限", "期限", "日間"),
+    "ライセンス": ("license", "apache", "mit", "gpl", "bsd"),
+    "oss": ("ライセンス", "license", "apache", "mit", "open source"),
+    "license": ("ライセンス", "apache", "mit"),
+    "エディション": ("edition", "版"),
+    "edition": ("エディション", "版"),
+    "dr": ("災害復旧", "セカンダリ", "failover", "フェイルオーバー"),
+    "災害復旧": ("dr", "セカンダリ", "failover", "フェイルオーバー"),
+    "拠点": ("リージョン", "region", "東京", "大阪"),
+    "リージョン": ("region", "拠点", "ap-"),
+    "ポート": ("port",),
+    "port": ("ポート",),
+    "バッチ": ("batch", "集計", "ジョブ", "cron"),
+    "夜間": ("深夜", "早朝"),
+    "管理画面": ("フロントエンド", "ダッシュボード", "admin", "next.js"),
+    "動力": ("動力源", "エネルギー", "エンジン", "コア"),
+    "仕組み": ("構造", "構成", "動力源", "方式"),
+    "定休日": ("休業日", "休み", "休館日"),
+    "休み": ("定休日", "休業", "休日"),
+    "気温": ("温度", "氷点下", "℃", "摂氏"),
+    "レート制限": ("rate limit", "スロットリング", "リクエスト"),
+    "上限": ("最大", "limit", "max", "あたり"),
+    "認証": ("auth", "authentication", "oauth", "oidc", "jwt"),
+    "バージョン": ("version",),
+    "version": ("バージョン",),
 }
-_CONTRASTING_PAIRS: Tuple[Tuple[re.Pattern[str], re.Pattern[str]], ...] = (
-    (re.compile(r"\bios\b", re.IGNORECASE), re.compile(r"\bandroid\b", re.IGNORECASE)),
+
+# 対比される環境・プラットフォームのスコープ定義: (クエリ検出正規表現, 根拠必須正規表現, 対立語正規表現)
+_EXCLUSIVE_SCOPES: tuple[tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str] | None], ...] = (
     (
-        re.compile(r"\binbound\b|インバウンド", re.IGNORECASE),
-        re.compile(r"\boutbound\b|アウトバウンド", re.IGNORECASE),
+        re.compile(r"(?:\bstaging\b|\bstg\b|ステージング|検証環境)", re.IGNORECASE),
+        re.compile(r"(?:\bstaging\b|\bstg\b|ステージング|検証環境)", re.IGNORECASE),
+        None,
     ),
     (
-        re.compile(r"ステージング|\bstaging\b|\bstg\b", re.IGNORECASE),
-        re.compile(r"本番|\bprod(?:uction)?\b", re.IGNORECASE),
+        re.compile(r"(?:\bdev(?:elopment)?\s+env(?:ironment)?\b|開発環境)", re.IGNORECASE),
+        re.compile(r"(?:\bdev(?:elopment)?\b|開発環境)", re.IGNORECASE),
+        None,
+    ),
+    (
+        re.compile(r"(?:\bproduction\b|本番環境)", re.IGNORECASE),
+        re.compile(r"(?:\bproduction\b|\bprod\b|本番)", re.IGNORECASE),
+        re.compile(r"(?:\bstaging\b|\bstg\b|ステージング|検証環境|開発環境)", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\bios\b", re.IGNORECASE),
+        re.compile(r"\b(?:ios|iphone|ipad|apple|swift)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        re.compile(r"\bandroid\b", re.IGNORECASE),
+        re.compile(r"\b(?:android|kotlin)\b", re.IGNORECASE),
+        None,
     ),
 )
 
-_TYPED_FACT_RULES: Tuple[Tuple[re.Pattern[str], re.Pattern[str]], ...] = (
-    # 時刻（何時 / what time）
+# 質問が要求する回答値の型: (クエリ検出正規表現, assertive_text に必須の根拠正規表現)
+_TYPED_FACT_RULES: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
     (
+        # 金額・料金・費用
         re.compile(
-            r"何時(?!間|代|期)|"
-            r"(?:開始|終了|開館|閉館|開店|閉店|開場|閉場|集合|出発|到着|チェックイン|チェックアウト|バックアップ)"
-            r"(?:の)?(?:時刻|時間)(?:は|って何時|を教えて)|"
-            r"\bwhat\s+time\b",
+            r"(?:参加費|受講料|会費|月額|年額|料金|価格|費用|値段|予算|いくら|"
+            r"\b(?:price|pricing|cost|fee|tuition|salary)\b)",
             re.IGNORECASE,
         ),
         re.compile(
-            r"\d{1,2}\s*[:：]\s*\d{2}|(?:\d+|[一二三四五六七八九十〇零]+)\s*時(?!間|代|点|期)|"
-            r"\b\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?)\b|正午|深夜|午前|午後|\b(?:noon|midnight)\b|"
-            r"24\s*時間|未定|\bundecided\b",
+            r"(?:[0-9０-９][0-9０-９,，.]*\s*(?:円|万円|ドル|ユーロ|USD|JPY|EUR)|"
+            r"[¥$€£]\s*[0-9]|[0-9]\s*(?:usd|jpy|eur)\b|"
+            r"無料|無償|有償|参加費|受講料|料金|価格|費用|月額|年額|\bfree\b)",
             re.IGNORECASE,
         ),
     ),
-    # 金額・料金・予算（いくら / how much）
     (
+        # 時刻・スケジュール（何時間＝期間 は除外）
         re.compile(
-            r"いくら|何円|何ドル|"
-            r"(?:料金|価格|費用|単価|予算|参加費|会費|月額|年額|家賃|運賃)(?:は[？?]?$|はいくら|って何円|を教えて)|"
-            r"\bhow\s+much\b[^?\n]{0,80}\b(?:cost|price|fee|budget|rent|fare|spend|pay|allow|can)\b|"
-            r"\bwhat(?:'s|\s+is|\s+was)\s+the\s+(?:[a-z]+\s+){0,2}(?:price|fee|cost|budget)\b",
+            r"(?:何時(?!間)|時刻|チェックイン|チェックアウト|\bwhat\s+time\b)",
             re.IGNORECASE,
         ),
         re.compile(
-            r"[$€£¥￥]\s*\d|"
-            r"[\d一二三四五六七八九十百千万億.,]+\s*(?:万?\s*円|ドル|ユーロ|ポンド|yen\b|dollars?\b|euros?\b|pounds?\b)|"
-            r"\b(?:USD|JPY|EUR|GBP)\s*\d|\d\s*(?:USD|JPY|EUR|GBP)\b|"
-            r"無料|無償|タダ|\bfree\b|\bno\s+charge\b|未定|\bundecided\b",
+            r"(?:\b\d{1,2}:\d{2}\b|\d{1,2}\s*時|午前|午後|深夜|早朝|正午|\b(?:am|pm|jst|utc)\b)",
             re.IGNORECASE,
         ),
     ),
-    # 割合・税率（何% / 消費税率 / what percentage）
     (
+        # 電話番号・メールアドレス・連絡先
         re.compile(
-            r"何\s*[％%]|何パーセント|(?:消費税率|税率|割引率|還元率)(?:は[？?]?$|を教えて)|\bwhat\s+percentage\b",
-            re.IGNORECASE,
-        ),
-        re.compile(r"\d+(?:\.\d+)?\s*(?:[％%]|パーセント|percent\b|割)|0\.\d+|未定|\bundecided\b", re.IGNORECASE),
-    ),
-    # 文字数（何文字 / how many characters / password length）
-    (
-        re.compile(
-            r"何文字|\bhow\s+many\s+characters\b|\bhow\s+long\b[^?\n]{0,40}\bpassword\b",
-            re.IGNORECASE,
-        ),
-        re.compile(r"(?:\d+|[一二三四五六七八九十百]+)\s*(?:文字|字|characters?|chars?)\b", re.IGNORECASE),
-    ),
-    # ピクセル数（何ピクセル / 何px）
-    (
-        re.compile(r"何\s*(?:ピクセル|px)\b|\bhow\s+many\s+pixels\b", re.IGNORECASE),
-        re.compile(r"\d+\s*(?:px|ピクセル|pixels?)\b", re.IGNORECASE),
-    ),
-    # ファイルサイズ上限（ファイル...サイズ / biggest file / maximum upload size）
-    (
-        re.compile(
-            r"ファイル[^？?\n]{0,16}サイズ|(?:上限|最大)サイズ[^？?\n]{0,12}ファイル|"
-            r"\bbiggest\s+file\b|\bmax(?:imum)?\s+(?:file|upload)\s+size\b",
-            re.IGNORECASE,
-        ),
-        re.compile(r"\d+(?:\.\d+)?\s*(?:[KMGT]i?B|bytes?|バイト)\b|無制限|\bunlimited\b", re.IGNORECASE),
-    ),
-    # 曜日（何曜日 / which weekday）
-    (
-        re.compile(
-            r"何曜日|いけない曜日|\b(?:which|what)\s+(?:weekday|day\s+of\s+the\s+week)\b",
+            r"(?:電話番号|携帯番号|携帯電話番号|メールアドレス|\b(?:phone\s+number|email\s+address)\b)",
             re.IGNORECASE,
         ),
         re.compile(
-            r"[月火水木金土日]曜|\b(?:mon|tue|tues|wed|wednes|thu|thur|thurs|fri|sat|satur|sun)(?:day)?s?\b|"
-            r"毎日|平日|週末|\b(?:daily|weekdays?|weekends?)\b",
+            r"(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+|\b0\d{1,4}-\d{1,4}-\d{3,4}\b|"
+            r"電話|メール|\b(?:tel|email|mailto)\b)",
             re.IGNORECASE,
         ),
     ),
-    # 電話番号
     (
-        re.compile(
-            r"(?:電話番号|連絡先番号|内線番号)(?:は[？?]?$|を教えて)|\b(?:phone|telephone|extension)\s+number\b",
-            re.IGNORECASE,
-        ),
-        re.compile(
-            r"(?<!\d)\+?(?:\d[ ()\-‐‑–—]{0,2}){3,14}\d(?!\d)|"
-            r"(?:電話|連絡先|内線).*(?:なし|未登録|非公開|ありません)|\b(?:unlisted|none)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    # メールアドレス
-    (
-        re.compile(r"メールアドレス(?:は[？?]?$|を教えて)|\be-?mail\s+address\b", re.IGNORECASE),
-        re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|メールアドレス.*(?:なし|未登録|ありません)", re.IGNORECASE),
-    ),
-    # 日数・回数・人数・世代数
-    (
-        re.compile(
-            r"何日間?|何回|何人(?:ですか|いますか|まで|[？?]|$)|"
-            r"\bhow\s+many\s+(?:days|generations|calls|requests|people|staff|employees|members|times)\b",
-            re.IGNORECASE,
-        ),
-        re.compile(
-            r"(?:\d+|[一二三四五六七八九十百千万]+)\s*"
-            r"(?:日|日間|営業日|週間|週|か月|ヶ月|カ月|月|年|回|度|リクエスト|件|人|名|世代|"
-            r"generations?|days?|weeks?|months?|years?|calls?|requests?|people|staff|employees|members|times)|"
-            r"ひとり|ふたり|毎日|毎週|毎月|無制限|\bunlimited\b",
-            re.IGNORECASE,
-        ),
+        # 特定役職者名
+        re.compile(r"(店長|市長|社長|院長|校長|創業者|代表者)"),
+        re.compile(r"(?:店長|市長|社長|院長|校長|創業者|代表者)"),
     ),
 )
 
-_JA_TEMPORAL_OR_DEICTIC = frozenset(
-    {
-        "今日", "明日", "昨日", "今週", "来週", "先週", "今月", "来月", "先月",
-        "今年", "来年", "昨年", "去年", "毎日", "毎週", "毎月", "毎年",
-        "現在", "今", "次", "前回", "今回", "私", "僕", "俺", "自分", "うち", "弊社", "当社", "社内",
-        "未登録",
-    }
-)
-_JA_INTERROGATIVE_SEGS = frozenset({"どこ", "どの", "何", "なに", "なん", "誰", "だれ", "いつ", "どれ", "どちら"})
-_JA_META_ATTRS = frozenset(
-    {
-        "名前", "氏名", "名称", "呼び名", "ルール", "決まり", "設定", "方法", "やり方", "手順",
-        "書き方", "付け方", "使い方", "扱い", "意味", "理由", "内容", "詳細", "情報", "一覧",
-        "種類", "値", "測定値", "番号", "型番", "時刻", "時間", "日程", "スケジュール", "場所",
-        "先", "こと", "もの",
-    }
-)
-_JA_CLAUSAL_END_RE = re.compile(
-    r"(?:する|なる|いる|ある|れる|られる|せる|させる|できる|ない|たい|た|だ|いく|くる|おく|みる)$"
-)
-_JA_CLAUSE_PARTICLE_RE = re.compile(r"[がをにでへと]")
-_JA_KANJI_RUN_RE = re.compile(r"[\u3400-\u9fff\u3005-\u3007]+")
-_JA_KATA_RUN_RE = re.compile(r"[\u30a0-\u30ffー]{2,}")
-_JA_ASCII_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]+")
-_JA_GENERIC_KANJI_1 = frozenset({"物", "事", "者", "人", "方", "所", "先", "側", "用", "化", "性", "的"})
-_JA_KANJI_3_SUFFIX = frozenset(
-    {"録", "者", "層", "率", "額", "費", "料", "代", "室", "店", "社", "局", "部", "課", "長", "員", "名", "値", "税"}
-)
-_JA_GENERIC_PREFIX_2 = frozenset({"利用", "使用", "基本", "現在", "標準", "通常", "初期", "最大", "最小", "上限", "下限"})
-_JA_FACET_VALUE_PATTERNS: Tuple[Tuple[re.Pattern[str], re.Pattern[str]], ...] = (
-    (re.compile(r"年齢"), re.compile(r"\d+\s*(?:代|歳|才)")),
-    (
-        re.compile(r"頻度"),
-        re.compile(r"毎日|毎週|毎月|毎年|四半期|半期|週に|月に|年に|日に|(?:\d+|[一二三四五六七八九十]+)(?:回|度)"),
-    ),
-    (re.compile(r"ポート"), re.compile(r"\b\d{2,5}\b")),
-    (re.compile(r"期限|締切|申込|申し込み"), re.compile(r"\d{1,2}\s*月\s*\d{1,2}\s*日|\d+\s*日")),
-)
 
-_EN_META_WORDS = frozenset(
-    {
-        "name", "named", "names", "called", "call", "rule", "rules", "setting", "settings",
-        "policy", "policies", "info", "information", "detail", "details", "value", "values",
-        "tool", "tools", "service", "services", "system", "option", "options", "kind", "type",
-        "way", "method", "format", "thing", "one", "person", "people",
-        "pick", "picked", "chose", "choose", "carry", "carries", "manage", "manages",
-        "serve", "serves", "hold", "holds", "handle", "handles", "store", "stores",
-        "include", "includes", "support", "supported", "minimum", "maximum",
-        "biggest", "largest", "smallest", "current", "currently", "large", "small",
-    }
-)
-_EN_VALUE_NOUN_PATTERNS: Dict[str, re.Pattern[str]] = {
-    "hostname": re.compile(r"\b(?:hostname|host|domain)\b|\b[a-z0-9-]+(?:\.[a-z0-9-]+){2,}\b", re.IGNORECASE),
-    "domain": re.compile(r"\b(?:domain|hostname)\b|\b[a-z0-9-]+(?:\.[a-z0-9-]+){2,}\b", re.IGNORECASE),
-    "region": re.compile(
-        r"\bregion\b|\b[a-z]{2}-(?:north|south|east|west|central)[a-z]*-\d\b",
-        re.IGNORECASE,
-    ),
-    "rate": re.compile(r"\brate\b|\b0\.\d+\b|\d+(?:\.\d+)?\s*%", re.IGNORECASE),
-    "port": re.compile(r"\bport\b|\b:\d{2,5}\b", re.IGNORECASE),
-    "carrier": re.compile(
-        r"\b(?:carrier|courier|ship(?:s|ped|ping|ments?)?|deliver(?:s|ed|y|ies)?|freight|dhl|fedex|ups)\b",
-        re.IGNORECASE,
-    ),
-    "courier": re.compile(
-        r"\b(?:carrier|courier|ship(?:s|ped|ping|ments?)?|deliver(?:s|ed|y|ies)?|freight|dhl|fedex|ups)\b",
-        re.IGNORECASE,
-    ),
-    "color": re.compile(
-        r"\b(?:colou?rs?|red|blue|green|yellow|orange|purple|pink|brown|black|white|gr[ae]y|"
-        r"navy|teal|cyan|magenta|gold|silver|ivory|beige|sand|coral|amber|indigo|violet|crimson|emerald)\b|"
-        r"#[0-9a-f]{3,6}\b",
-        re.IGNORECASE,
-    ),
-    "colors": re.compile(
-        r"\b(?:colou?rs?|red|blue|green|yellow|orange|purple|pink|brown|black|white|gr[ae]y|"
-        r"navy|teal|cyan|magenta|gold|silver|ivory|beige|sand|coral|amber|indigo|violet|crimson|emerald)\b|"
-        r"#[0-9a-f]{3,6}\b",
-        re.IGNORECASE,
-    ),
-}
-_EN_WHICH_HEAD_RE = re.compile(
-    r"^\s*(?:which|what)\s+(?:(?:minimum|maximum|current|default|primary|main|official|shipping|delivery|cloud)\s+)*"
-    r"([A-Za-z][A-Za-z0-9_-]{1,24})\b",
-    re.IGNORECASE,
-)
-_EN_POSSESSIVE_RE = re.compile(
-    r"\b([A-Za-z][A-Za-z0-9_-]+(?:\s+[A-Za-z][A-Za-z0-9_-]+)?)'s\s+([^?.!]+)",
-    re.IGNORECASE,
-)
-
-
-def _is_fact_question(query: str) -> bool:
-    """短文の直接的な事実質問かどうかを判定する（作業依頼・キーワード検索は除外）。"""
+def _is_fact_query(query: str) -> bool:
     q = (query or "").strip()
-    if not q or "\n" in q or "\r" in q or len(q) > 200:
+    if not q or len(q) > 240 or q.count("\n") > 2:
         return False
-    if _CJK_SCRIPT_RE.search(q):
-        if _JA_ACTION_REQ_RE.search(q):
-            return False
-        return bool(_JA_FACT_QUESTION_RE.search(q))
-    if _EN_ACTION_REQ_RE.search(q):
-        return False
-    return bool(_EN_FACT_QUESTION_RE.search(q))
+    return bool(_FACT_QUERY_JA_RE.search(q) or _FACT_QUERY_EN_RE.search(q))
 
 
-def _ascii_ident_matches(ident: str, full_lower: str, full_words: Sequence[str]) -> bool:
-    il = ident.lower()
-    cat_pat = _CATEGORY_INSTANCE_PATTERNS.get(il)
-    if cat_pat is not None and cat_pat.search(full_lower):
+def _is_interrogative_user_chunk(raw_content: str) -> bool:
+    c = str(raw_content or "")
+    if not c.startswith("[user"):
+        return False
+    body = fts_index_text(c).strip()
+    if not body:
         return True
-    if len(il) <= 3:
-        for w in full_words:
-            if w == il or il in re.split(r"[._-]", w):
-                return True
-        return False
-    if il in full_lower:
+    return bool(_INTERROGATIVE_USER_RE.search(body))
+
+
+def _ascii_word_present(word_low: str, text_low: str, ascii_set: set[str]) -> bool:
+    if word_low in ascii_set:
         return True
-    if len(il) >= 5:
-        stem = il[:5]
-        for w in full_words:
-            if w.startswith(stem) or (len(w) >= 5 and il.startswith(w)):
-                return True
-    return False
-
-
-def _ja_segment_stems(seg: str) -> List[str]:
-    """日本語の名詞句セグメントから照合用の語幹候補を抽出する。"""
-    s = seg.strip()
-    s = re.sub(r"^(?:お|ご)", "", s)
-    s = re.sub(r"(?:さん|様|氏|殿|ちゃん|くん)$", "", s)
-    stems: List[str] = []
-    for m in _JA_ASCII_RUN_RE.finditer(s):
-        stems.append(m.group(0).lower())
-    for m in _JA_KATA_RUN_RE.finditer(s):
-        stems.append(m.group(0).lower())
-    for m in _JA_KANJI_RUN_RE.finditer(s):
-        k = m.group(0)
-        if len(k) == 1:
-            if k not in _JA_GENERIC_KANJI_1:
-                stems.append(k)
-        elif len(k) == 2:
-            stems.append(k)
-        elif len(k) == 3:
-            stems.append(k)
-            if k[2] in _JA_KANJI_3_SUFFIX:
-                stems.append(k[:2])
-        else:
-            stems.append(k)
-            if k[:2] not in _JA_GENERIC_PREFIX_2:
-                stems.append(k[:2])
-            else:
-                stems.append(k[-2:])
-    return stems
-
-
-def _ja_segment_matches(seg: str, text: str) -> bool:
-    tl = text.lower()
-    for pat_q, pat_v in _JA_FACET_VALUE_PATTERNS:
-        if pat_q.search(seg) and pat_v.search(text):
+    if any(ch in word_low for ch in ".-+"):
+        return word_low in text_low
+    if len(word_low) >= 4:
+        stem = word_low[:-1] if word_low.endswith("s") else word_low
+        if len(stem) >= 4 and any(w == stem or w.startswith(stem) or stem.startswith(w) for w in ascii_set if len(w) >= 4):
             return True
-    stems = _ja_segment_stems(seg)
-    if not stems:
-        return True
-    return any(st in tl for st in stems)
-
-
-def _extract_ja_entity_facet_segments(query: str) -> Tuple[List[str], bool]:
-    """日本語の『主題 の 属性』質問から実質セグメント列と名前・人物質問フラグを返す。"""
-    q = re.sub(r"[？?。！!]+$", "", query.strip()).strip()
-    asks_name_or_who = bool(re.search(r"の(?:名前|氏名|名称)|誰|だれ", q))
-
-    m_teach = re.search(r"^(.+?)を教えて(?:ください)?$", q)
-    if m_teach:
-        topic = m_teach.group(1).strip()
-    else:
-        q_clean = re.sub(r"(?:ですか|ますか|でしたか|ましたか|だっけ|っけ|かな|かしら)$", "", q).strip()
-        # 主題提示の「は」「って」「とは」で主題部を切り出す
-        m_top = re.match(r"^(.+?)(?:とは|って|は)(.*)$", q_clean)
-        if not m_top:
-            return ([], asks_name_or_who)
-        topic = m_top.group(1).strip()
-
-    if "の" not in topic:
-        return ([], asks_name_or_who)
-
-    raw_parts = [p.strip() for p in topic.split("の") if p.strip()]
-    if len(raw_parts) < 2:
-        return ([], asks_name_or_who)
-
-    # 連体修飾ではなく準体助詞・節を含む「の」（〜するの、〜で避けるべき…）は対象外
-    for idx, part in enumerate(raw_parts[:-1]):
-        if _JA_CLAUSAL_END_RE.search(part) or _JA_CLAUSE_PARTICLE_RE.search(part):
-            return ([], asks_name_or_who)
-    if _JA_CLAUSE_PARTICLE_RE.search(raw_parts[-1]):
-        return ([], asks_name_or_who)
-
-    segs = [
-        p
-        for p in raw_parts
-        if p not in _JA_TEMPORAL_OR_DEICTIC and p not in _JA_INTERROGATIVE_SEGS
-    ]
-    while len(segs) >= 2 and segs[-1] in _JA_META_ATTRS:
-        segs.pop()
-    return (segs, asks_name_or_who)
-
-
-def _en_word_matches(word: str, text_lower: str, text_words: Sequence[str], assertion_text: str) -> bool:
-    wl = word.lower()
-    val_pat = _EN_VALUE_NOUN_PATTERNS.get(wl)
-    if val_pat is not None and (val_pat.search(assertion_text) or val_pat.search(text_lower)):
-        return True
-    cat_pat = _CATEGORY_INSTANCE_PATTERNS.get(wl)
-    if cat_pat is not None and cat_pat.search(text_lower):
-        return True
-    if wl in text_lower:
-        return True
-    if len(wl) >= 4:
-        plen = 4 if len(wl) <= 5 else 5
-        stem = wl[:plen]
-        for tw in text_words:
-            if tw.startswith(stem) or (len(tw) >= 4 and wl.startswith(tw[:4])):
-                return True
     return False
+
+
+def _unit_matches_text(unit: str, text_low: str, ascii_set: set[str]) -> bool:
+    u = unit.strip()
+    if not u:
+        return True
+    u_low = u.lower()
+
+    # 同義語・略語展開チェック
+    syns = _CONCEPT_SYNONYMS.get(u_low) or _CONCEPT_SYNONYMS.get(u)
+    if syns:
+        for s in syns:
+            s_low = s.lower()
+            if s_low.isascii() and s_low.isalpha() and len(s_low) <= 3:
+                if s_low in ascii_set:
+                    return True
+            elif s_low in text_low:
+                return True
+
+    # ASCII 識別子・英単語
+    if u_low.isascii():
+        return _ascii_word_present(u_low, text_low, ascii_set)
+
+    # カタカナ語（部分サフィックス『ジョン』『エンド』の誤一致を防ぐため語全体で照合）
+    if _KATAKANA_RUN_RE.fullmatch(u):
+        if u_low in text_low:
+            return True
+        # 5文字以上の複合カタカナ語は先頭4文字以上の語幹一致も許容（例: ライブラ ↔ ライブラリ）
+        if len(u_low) >= 5 and u_low[:4] in text_low:
+            return True
+        return False
+
+    # 漢字連なり・引用固有表現
+    if u_low in text_low:
+        return True
+    # 3文字以上で末尾に役割・方向接尾辞（担当者→担当、通知先→通知、発行元→発行）が付く名詞
+    if len(u) >= 3 and _KANJI_RUN_RE.fullmatch(u) and u[-1] in "者先元用側内外":
+        stem_k = u[:-1]
+        if len(stem_k) >= 2 and stem_k not in _JA_META_NOUNS and stem_k in text_low:
+            return True
+    # 4文字以上の複合漢字名詞（例: 有効期限、状態管理、災害復旧）は末尾2文字の主辞または同義語で照合
+    if len(u) >= 4 and _KANJI_RUN_RE.fullmatch(u):
+        head_noun = u[-2:]
+        if head_noun not in _JA_META_NOUNS and head_noun in text_low:
+            return True
+        head_syns = _CONCEPT_SYNONYMS.get(head_noun)
+        if head_syns and any(s.lower() in text_low for s in head_syns):
+            return True
+    return False
+
+
+def _extract_content_units(segment: str, *, drop_meta_if_other: bool = True) -> list[str]:
+    """テキスト断片から固有表現・ASCII 語・カタカナ語・漢字名詞を順序付きで抽出する."""
+    s = _JA_TRAILING_BOILERPLATE_RE.sub("", (segment or "").strip())
+    s = _JA_HONORIFIC_SUFFIX_RE.sub("", s)
+    if not s:
+        return []
+
+    units: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        k = tok.lower()
+        if k and k not in seen:
+            seen.add(k)
+            units.append(tok)
+
+    for m in _QUOTED_ENTITY_RE.finditer(s):
+        _add(m.group(1).strip())
+
+    # 引用符内を空白に置換してから残りの語を抽出
+    rem = _QUOTED_ENTITY_RE.sub(" ", s)
+
+    for m in _ASCII_TOKEN_RE.finditer(rem):
+        w = m.group(0)
+        wl = w.lower()
+        if wl in _EN_FTS_STOPWORDS or wl in _EN_GENERIC_QUERY_WORDS:
+            continue
+        if len(w) >= 2:
+            _add(w)
+
+    for m in _KATAKANA_RUN_RE.finditer(rem):
+        _add(m.group(0))
+
+    for m in _KANJI_RUN_RE.finditer(rem):
+        krun = _JA_HONORIFIC_SUFFIX_RE.sub("", m.group(0))
+        if not krun:
+            continue
+        if len(krun) == 1 and krun in _JA_SKIP_1CHAR_KANJI:
+            continue
+        if krun.startswith("何") and len(krun) <= 3:
+            continue
+        _add(krun)
+
+    if drop_meta_if_other and len(units) > 1:
+        non_meta = [u for u in units if u not in _JA_META_NOUNS]
+        if non_meta:
+            units = non_meta
+    return units
+
+
+def _extract_hard_identifiers(query: str) -> list[str]:
+    """質問中に明示された固有名詞・技術識別子（略語・CamelCase・引用名等）を抽出する."""
+    ids: list[str] = []
+    for m in _QUOTED_ENTITY_RE.finditer(query):
+        val = m.group(1).strip()
+        if len(val) >= 2:
+            ids.append(val)
+
+    for m in _ASCII_TOKEN_RE.finditer(query):
+        tok = m.group(0)
+        low = tok.lower()
+        if low in _EN_FTS_STOPWORDS or low in _EN_GENERIC_QUERY_WORDS:
+            continue
+        is_acronym = len(tok) >= 2 and tok.isupper()
+        is_mixed_or_digit = (
+            any(c.isdigit() for c in tok)
+            or any(c in tok for c in "._-")
+            or (any(c.isupper() for c in tok[1:]) and any(c.islower() for c in tok))
+        )
+        # 文頭以外の先頭大文字固有名詞（例: Sentry, Kafka, Helm, Swift, Kotlin, Android, Redis）
+        is_mid_proper = m.start() > 0 and tok[0].isupper() and len(tok) >= 3
+        if is_acronym or is_mixed_or_digit or is_mid_proper:
+            ids.append(tok)
+    return ids
+
+
+def _fts_only_passes_coverage(
+    content: str,
+    q_text: str,
+    q_all_terms: set[str],
+    q_units: list[str],
+    actual_cos: float,
+) -> bool:
+    """ベクトル下限未満（FTS のみヒット）の候補が十分なクエリ内容語カバレッジを持つか判定する."""
+    idx_txt = fts_index_text(content)
+    txt_low = idx_txt.lower()
+    ascii_set = {m.group(0).lower() for m in _ASCII_TOKEN_RE.finditer(idx_txt)}
+
+    # 内容ユニット（カタカナ語全体・漢字名詞・英単語・同義語展開）がある場合はそれでカバレッジ判定
+    if q_units:
+        unit_hits = sum(1 for u in q_units if _unit_matches_text(u, txt_low, ascii_set))
+        if len(q_units) == 1:
+            return unit_hits >= 1
+        if len(q_units) == 2:
+            return unit_hits >= 2 or (unit_hits >= 1 and actual_cos >= 0.80)
+        min_unit_ratio = 0.40 if actual_cos >= 0.80 else 0.50
+        return unit_hits >= 2 and (unit_hits / float(len(q_units))) >= min_unit_ratio
+
+    if not q_all_terms:
+        return True
+    low_clean = strip_fts_punctuation(idx_txt).lower()
+    bi_toks = set(bigram_text(idx_txt).lower().split())
+    matched = sum(1 for t in q_all_terms if t in bi_toks or (len(t) >= 3 and t in low_clean))
+    n_terms = len(q_all_terms)
+    if n_terms == 1:
+        return matched >= 1
+    return matched >= 2 and (matched / float(n_terms)) >= 0.45
+
+
+def _candidate_has_fact_evidence(
+    q_text: str,
+    assertive_text: str,
+    full_turn_text: str,
+    actual_cos: float,
+) -> bool:
+    """事実質問に対し、候補ターンが回答根拠としての裏づけを持つか検証する."""
+    if not assertive_text.strip():
+        return False
+
+    assert_low = assertive_text.lower()
+    full_low = full_turn_text.lower()
+    assert_ascii = {m.group(0).lower() for m in _ASCII_TOKEN_RE.finditer(assertive_text)}
+    full_ascii = {m.group(0).lower() for m in _ASCII_TOKEN_RE.finditer(full_turn_text)}
+
+    # 1. 環境・プラットフォームの排他スコープ検証
+    for q_pat, req_pat, contrast_pat in _EXCLUSIVE_SCOPES:
+        if q_pat.search(q_text):
+            if contrast_pat is None:
+                if not req_pat.search(assertive_text):
+                    return False
+            else:
+                if contrast_pat.search(assertive_text) and not req_pat.search(assertive_text):
+                    return False
+
+    # 2. 質問中に明示された固有名詞・技術識別子がターン全体（質問＋応答）に存在するか検証
+    for ident in _extract_hard_identifiers(q_text):
+        if not _unit_matches_text(ident, full_low, full_ascii):
+            return False
+
+    # 3. 要求される回答値の型（金額・時刻・連絡先・役職名）の検証
+    for q_type_re, ans_evidence_re in _TYPED_FACT_RULES:
+        m_role = q_type_re.search(q_text)
+        if m_role:
+            # 特定役職名ルール（キャプチャグループあり）はその役職語自体を assertive_text に要求
+            if m_role.lastindex and m_role.group(1):
+                if m_role.group(1) not in assertive_text:
+                    return False
+            elif not ans_evidence_re.search(assertive_text):
+                return False
+
+    # 4. 日本語の「主題 の 属性」構造における主題・属性双方の裏づけ検証
+    has_cjk = bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff]", q_text))
+    if has_cjk:
+        cleaned_q = _JA_TRAILING_BOILERPLATE_RE.sub("", q_text.strip())
+        if "の" in cleaned_q:
+            no_parts = [p.strip() for p in cleaned_q.split("の") if p.strip()]
+            if len(no_parts) >= 2:
+                subj_units = _extract_content_units(no_parts[0], drop_meta_if_other=True)
+                # 3段以上（A の B の C）で最終段がメタ名詞のみ（例: 店長の氏名）なら直前段も属性に含める
+                last_units = _extract_content_units(no_parts[-1], drop_meta_if_other=False)
+                if len(no_parts) >= 3 and (not last_units or all(u in _JA_META_NOUNS for u in last_units)):
+                    attr_units = _extract_content_units(" ".join(no_parts[1:]), drop_meta_if_other=True)
+                else:
+                    attr_units = _extract_content_units(no_parts[-1], drop_meta_if_other=True)
+
+                # 主題（Subject）が候補ターン全体（質問＋回答）に存在するか（超高類似度 >=0.91 の言い換えは許容）
+                if subj_units and actual_cos < 0.91:
+                    if not any(_unit_matches_text(u, full_low, full_ascii) for u in subj_units):
+                        return False
+
+                # 質問された属性（Attribute）が主張文（assertive_text）に存在するか
+                if attr_units:
+                    if not any(_unit_matches_text(u, assert_low, assert_ascii) for u in attr_units):
+                        return False
+                return True
+
+        # 「の」を含まない日本語事実質問（例: 「夜間バッチは何時に動く？」）
+        all_ja_units = _extract_content_units(cleaned_q, drop_meta_if_other=True)
+        if all_ja_units and actual_cos < 0.91:
+            if not any(_unit_matches_text(u, assert_low, assert_ascii) for u in all_ja_units):
+                return False
+        return True
+
+    # 5. 英語の事実質問における内容語裏づけ検証
+    en_units = _extract_content_units(q_text, drop_meta_if_other=True)
+    if len(en_units) >= 2 and actual_cos < 0.91:
+        assert_hits = sum(1 for u in en_units if _unit_matches_text(u, assert_low, assert_ascii))
+        full_hits = sum(1 for u in en_units if _unit_matches_text(u, full_low, full_ascii))
+        if assert_hits < 1 or full_hits < max(2, math.ceil(len(en_units) * 0.5)):
+            return False
+    elif len(en_units) == 1 and actual_cos < 0.90:
+        if not _unit_matches_text(en_units[0], assert_low, assert_ascii):
+            return False
+
+    return True
 
 
 def _filter_unsupported_fact_hits(
     conn: Any,
+    strong: list[dict[str, Any]],
+    weak_pool: dict[str, dict[str, Any]],
+    meta_by_id: dict[str, dict[str, Any]],
+    raw_cos_by_id: dict[str, float],
+    kw_by_id: dict[str, float],
+    make_row_fn: Any,
     q_text: str,
-    strong: List[Dict[str, Any]],
-    weak_pool: Dict[str, Dict[str, Any]],
-    records_by_id: Dict[str, Dict[str, Any]],
-    raw_cos_by_id: Dict[str, float],
-    kw_rel_by_id: Dict[str, float],
-    query_vec: Optional[Sequence[float]],
-    make_item_fn: Any,
-    since: Optional[str] = None,
-    until: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """手順 5b: 事実質問に対し、尋ねられた識別子・属性・値型の根拠を欠く候補を弱い候補へ降格する。"""
-    if not strong or not _is_fact_question(q_text):
+) -> list[dict[str, Any]]:
+    """事実質問で裏づけを欠く候補を強い一致から外し weak_pool へ降格する."""
+    if not strong or not _is_fact_query(q_text):
         return strong
 
-    # 強い候補に含まれる turn_id の兄弟行と埋め込みを 1 回の SQL で取得
-    turn_ids = sorted({it["turn_id"] for it in strong if it.get("turn_id")})
-    rows_by_turn: Dict[str, List[Dict[str, Any]]] = {}
-    if turn_ids:
-        try:
-            placeholders = ",".join("?" for _ in turn_ids)
-            fetched = conn.execute(
-                f"""
-                SELECT m.rowid, m.id, m.content, m.timestamp, m.turn_id, mv.embedding
-                FROM memories AS m
-                LEFT JOIN memories_vec AS mv ON mv.rowid = m.rowid
-                WHERE m.turn_id IN ({placeholders})
-                ORDER BY m.rowid ASC
-                """,
-                turn_ids,
-            ).fetchall()
-            for r in fetched:
-                ts = r["timestamp"]
-                if since and ts < since:
-                    continue
-                if until and ts > until:
-                    continue
-                rows_by_turn.setdefault(r["turn_id"], []).append(
-                    {
-                        "rowid": r["rowid"],
-                        "id": r["id"],
-                        "content": r["content"],
-                        "timestamp": ts,
-                        "turn_id": r["turn_id"],
-                        "embedding": r["embedding"],
-                    }
-                )
-        except Exception:
-            return strong
+    turn_cache: dict[str, tuple[str, str]] = {}
 
-    # クエリ側の明示識別子抽出
-    quoted_idents: List[str] = []
-    for m in _QUOTED_IDENT_RE.finditer(q_text):
-        val = next((g for g in m.groups() if g), "")
-        if val:
-            quoted_idents.append(val.strip())
+    def _get_turn_texts(row: dict[str, Any]) -> tuple[str, str]:
+        tid = row.get("turn_id")
+        if tid:
+            if tid not in turn_cache:
+                siblings = get_memories_by_turn_id(conn, str(tid))
+                if not siblings:
+                    siblings = [row]
+                assertive_parts = [
+                    fts_index_text(str(s.get("content", "")))
+                    for s in siblings
+                    if not _is_interrogative_user_chunk(str(s.get("content", "")))
+                ]
+                full_parts = [fts_index_text(str(s.get("content", ""))) for s in siblings]
+                turn_cache[tid] = ("\n".join(assertive_parts), "\n".join(full_parts))
+            return turn_cache[tid]
 
-    universal_ascii_idents: List[str] = []
-    for m in _MIXED_CASE_IDENT_RE.finditer(q_text):
-        universal_ascii_idents.append(m.group(0))
-    for m in _ALNUM_IDENT_RE.finditer(q_text):
-        tok = m.group(0)
-        if not _UNIT_TOKEN_RE.match(tok):
-            universal_ascii_idents.append(tok)
+        raw_c = str(row.get("content", ""))
+        cleaned_c = fts_index_text(raw_c)
+        assert_c = "" if _is_interrogative_user_chunk(raw_c) else cleaned_c
+        return assert_c, cleaned_c
 
-    q_has_cjk = bool(_CJK_SCRIPT_RE.search(q_text))
-    if q_has_cjk:
-        for m in _MID_PROPER_NOUN_RE.finditer(q_text):
-            tok = m.group(0)
-            if tok not in _EN_PROPER_SKIP and tok.lower() not in _EN_STOPWORDS:
-                universal_ascii_idents.append(tok)
-    same_script_ascii_idents: List[str] = []
-    for m in _UPPER_ACRONYM_RE.finditer(q_text):
-        tok = m.group(0)
-        if tok not in _UPPER_SKIP:
-            same_script_ascii_idents.append(tok)
-    if not q_has_cjk:
-        first_space = q_text.strip().find(" ")
-        tail_q = q_text.strip()[first_space + 1 :] if first_space != -1 else ""
-        for m in _MID_PROPER_NOUN_RE.finditer(tail_q):
-            tok = m.group(0)
-            if tok not in _EN_PROPER_SKIP and tok.lower() not in _EN_STOPWORDS:
-                same_script_ascii_idents.append(tok)
-
-    is_procedural = bool(_PROCEDURAL_QUERY_RE.search(q_text))
-    active_typed_rules = (
-        []
-        if is_procedural
-        else [val_re for q_re, val_re in _TYPED_FACT_RULES if q_re.search(q_text)]
-    )
-
-    ja_segs, ja_asks_name_or_who = _extract_ja_entity_facet_segments(q_text) if q_has_cjk else ([], False)
-
-    en_substantive: List[str] = []
-    en_which_head: Optional[str] = None
-    en_poss_pair: Optional[Tuple[List[str], List[str]]] = None
-    if not q_has_cjk:
-        for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", q_text):
-            wl = w.lower()
-            if wl not in _EN_STOPWORDS and wl not in _EN_META_WORDS:
-                if wl not in en_substantive:
-                    en_substantive.append(wl)
-        m_wh = _EN_WHICH_HEAD_RE.search(q_text)
-        if m_wh:
-            cand_h = m_wh.group(1).lower()
-            if cand_h not in _EN_STOPWORDS and cand_h not in _EN_META_WORDS:
-                en_which_head = cand_h
-        m_poss = _EN_POSSESSIVE_RE.search(q_text)
-        if m_poss:
-            owner_w = [
-                w.lower()
-                for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", m_poss.group(1))
-                if w.lower() not in _EN_STOPWORDS
-            ]
-            facet_w = [
-                w.lower()
-                for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", m_poss.group(2))
-                if w.lower() not in _EN_STOPWORDS and w.lower() not in _EN_META_WORDS
-            ]
-            if owner_w and facet_w:
-                en_poss_pair = (owner_w, facet_w)
-
-    turn_decision_cache: Dict[str, bool] = {}
-
-    def _is_supported(item: Dict[str, Any]) -> bool:
-        tid = item.get("turn_id")
-        cache_key = f"turn:{tid}" if tid else f"id:{item['id']}"
-        if cache_key in turn_decision_cache:
-            return turn_decision_cache[cache_key]
-
-        turn_rows = rows_by_turn.get(tid) if tid and tid in rows_by_turn else [item]
-        full_parts: List[str] = []
-        assert_parts: List[str] = []
-        reply_cos_vals: List[float] = []
-
-        has_assistant_row = any(_is_assistant_content(r["content"]) for r in turn_rows)
-
-        for r in turn_rows:
-            raw_c = r["content"]
-            clean_c = fts_index_text(raw_c)
-            full_parts.append(clean_c)
-            is_asst = _is_assistant_content(raw_c)
-            is_user = raw_c.startswith("[user")
-
-            if query_vec is not None and (is_asst or not has_assistant_row):
-                blob = r.get("embedding")
-                if blob is not None:
-                    reply_cos_vals.append(_cos_vecs(query_vec, deserialize_vector(blob)))
-                elif r["id"] in raw_cos_by_id:
-                    reply_cos_vals.append(raw_cos_by_id[r["id"]])
-
-            for sent in _EVIDENCE_SENT_SPLIT_RE.split(clean_c):
-                s_strip = sent.strip()
-                if not s_strip or s_strip.endswith(("?", "？")):
-                    continue
-                if is_asst or not is_user or _DECLARATIVE_USER_RE.search(s_strip):
-                    assert_parts.append(s_strip)
-
-        full_text = " ".join(full_parts)
-        assertion_text = " ".join(assert_parts)
-        full_lower = full_text.lower()
-        full_words = re.findall(r"[a-z0-9][a-z0-9._-]*", full_lower)
-        max_reply_cos = max(reply_cos_vals) if reply_cos_vals else float(item.get("cos_sim", 0.0))
-        cross_script = _is_cross_script(q_text, full_text)
-
-        # 1. 引用識別子・技術識別子・対立環境チェック
-        for qi in quoted_idents:
-            if qi.lower() not in full_lower:
-                turn_decision_cache[cache_key] = False
-                return False
-
-        for ident in universal_ascii_idents:
-            if not _ascii_ident_matches(ident, full_lower, full_words):
-                turn_decision_cache[cache_key] = False
-                return False
-
-        if not cross_script:
-            for ident in same_script_ascii_idents:
-                if not _ascii_ident_matches(ident, full_lower, full_words):
-                    turn_decision_cache[cache_key] = False
-                    return False
-
-        for pat_a, pat_b in _CONTRASTING_PAIRS:
-            q_a, q_b = bool(pat_a.search(q_text)), bool(pat_b.search(q_text))
-            if q_a and not q_b:
-                if pat_b.search(full_text) and not pat_a.search(full_text):
-                    turn_decision_cache[cache_key] = False
-                    return False
-            elif q_b and not q_a:
-                if pat_a.search(full_text) and not pat_b.search(full_text):
-                    turn_decision_cache[cache_key] = False
-                    return False
-
-        # 2. 値型が定まる事実質問の値存在チェック（質問文ではなく平叙の主張文で照合）
-        for val_re in active_typed_rules:
-            if not assertion_text or not val_re.search(assertion_text):
-                turn_decision_cache[cache_key] = False
-                return False
-
-        # 3. 同一文字体系での主題・属性（エンティティ・ファセット）裏づけチェック
-        if not cross_script:
-            if q_has_cjk and len(ja_segs) >= 2:
-                subjects = ja_segs[:-1]
-                facet = ja_segs[-1]
-                subj_hit = any(_ja_segment_matches(s, full_text) for s in subjects)
-                facet_ok = bool(assertion_text) and _ja_segment_matches(facet, assertion_text)
-                facet_lex_in_full = any(st in full_lower for st in _ja_segment_stems(facet))
-                cos_cap = 0.865 if ja_asks_name_or_who else 0.855
-                if subj_hit and not facet_ok and max_reply_cos < cos_cap:
-                    # 主題のみ一致し、尋ねられた属性が主張文に存在しない
-                    turn_decision_cache[cache_key] = False
-                    return False
-                if not subj_hit and (facet_lex_in_full or bool(active_typed_rules)) and max_reply_cos < 0.85:
-                    # 属性語または値型だけ一致し、純粋名詞の主題がまったく一致しない別対象の記録
-                    pure_noun_subj = all(not re.search(r"[\u3040-\u309f]", s) for s in subjects)
-                    if pure_noun_subj:
-                        turn_decision_cache[cache_key] = False
-                        return False
-            elif not q_has_cjk and en_substantive:
-                assert_lower = assertion_text.lower()
-                assert_words = re.findall(r"[a-z0-9][a-z0-9._-]*", assert_lower)
-                if en_which_head and max_reply_cos < 0.855:
-                    if not _en_word_matches(en_which_head, full_lower, full_words, assertion_text):
-                        turn_decision_cache[cache_key] = False
-                        return False
-                if en_poss_pair and max_reply_cos < 0.855:
-                    owner_w, facet_w = en_poss_pair
-                    if any(_en_word_matches(ow, full_lower, full_words, assertion_text) for ow in owner_w):
-                        if not any(_en_word_matches(fw, assert_lower, assert_words, assertion_text) for fw in facet_w):
-                            turn_decision_cache[cache_key] = False
-                            return False
-                if len(en_substantive) >= 2 and max_reply_cos < 0.855:
-                    matched_en = [
-                        w
-                        for w in en_substantive
-                        if _en_word_matches(w, full_lower, full_words, assertion_text)
-                    ]
-                    if not matched_en:
-                        turn_decision_cache[cache_key] = False
-                        return False
-
-        turn_decision_cache[cache_key] = True
-        return True
-
-    kept_strong: List[Dict[str, Any]] = []
-    for it in strong:
-        if _is_supported(it):
-            kept_strong.append(it)
+    kept: list[dict[str, Any]] = []
+    for r in strong:
+        rid = str(r["id"])
+        actual_cos = raw_cos_by_id.get(rid, float(r.get("cos_sim", 0.0)))
+        assert_txt, full_txt = _get_turn_texts(r)
+        if _candidate_has_fact_evidence(q_text, assert_txt, full_txt, actual_cos):
+            kept.append(r)
         else:
-            rid = it["id"]
-            rec = records_by_id.get(rid)
-            if rec is not None:
-                weak_pool[rid] = make_item_fn(rec, raw_cos_by_id.get(rid, 0.0), kw_rel_by_id.get(rid, 0.0))
-            else:
-                weak_pool[rid] = it
-    return kept_strong
+            base = meta_by_id.get(rid, r)
+            weak_pool[rid] = make_row_fn(base, raw_cos_by_id.get(rid, 0.0), kw_by_id.get(rid, 0.0))
+    return kept
 
 
 def hybrid_search(
     conn: Any,
     query: str,
-    cfg: Dict[str, Any],
-    session_id: Optional[str] = None,
-    since: Optional[str] = None,
-    until: Optional[str] = None,
-) -> Dict[str, Any]:
-    """ハイブリッド検索（ベクトル + FTS5 trigram + FTS5 bigram）を実行する。"""
-    if not query or not query.strip():
+    cfg: dict[str, Any],
+    session_id: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> dict[str, Any]:
+    """ベクトル＋FTS5（trigram + bigram）のハイブリッド検索と §5 整形を実行する."""
+    q_max = int(cfg.get("search_query_max_chars", 2000))
+    q_text = (query or "").strip()[:q_max]
+    if not q_text:
         return {"results": [], "pairs": {}, "pairs_omitted": {}}
 
-    max_q = int(cfg.get("search_query_max_chars", 2000))
-    q_text = query[:max_q]
-
     limit = int(cfg.get("search_result_limit", 20))
+    k_fetch = max(1, min(3 * limit, 4096))
     half_life = float(cfg.get("half_life_days", 90))
     bm25_thresh = float(cfg.get("bm25_min_threshold", 0.1))
-    bm25_norm_scale = float(cfg.get("bm25_norm_scale", 8.0))
     min_score = float(cfg.get("min_score", 0.2))
-    vector_min_cos = float(cfg.get("vector_min_cos", 0.815))
-    cross_lang_cos_delta = float(cfg.get("cross_lang_cos_delta", 0.015))
-    vector_min_margin = float(cfg.get("vector_min_margin", 0.015))
-    hybrid_min_cos = float(cfg.get("hybrid_min_cos", 0.795))
-    hybrid_min_bm25 = float(cfg.get("hybrid_min_bm25", 7.0))
-    fts_only_min_bm25 = float(cfg.get("fts_only_min_bm25", 12.0))
-    fts_only_min_cos = float(cfg.get("fts_only_min_cos", 0.75))
+    vector_min_cos = float(cfg.get("vector_min_cos", 0.85))
     rel_ratio = float(cfg.get("relative_min_score_ratio", 0.6))
     min_results = int(cfg.get("min_results", 3))
+    weak_bonus_weight = float(cfg.get("weak_related_bonus", 0.025))
     pair_top_n = int(cfg.get("pair_top_n", 3))
     pair_max_chars = int(cfg.get("pair_max_chars", 3000))
-    version_order_enabled = bool(cfg.get("version_order_enabled", True))
-    reply_sim_enabled = bool(cfg.get("reply_sim_rerank_enabled", False))
-    weak_related_bonus = float(cfg.get("weak_related_bonus", 0.025))
-    fact_evidence_gate = bool(cfg.get("fact_evidence_gate_enabled", True))
+    use_stopwords = bool(cfg.get("fts_stopwords", True))
+    gate_enabled = bool(cfg.get("fact_evidence_gate_enabled", True))
 
-    k = min(4095, max(1, 3 * limit))
-    total_records = count_memories(conn)
-    small_db = total_records <= 2
+    small_db = count_memories(conn) <= 2
+    now = datetime.now(timezone.utc)
 
-    # 1. ベクトル検索
-    query_vec: Optional[List[float]] = None
-    vec_rows: List[Dict[str, Any]] = []
+    # ベクトル検索
+    query_vec: list[float] | None = None
+    vec_rows: list[dict[str, Any]] = []
     try:
         query_vec = embed_query(q_text)
-        vec_rows = search_vector(conn, query_vec, k=k, since=since, until=until)
-    except Exception as exc:
+        vec_rows = search_vector(conn, query_vec, limit=k_fetch, since=since, until=until)
+    except Exception as exc:  # noqa: BLE001
         print(f"Warning: vector search degraded (embed_query failed: {exc})", file=sys.stderr)
         query_vec = None
         vec_rows = []
 
-    # ベクトル背景基準（10 ターン以上の候補があるとき 5 位ターンの cos_sim）
-    baseline_cos = 0.0
-    if vec_rows and vector_min_margin > 0.0:
-        turn_cos: List[float] = []
-        seen_turn_ids: set[str] = set()
-        for r in vec_rows:
-            tid = r.get("turn_id") or r["id"]
-            if tid in seen_turn_ids:
-                continue
-            seen_turn_ids.add(tid)
-            turn_cos.append(cosine_sim_from_l2(r["distance"]))
-        if len(turn_cos) >= 10:
-            baseline_cos = turn_cos[4]
-
-    # 2. FTS 検索（trigram + bigram、それぞれ例外耐性あり）
-    fts_rows: List[Dict[str, Any]] = []
+    # FTS 検索（trigram + bigram）
+    fts_rows: list[dict[str, Any]] = []
     try:
-        fts_rows = search_fts(conn, q_text, limit=k, since=since, until=until)
-    except Exception:
+        try:
+            fts_rows = search_fts(conn, q_text, limit=k_fetch, since=since, until=until, stopwords=use_stopwords)
+        except TypeError:
+            fts_rows = search_fts(conn, q_text, limit=k_fetch, since=since, until=until)
+    except Exception:  # noqa: BLE001
         fts_rows = []
 
-    bi_rows: List[Dict[str, Any]] = []
+    bi_rows: list[dict[str, Any]] = []
     try:
-        bi_rows = search_fts_bigram(conn, q_text, limit=k, since=since, until=until)
-    except Exception:
+        try:
+            bi_rows = search_fts_bigram(conn, q_text, limit=k_fetch, since=since, until=until, stopwords=use_stopwords)
+        except TypeError:
+            bi_rows = search_fts_bigram(conn, q_text, limit=k_fetch, since=since, until=until)
+    except Exception:  # noqa: BLE001
         bi_rows = []
 
-    # 表ごとの最大 -bm25
-    fts_max_abs = max((-float(r["bm25"]) for r in fts_rows), default=0.0)
-    bi_max_abs = max((-float(r["bm25"]) for r in bi_rows), default=0.0)
+    # BM25 正規化（テーブルごとに最大値で正規化し、両方ヒット時は高い方を採用）
+    kw_by_id: dict[str, float] = {}
+    meta_by_id: dict[str, dict[str, Any]] = {}
 
-    # 候補の統合（id ごと）
-    records_by_id: Dict[str, Dict[str, Any]] = {}
-    raw_cos_by_id: Dict[str, float] = {}
-    kw_rel_by_id: Dict[str, float] = {}
-    raw_bm25_by_id: Dict[str, float] = {}
+    for table_rows in (fts_rows, bi_rows):
+        if not table_rows:
+            continue
+        max_abs = max((-float(r["bm25"]) for r in table_rows), default=0.0)
+        for r in table_rows:
+            rid = str(r["id"])
+            meta_by_id.setdefault(rid, r)
+            rel = keyword_relevance(float(r["bm25"]), max_abs, bm25_thresh, small_db=small_db)
+            if rel > kw_by_id.get(rid, 0.0):
+                kw_by_id[rid] = rel
 
+    raw_cos_by_id: dict[str, float] = {}
     for r in vec_rows:
-        rid = r["id"]
-        records_by_id[rid] = r
-        raw_cos_by_id[rid] = cosine_sim_from_l2(r["distance"])
+        rid = str(r["id"])
+        meta_by_id.setdefault(rid, r)
+        raw_cos_by_id[rid] = cosine_sim_from_l2(float(r["distance"]))
 
-    eff_norm_scale = 1.0 if (small_db or query_vec is None) else max(1.0, bm25_norm_scale)
+    # 手順 1 & 2: ベクトル候補下限、スコア計算、min_score フィルタ
+    strong: list[dict[str, Any]] = []
+    weak_pool: dict[str, dict[str, Any]] = {}
 
-    for r in fts_rows:
-        rid = r["id"]
-        if rid not in records_by_id:
-            records_by_id[rid] = r
-        ab = -float(r["bm25"])
-        raw_bm25_by_id[rid] = max(raw_bm25_by_id.get(rid, 0.0), ab)
-        rel = keyword_relevance(r["bm25"], fts_max_abs, bm25_thresh, small_db=small_db, norm_scale=eff_norm_scale)
-        kw_rel_by_id[rid] = max(kw_rel_by_id.get(rid, 0.0), rel)
-
-    for r in bi_rows:
-        rid = r["id"]
-        if rid not in records_by_id:
-            records_by_id[rid] = r
-        ab = -float(r["bm25"])
-        raw_bm25_by_id[rid] = max(raw_bm25_by_id.get(rid, 0.0), ab)
-        rel = keyword_relevance(r["bm25"], bi_max_abs, bm25_thresh, small_db=small_db, norm_scale=eff_norm_scale)
-        kw_rel_by_id[rid] = max(kw_rel_by_id.get(rid, 0.0), rel)
-
-    if not records_by_id:
-        return {"results": [], "pairs": {}, "pairs_omitted": {}}
-
-    now = datetime.datetime.now(datetime.timezone.utc)
-
-    # 手順 1 & 2: vector_min_cos（言語横断補正・背景差・ハイブリッド併用）・スコア計算・min_score
-    strong: List[Dict[str, Any]] = []
-    weak_pool: Dict[str, Dict[str, Any]] = {}
-
-    def _make_item(rec: Dict[str, Any], cos_val: float, kw_val: float) -> Dict[str, Any]:
-        td = compute_time_decay(rec["timestamp"], half_life, now=now)
-        bs = b_session(rec.get("session_id"), session_id)
+    def _make_row(base: dict[str, Any], cos_val: float, kw_val: float) -> dict[str, Any]:
+        td = compute_time_decay(str(base.get("timestamp", "")), half_life, now=now)
+        bs = b_session(base.get("session_id"), session_id)
         sc, fsc = combined_score(cos_val, kw_val, td, bs)
         return {
-            "id": rec["id"],
-            "rowid": rec.get("rowid"),
-            "content": rec["content"],
-            "timestamp": rec["timestamp"],
-            "agent_name": rec.get("agent_name"),
-            "session_id": rec.get("session_id"),
-            "turn_id": rec.get("turn_id"),
-            "cos_sim": cos_val,
-            "keyword_relevance": kw_val,
+            "rowid": base.get("rowid"),
+            "id": base["id"],
+            "content": base["content"],
+            "timestamp": base["timestamp"],
+            "agent_name": base.get("agent_name"),
+            "session_id": base.get("session_id"),
+            "turn_id": base.get("turn_id"),
             "score": sc,
             "filter_score": fsc,
+            "cos_sim": cos_val,
+            "keyword_relevance": kw_val,
             "weak": False,
         }
 
-    for rid, rec in records_by_id.items():
+    q_cov_terms: set[str] = set()
+    q_cov_units: list[str] = []
+    if gate_enabled:
+        q_cov_terms = {t.lower() for t in fts_query_terms(q_text, stopwords=True)} | {
+            t.lower() for t in bigram_query_terms(q_text, stopwords=True)
+        }
+        q_cov_units = _extract_content_units(q_text, drop_meta_if_other=True)
+
+    for rid, base in meta_by_id.items():
         actual_cos = raw_cos_by_id.get(rid, 0.0)
-        kw_val = kw_rel_by_id.get(rid, 0.0)
-        raw_bm25 = raw_bm25_by_id.get(rid, 0.0)
-        has_fts = rid in kw_rel_by_id and kw_val > 0.0
+        kw_val = kw_by_id.get(rid, 0.0)
+        in_vec = rid in raw_cos_by_id
+        in_fts = rid in kw_by_id
 
-        # ベクトル検索が利用不可（モデル未ロード等）のときは FTS のみで従来どおり評価
-        if query_vec is None:
-            item = _make_item(rec, 0.0, kw_val)
-            if item["filter_score"] >= min_score:
-                strong.append(item)
-            else:
-                weak_pool[rid] = item
-            continue
-
-        # 手順 1: ベクトル閾値（言語横断補正）+ 背景差（margin）+ ハイブリッド併用
-        eff_min_cos = (
-            max(0.0, vector_min_cos - cross_lang_cos_delta)
-            if _is_cross_script(q_text, rec["content"])
-            else vector_min_cos
-        )
-        margin_ok = (
-            baseline_cos == 0.0
-            or actual_cos >= 0.85
-            or (actual_cos - baseline_cos) >= vector_min_margin
-        )
-        vec_pass = (rid in raw_cos_by_id) and (actual_cos >= eff_min_cos) and margin_ok
-        hybrid_pass = (
-            (rid in raw_cos_by_id)
-            and (actual_cos >= hybrid_min_cos)
-            and (raw_bm25 >= hybrid_min_bm25)
-            and margin_ok
-        )
-
-        if vec_pass or hybrid_pass:
-            item = _make_item(rec, actual_cos, kw_val)
-            if item["filter_score"] >= min_score:
-                strong.append(item)
-            else:
-                weak_pool[rid] = item
-            continue
-
-        # ベクトル条件を満たさない場合、強い固有語一致（高 BM25 かつ極端に無関係でない）のみ FTS 単独昇格を許可
-        fts_only_pass = (
-            has_fts
-            and (small_db or raw_bm25 >= fts_only_min_bm25)
-            and (actual_cos >= fts_only_min_cos or rid not in raw_cos_by_id)
-        )
-        if fts_only_pass:
-            item = _make_item(rec, 0.0, kw_val)
-            if item["filter_score"] >= min_score:
-                strong.append(item)
-            else:
-                weak_pool[rid] = _make_item(rec, actual_cos, kw_val)
+        # 手順 1: vector_min_cos 未満のベクトル候補は捨てる（FTS ヒット時は cos=0.0 で残る）
+        if in_vec and actual_cos < vector_min_cos:
+            weak_pool[rid] = _make_row(base, actual_cos, kw_val)
+            if not in_fts:
+                continue
+            eff_cos = 0.0
         else:
-            weak_pool[rid] = _make_item(rec, actual_cos, kw_val)
+            eff_cos = actual_cos
 
-    # score 降順（同点は timestamp, id 降順）
-    strong.sort(key=lambda x: (x["score"], x["timestamp"], x["id"]), reverse=True)
+        # FTS のみヒット（eff_cos == 0.0）の場合、部分 N-gram や機能語 1 語の一致による昇格を抑制
+        if gate_enabled and eff_cos == 0.0 and in_fts:
+            if not _fts_only_passes_coverage(
+                str(base.get("content", "")), q_text, q_cov_terms, q_cov_units, actual_cos
+            ):
+                weak_pool[rid] = _make_row(base, actual_cos, kw_val)
+                continue
+
+        row = _make_row(base, eff_cos, kw_val)
+        if row["filter_score"] < min_score:
+            weak_pool[rid] = _make_row(base, actual_cos, kw_val)
+            continue
+        strong.append(row)
+
+    strong.sort(key=lambda r: (r["score"], r.get("timestamp", ""), r.get("id", "")), reverse=True)
 
     # 手順 2b: 返答類似度リランク（既定 off）
-    if reply_sim_enabled and strong:
-        strong = _reply_sim_rerank(conn, strong, query_vec, cfg)
+    strong = _rerank_by_reply_similarity(conn, strong, query_vec, cfg)
 
     # 手順 3: 同じ内容の版の並べ替え
-    if version_order_enabled and strong:
-        strong = _order_versions_newest_first(conn, strong, cfg)
+    strong = _order_versions_newest_first(conn, strong, cfg)
+
+    # 手順 3b: 未登録事実に対する CPU 根拠検証ゲート（裏づけを欠く候補は相対足切り前に weak_pool へ降格）
+    if gate_enabled:
+        strong = _filter_unsupported_fact_hits(
+            conn, strong, weak_pool, meta_by_id, raw_cos_by_id, kw_by_id, _make_row, q_text
+        )
 
     # 手順 4: 相対の足切り
     if strong and rel_ratio > 0.0:
-        max_fsc = max(it["filter_score"] for it in strong)
-        cutoff = max_fsc * rel_ratio
-        kept: List[Dict[str, Any]] = []
-        for it in strong:
-            if it["filter_score"] >= cutoff or it.get("_version_group"):
-                kept.append(it)
+        top_filter = max(float(r["filter_score"]) for r in strong)
+        cutoff = rel_ratio * top_filter
+        kept: list[dict[str, Any]] = []
+        for r in strong:
+            if r.get("_version_group") or float(r["filter_score"]) >= cutoff:
+                kept.append(r)
             else:
-                rid = it["id"]
-                if rid in raw_cos_by_id and raw_cos_by_id[rid] < vector_min_cos:
-                    weak_pool[rid] = _make_item(records_by_id[rid], raw_cos_by_id[rid], kw_rel_by_id.get(rid, 0.0))
-                else:
-                    weak_pool[rid] = it
+                rid = str(r["id"])
+                weak_pool[rid] = _make_row(
+                    meta_by_id[rid], raw_cos_by_id.get(rid, 0.0), kw_by_id.get(rid, 0.0)
+                )
         strong = kept
 
     # 手順 5: 完全に同じ content の集約
     strong = _collapse_identical_content(strong)
 
-    # 手順 5b: 未登録事実への関連記録誤提示を抑止する CPU 根拠検証
-    if fact_evidence_gate and strong:
-        strong = _filter_unsupported_fact_hits(
-            conn,
-            q_text,
-            strong,
-            weak_pool,
-            records_by_id,
-            raw_cos_by_id,
-            kw_rel_by_id,
-            query_vec,
-            _make_item,
-            since=since,
-            until=until,
-        )
-
-    # 手順 6: turn_id ごと最大 2 件 & search_result_limit
-    final_results: List[Dict[str, Any]] = []
-    turn_counts: Dict[str, int] = {}
-    seen_contents: set[str] = set()
-    seen_ids: set[str] = set()
-
-    for it in strong:
-        if len(final_results) >= limit:
-            break
-        tid = it.get("turn_id")
+    # 手順 6: turn_id ごとの 2 件上限と search_result_limit
+    final_results: list[dict[str, Any]] = []
+    turn_counts: dict[str, int] = {}
+    for r in strong:
+        tid = r.get("turn_id")
         if tid is not None:
             if turn_counts.get(tid, 0) >= 2:
                 continue
             turn_counts[tid] = turn_counts.get(tid, 0) + 1
-        final_results.append(it)
-        seen_contents.add(it["content"])
-        seen_ids.add(it["id"])
+        final_results.append(r)
+        if len(final_results) >= limit:
+            break
 
     # 手順 7: 弱い候補による最低件数の補充
     target_min = min(min_results, limit)
-    if target_min > 0 and len(final_results) < target_min and weak_pool:
+    if min_results > 0 and len(final_results) < target_min:
+        existing_ids = {str(r["id"]) for r in final_results}
+        existing_contents = {str(r["content"]) for r in final_results}
         eligible_weak = [
-            it
-            for rid, it in weak_pool.items()
-            if rid not in seen_ids and it["filter_score"] >= 1e-6
+            c
+            for rid, c in weak_pool.items()
+            if rid not in existing_ids and float(c["filter_score"]) >= 1e-6
         ]
-        if eligible_weak:
-            bonuses = _compute_weak_related_bonuses(
-                final_results, eligible_weak, q_text, weak_related_bonus
-            )
-            eligible_weak.sort(
-                key=lambda x: (
-                    x["filter_score"] + bonuses.get(x["id"], 0.0),
-                    x["timestamp"],
-                    x["id"],
-                ),
-                reverse=True,
-            )
-            for wc in eligible_weak:
-                if len(final_results) >= target_min:
-                    break
-                if wc["content"] in seen_contents:
-                    continue
-                tid = wc.get("turn_id")
-                if tid is not None and turn_counts.get(tid, 0) >= 2:
-                    continue
-                w_copy = dict(wc)
-                w_copy["weak"] = True
-                w_copy["_weak"] = True
-                final_results.append(w_copy)
-                seen_contents.add(w_copy["content"])
-                seen_ids.add(w_copy["id"])
-                if tid is not None:
-                    turn_counts[tid] = turn_counts.get(tid, 0) + 1
-
-    # 手順 8: Q-A の往復の選択（weak でない行のみ）
-    pairs: Dict[str, List[Dict[str, Any]]] = {}
-    pairs_omitted: Dict[str, int] = {}
-
-    if pair_top_n > 0 and pair_max_chars > 0:
-        selected_turns: List[str] = []
-        for it in final_results:
-            if it.get("weak") or it.get("_weak"):
-                continue
-            tid = it.get("turn_id")
-            if tid and tid not in selected_turns:
-                selected_turns.append(tid)
-                if len(selected_turns) >= pair_top_n:
-                    break
-
-        total_pair_chars = 0
-        budget_exhausted = False
-        for tid in selected_turns:
-            if budget_exhausted:
+        bonuses = _compute_weak_related_bonuses(final_results, eligible_weak, q_text, weak_bonus_weight)
+        eligible_weak.sort(
+            key=lambda c: (
+                float(c["filter_score"]) + bonuses.get(str(c["id"]), 0.0),
+                str(c.get("timestamp", "")),
+                str(c.get("id", "")),
+            ),
+            reverse=True,
+        )
+        for cand in eligible_weak:
+            if len(final_results) >= target_min:
                 break
-            siblings = get_memories_by_turn_id(conn, tid)
-            if not siblings:
+            content = str(cand["content"])
+            if content in existing_contents:
                 continue
-            # 並び順: [user] → [assistant]/[claude]、各ロール内は rowid 順
-            user_rows = [s for s in siblings if s["content"].startswith("[user")]
-            other_rows = [s for s in siblings if not s["content"].startswith("[user")]
-            ordered = user_rows + other_rows
+            tid = cand.get("turn_id")
+            if tid is not None and turn_counts.get(tid, 0) >= 2:
+                continue
+            cand["weak"] = True
+            cand["_weak"] = True
+            final_results.append(cand)
+            existing_contents.add(content)
+            if tid is not None:
+                turn_counts[tid] = turn_counts.get(tid, 0) + 1
 
-            included: List[Dict[str, Any]] = []
-            for idx, sib in enumerate(ordered):
-                c_len = len(sib["content"])
-                if total_pair_chars + c_len > pair_max_chars:
-                    omitted_count = len(ordered) - idx
-                    pairs_omitted[tid] = omitted_count
-                    budget_exhausted = True
-                    break
-                total_pair_chars += c_len
-                included.append(
-                    {
-                        "id": sib["id"],
-                        "content": sib["content"],
-                        "timestamp": sib["timestamp"],
-                    }
-                )
-            if included:
-                pairs[tid] = included
+    # 手順 8: Q-A 往復の選択（weak は除外）
+    pairs: dict[str, list[dict[str, Any]]] = {}
+    pairs_omitted: dict[str, int] = {}
+    selected_tids: list[str] = []
+    seen_pair_tids: set[str] = set()
+    for r in final_results:
+        if r.get("weak"):
+            continue
+        tid = r.get("turn_id")
+        if tid and tid not in seen_pair_tids:
+            seen_pair_tids.add(tid)
+            selected_tids.append(tid)
+            if len(selected_tids) >= pair_top_n:
+                break
 
-    # 出力用リスト整形
-    cleaned_results: List[Dict[str, Any]] = []
-    for it in final_results:
-        cleaned_results.append(
+    total_chars = 0
+    stop_pairs = False
+    for tid in selected_tids:
+        if stop_pairs:
+            break
+        siblings = get_memories_by_turn_id(conn, tid)
+        added: list[dict[str, Any]] = []
+        omitted = 0
+        for idx, s in enumerate(siblings):
+            clen = len(str(s.get("content", "")))
+            if total_chars + clen > pair_max_chars:
+                omitted = len(siblings) - idx
+                stop_pairs = True
+                break
+            added.append(
+                {
+                    "id": s["id"],
+                    "content": s["content"],
+                    "timestamp": s["timestamp"],
+                }
+            )
+            total_chars += clen
+        if added:
+            pairs[tid] = added
+        if omitted > 0:
+            pairs_omitted[tid] = omitted
+
+    # 内部キーを整理
+    clean_results: list[dict[str, Any]] = []
+    for r in final_results:
+        clean_results.append(
             {
-                "id": it["id"],
-                "content": it["content"],
-                "score": round(float(it["score"]), 4),
-                "filter_score": round(float(it["filter_score"]), 4),
-                "cos_sim": round(float(it["cos_sim"]), 4),
-                "keyword_relevance": round(float(it["keyword_relevance"]), 4),
-                "timestamp": it["timestamp"],
-                "turn_id": it.get("turn_id"),
-                "agent_name": it.get("agent_name"),
-                "session_id": it.get("session_id"),
-                "weak": bool(it.get("weak", False)),
+                "id": r["id"],
+                "content": r["content"],
+                "score": float(r["score"]),
+                "timestamp": r["timestamp"],
+                "turn_id": r.get("turn_id"),
+                "weak": bool(r.get("weak", False)),
+                "agent_name": r.get("agent_name"),
+                "session_id": r.get("session_id"),
+                "filter_score": float(r["filter_score"]),
+                "cos_sim": float(r["cos_sim"]),
+                "keyword_relevance": float(r["keyword_relevance"]),
             }
         )
 
-    return {
-        "results": cleaned_results,
-        "pairs": pairs,
-        "pairs_omitted": pairs_omitted,
-    }
+    return {"results": clean_results, "pairs": pairs, "pairs_omitted": pairs_omitted}
 
 
-# --- レンダリング ---
-
-
-def _fmt_saved(ts: Optional[str]) -> str:
-    """UTC の ISO 8601 タイムスタンプをローカル時刻 'YYYY-MM-DD HH:MM (UTC±hhmm)' に変換する。"""
-    if not ts:
-        return "-"
-    try:
-        s = ts.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.timezone.utc)
-        local_dt = dt.astimezone()
-        offset = local_dt.strftime("%z")  # +0900
-        return f"{local_dt.strftime('%Y-%m-%d %H:%M')} (UTC{offset})"
-    except Exception:
-        return str(ts)
-
-
-def _format_notice_lines(notices: Optional[Sequence[str]]) -> List[str]:
-    if not notices:
-        return []
-    return [f"> ⚠️ N3MC notice: {msg}" for msg in notices if msg]
-
-
-def render_placeholder(text: str, notices: Optional[Sequence[str]] = None) -> str:
-    """結果のないときのプレースホルダー Markdown を生成する。"""
+def render_placeholder(text: str, notices: list[str] | None = None) -> str:
+    """検索結果なしのプレースホルダー（および通知）を描画する."""
     lines = ["# Recalled Memory Context", ""]
-    n_lines = _format_notice_lines(notices)
-    if n_lines:
-        lines.extend(n_lines)
+    if notices:
+        for msg in notices:
+            lines.append(f"> ⚠️ N3MC notice: {msg}")
         lines.append("")
     lines.append(text)
     return "\n".join(lines) + "\n"
@@ -1779,34 +1406,26 @@ def render_placeholder(text: str, notices: Optional[Sequence[str]] = None) -> st
 
 def render_memory_context(
     query: str,
-    data: Dict[str, Any],
-    notices: Optional[Sequence[str]] = None,
+    data: dict[str, Any],
+    notices: list[str] | None = None,
     dedupe_pairs: bool = False,
 ) -> str:
-    """hybrid_search の結果から '# Recalled Memory Context' Markdown を描画する。"""
-    results: List[Dict[str, Any]] = data.get("results") or []
-    pairs: Dict[str, List[Dict[str, Any]]] = data.get("pairs") or {}
-    pairs_omitted: Dict[str, int] = data.get("pairs_omitted") or {}
+    """ハイブリッド検索結果を # Recalled Memory Context Markdown へ整形する."""
+    results: list[dict[str, Any]] = list(data.get("results") or [])
+    pairs: dict[str, list[dict[str, Any]]] = dict(data.get("pairs") or {})
+    pairs_omitted: dict[str, int] = dict(data.get("pairs_omitted") or {})
 
     strong = [r for r in results if not r.get("weak")]
     weak = [r for r in results if r.get("weak")]
 
-    lines: List[str] = ["# Recalled Memory Context"]
-    if query:
-        lines.append(f"Search query: {query}")
-    lines.append("")
-
-    n_lines = _format_notice_lines(notices)
-    if n_lines:
-        lines.extend(n_lines)
+    lines = ["# Recalled Memory Context", f"Search query: {query}", ""]
+    if notices:
+        for msg in notices:
+            lines.append(f"> ⚠️ N3MC notice: {msg}")
         lines.append("")
 
-    if not strong and not weak:
-        lines.append(NO_RESULTS)
-        return "\n".join(lines) + "\n"
-
-    idx = 0
-    shown_id_to_num: Dict[str, int] = {}
+    shown_num_by_id: dict[str, int] = {}
+    counter = 0
 
     if strong:
         lines.append("## Top matches (use these to answer the question)")
@@ -1816,14 +1435,14 @@ def render_memory_context(
         )
         lines.append("")
         for r in strong:
-            idx += 1
-            shown_id_to_num[r["id"]] = idx
+            counter += 1
+            shown_num_by_id[str(r["id"])] = counter
             agent = r.get("agent_name") or "-"
-            turn_part = f" turn={r['turn_id']}" if r.get("turn_id") else ""
+            tid_part = f" turn={r['turn_id']}" if r.get("turn_id") else ""
             lines.append(
-                f"## [{idx}] score={float(r['score']):.4f} saved={_fmt_saved(r.get('timestamp'))} {agent}{turn_part}"
+                f"## [{counter}] score={float(r['score']):.4f} saved={_fmt_saved(str(r.get('timestamp', '')))} {agent}{tid_part}"
             )
-            lines.append(r["content"])
+            lines.append(str(r.get("content", "")))
             lines.append("")
     else:
         lines.append(NO_RESULTS)
@@ -1833,44 +1452,41 @@ def render_memory_context(
         lines.append("## Possibly related (weak matches — may be unrelated)")
         lines.append("")
         for r in weak:
-            idx += 1
+            counter += 1
             agent = r.get("agent_name") or "-"
-            turn_part = f" turn={r['turn_id']}" if r.get("turn_id") else ""
+            tid_part = f" turn={r['turn_id']}" if r.get("turn_id") else ""
             lines.append(
-                f"## [{idx}] score={float(r['score']):.4f} saved={_fmt_saved(r.get('timestamp'))} {agent}{turn_part}"
+                f"## [{counter}] score={float(r['score']):.4f} saved={_fmt_saved(str(r.get('timestamp', '')))} {agent}{tid_part}"
             )
-            lines.append(r["content"])
+            lines.append(str(r.get("content", "")))
             lines.append("")
 
-    # Q-A 往復セクション（pairs または pairs_omitted がある turn_id）
-    pair_tids: List[str] = []
-    for tid in pairs.keys():
-        if tid not in pair_tids:
-            pair_tids.append(tid)
-    for tid in pairs_omitted.keys():
-        if tid not in pair_tids:
-            pair_tids.append(tid)
+    all_pair_tids = list(pairs.keys())
+    for tid in pairs_omitted:
+        if tid not in pairs:
+            all_pair_tids.append(tid)
 
-    if pair_tids:
+    if all_pair_tids:
         lines.append("## Previous matching Q-A exchanges (supplementary context)")
         lines.append("")
-        for tid in pair_tids:
-            siblings = pairs.get(tid) or []
-            if siblings:
-                saved_str = _fmt_saved(siblings[0].get("timestamp"))
-                lines.append(f"### turn_id: {tid} saved={saved_str}")
-            else:
-                lines.append(f"### turn_id: {tid}")
-            for sib in siblings:
-                if dedupe_pairs and sib["id"] in shown_id_to_num:
-                    lines.append(f"_(shown above as [{shown_id_to_num[sib['id']]}])_")
+        for tid in all_pair_tids:
+            rows = pairs.get(tid, [])
+            saved_part = (
+                f" saved={_fmt_saved(str(rows[0].get('timestamp', '')))}"
+                if rows
+                else ""
+            )
+            lines.append(f"### turn_id: {tid}{saved_part}")
+            for row in rows:
+                rid = str(row.get("id", ""))
+                if dedupe_pairs and rid in shown_num_by_id:
+                    lines.append(f"_(shown above as [{shown_num_by_id[rid]}])_")
                 else:
-                    lines.append(sib["content"])
-            omitted = pairs_omitted.get(tid, 0)
-            if omitted > 0:
+                    lines.append(str(row.get("content", "")))
+            if tid in pairs_omitted and pairs_omitted[tid] > 0:
                 lines.append(
-                    f"_({omitted} more chunk(s) of this exchange omitted. Full text: "
-                    f"`python -m n3memorycore_free_antigravity.n3memory --show-turn {tid}`)_"
+                    f"_({pairs_omitted[tid]} more chunk(s) of this exchange omitted. "
+                    f"Full text: `python -m n3memorycore_free_antigravity.n3memory --show-turn {tid}`)_"
                 )
             lines.append("")
 

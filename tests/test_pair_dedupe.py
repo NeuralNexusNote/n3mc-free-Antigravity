@@ -1,4 +1,4 @@
-"""Layer 5: 往復の重複省略・同一 content 集約のテスト（モデル不要）。"""
+"""Layer 5: 往復重複抑止・同一 content 集約テスト（§7 test_pair_dedupe.py）."""
 
 from __future__ import annotations
 
@@ -8,76 +8,75 @@ from n3memorycore_free_antigravity.core.processor import (
 )
 
 
-def test_pair_dedupe_enabled_and_disabled():
+def test_no_chunk_twice():
     data = {
         "results": [
             {
-                "id": "rec-1",
-                "content": "[user] 質問です",
-                "score": 0.91,
-                "timestamp": "2026-11-13T01:00:00+00:00",
-                "turn_id": "turn-1",
-                "agent_name": "antigravity",
+                "id": "r1",
+                "content": "[user] データベースは PostgreSQL にする",
+                "score": 0.85,
+                "timestamp": "2026-11-22T06:58:00+00:00",
+                "turn_id": "t1",
                 "weak": False,
+                "agent_name": "antigravity",
             }
         ],
         "pairs": {
-            "turn-1": [
-                {"id": "rec-1", "content": "[user] 質問です", "timestamp": "2026-11-13T01:00:00+00:00"},
-                {"id": "rec-2", "content": "[assistant] 回答です", "timestamp": "2026-11-13T01:00:05+00:00"},
+            "t1": [
+                {"id": "r1", "content": "[user] データベースは PostgreSQL にする", "timestamp": "2026-11-22T06:58:00+00:00"},
+                {"id": "r2", "content": "[assistant] 了解しました。", "timestamp": "2026-11-22T06:58:01+00:00"},
             ]
         },
         "pairs_omitted": {},
     }
-
-    md_dedup = render_memory_context("質問", data, dedupe_pairs=True)
+    md_dedup = render_memory_context("DB", data, dedupe_pairs=True)
     assert "_(shown above as [1])_" in md_dedup
-    assert "[assistant] 回答です" in md_dedup
-    assert md_dedup.count("[user] 質問です") == 1
+    assert md_dedup.count("データベースは PostgreSQL にする") == 1
+    assert "[assistant] 了解しました。" in md_dedup
 
-    md_full = render_memory_context("質問", data, dedupe_pairs=False)
-    assert "_(shown above as [1])_" not in md_full
-    assert md_full.count("[user] 質問です") == 2
+    md_dup = render_memory_context("DB", data, dedupe_pairs=False)
+    assert "_(shown above as [1])_" not in md_dup
+    assert md_dup.count("データベースは PostgreSQL にする") == 2
 
 
-def test_collapse_identical_content_preserves_rank_and_takes_newest_metadata():
-    older_top = {
-        "id": "id-old",
-        "rowid": 1,
-        "content": "同じ内容のテキスト",
-        "timestamp": "2026-01-01T00:00:00+00:00",
-        "turn_id": "turn-old",
-        "session_id": "sess-old",
-        "agent_name": "claude-code",
-        "score": 0.95,
-        "filter_score": 0.96,
-        "cos_sim": 0.98,
-        "keyword_relevance": 0.91,
-    }
-    newer_lower = {
-        "id": "id-new",
-        "rowid": 9,
-        "content": "同じ内容のテキスト",
-        "timestamp": "2026-06-01T00:00:00+00:00",
-        "turn_id": "turn-new",
-        "session_id": "sess-new",
-        "agent_name": "antigravity",
-        "score": 0.60,
-        "filter_score": 0.70,
-        "cos_sim": 0.80,
-        "keyword_relevance": 0.40,
-    }
-    collapsed = _collapse_identical_content([older_top, newer_lower])
-    assert len(collapsed) == 1
-    row = collapsed[0]
-    # 順位の値は上の位置のまま
-    assert row["score"] == 0.95
-    assert row["filter_score"] == 0.96
-    assert row["cos_sim"] == 0.98
-    assert row["keyword_relevance"] == 0.91
-    # それ以外は新しい記録から
-    assert row["id"] == "id-new"
-    assert row["rowid"] == 9
-    assert row["turn_id"] == "turn-new"
-    assert row["session_id"] == "sess-new"
+def test_collapsing_identical_content():
+    rows = [
+        {
+            "id": "old-id",
+            "rowid": 1,
+            "content": "same body",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "turn_id": "t-old",
+            "session_id": "s-old",
+            "agent_name": "old-agent",
+            "score": 0.9,
+            "filter_score": 0.95,
+            "cos_sim": 0.96,
+            "keyword_relevance": 0.8,
+        },
+        {
+            "id": "new-id",
+            "rowid": 5,
+            "content": "same body",
+            "timestamp": "2026-02-01T00:00:00+00:00",
+            "turn_id": "t-new",
+            "session_id": "s-new",
+            "agent_name": "antigravity",
+            "score": 0.5,
+            "filter_score": 0.6,
+            "cos_sim": 0.7,
+            "keyword_relevance": 0.2,
+        },
+    ]
+    out = _collapse_identical_content(rows)
+    assert len(out) == 1
+    row = out[0]
+    assert row["id"] == "new-id"
+    assert row["turn_id"] == "t-new"
+    assert row["session_id"] == "s-new"
     assert row["agent_name"] == "antigravity"
+    assert row["rowid"] == 5
+    assert row["score"] == 0.9
+    assert row["filter_score"] == 0.95
+    assert row["cos_sim"] == 0.96
+    assert row["keyword_relevance"] == 0.8
