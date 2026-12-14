@@ -170,7 +170,14 @@ class TestExclusion:
         assert n3mc_hook.main() == 0
         out = capsys.readouterr().out
         assert exclusion.EXCLUSION_NOTICE in out
-        assert not Path(n3mc_hook.AUDIT_LOG).exists()
+        # 拒否されたユーザー本文が監査ログ本文に漏れていないこと（マーカー書き込み失敗時のメタデータ行のみ許容）
+        if Path(n3mc_hook.AUDIT_LOG).exists():
+            audit_lines = [
+                json.loads(ln)
+                for ln in Path(n3mc_hook.AUDIT_LOG).read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            assert all(r.get("stage") == "exclusion_write_failed" and "payload" not in r for r in audit_lines)
 
         # 同じターンの Stop 応答も除外される
         ev2 = json.dumps(
@@ -178,7 +185,10 @@ class TestExclusion:
         )
         monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(ev2.encode("utf-8")), encoding="utf-8"))
         assert n3mc_stop_hook.main() == 0
-        assert not Path(n3mc_stop_hook.AUDIT_LOG).exists()
+        if Path(n3mc_stop_hook.AUDIT_LOG).exists():
+            audit_text = Path(n3mc_stop_hook.AUDIT_LOG).read_text(encoding="utf-8")
+            assert "秘密の返答" not in audit_text
+            assert "この会話は保存しないでください" not in audit_text
 
         # 返答文中の "Never store it in plain text." では応答を落とさない
         n3memory._write_turn_id("ex-2", "normal-tid")
@@ -286,8 +296,16 @@ class TestExclusion:
         assert n3mc_stop_hook.main() == 0
         capsys.readouterr()
 
-        # Stop 監査行が書かれておらず、DB にも秘密応答が保存されていないこと
-        assert not Path(n3mc_stop_hook.AUDIT_LOG).exists()
+        # Stop 監査本文に秘密応答が書かれておらず、DB にも秘密応答が保存されていないこと
+        # （長いパス環境等でマーカー単独書き込みが失敗した場合でも本文なしメタデータ行のみ許容）
+        if Path(n3mc_stop_hook.AUDIT_LOG).exists():
+            audit_lines = [
+                json.loads(ln)
+                for ln in Path(n3mc_stop_hook.AUDIT_LOG).read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            assert all("payload" not in r and "raw" not in r for r in audit_lines)
+            assert secret_reply not in Path(n3mc_stop_hook.AUDIT_LOG).read_text(encoding="utf-8")
         conn = get_connection(n3memory.DB_PATH)
         rows = [r[0] for r in conn.execute("SELECT content FROM memories").fetchall()]
         conn.close()

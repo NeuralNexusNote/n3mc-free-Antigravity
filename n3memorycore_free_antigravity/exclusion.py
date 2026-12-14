@@ -323,6 +323,30 @@ def skip_marker_path(session_id: str | None, turn_id: str | None, memory_dir: st
     return os.path.join(mdir, f"skip_{digest}")
 
 
+def compact_skip_marker_path(session_id: str | None, turn_id: str | None, memory_dir: str | None = None) -> str:
+    """長いパス環境向けの短い除外マーカー `.memory/x_<sha256[:12]>` のパスを返す."""
+    mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+    raw = f"{session_id or ''}\x00{turn_id or ''}".encode("utf-8", errors="replace")
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    return os.path.join(mdir, f"x_{digest}")
+
+
+def session_exclusion_flag_path(session_id: str | None, memory_dir: str | None = None) -> str:
+    """セッション単位の未確定除外フラグ `.memory/xe_<sha256[:12]>` のパスを返す."""
+    mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+    raw = (session_id or "").encode("utf-8", errors="replace")
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    return os.path.join(mdir, f"xe_{digest}")
+
+
+def disconnected_marker_path(session_id: str | None, turn_id: str | None, memory_dir: str | None = None) -> str:
+    """接続不通ターンのマーカー `.memory/d_<sha256[:16]>` のパスを返す."""
+    mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+    raw = f"{session_id or ''}\x00{turn_id or ''}".encode("utf-8", errors="replace")
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    return os.path.join(mdir, f"d_{digest}")
+
+
 def write_skip_marker(session_id: str | None, turn_id: str | None, memory_dir: str | None = None) -> bool:
     """除外マーカーを作成する. 成功すれば True."""
     try:
@@ -336,13 +360,98 @@ def write_skip_marker(session_id: str | None, turn_id: str | None, memory_dir: s
         return False
 
 
+def write_compact_skip_marker(session_id: str | None, turn_id: str | None, memory_dir: str | None = None) -> bool:
+    """短い補助除外マーカーを作成する. 成功すれば True."""
+    try:
+        mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+        os.makedirs(mdir, exist_ok=True)
+        path = compact_skip_marker_path(session_id, turn_id, memory_dir=mdir)
+        with open(path, "wb"):
+            pass
+        return True
+    except OSError:
+        return False
+
+
+def write_session_exclusion_flag(session_id: str | None, memory_dir: str | None = None) -> bool:
+    """セッション単位の未確定除外フラグを作成する."""
+    try:
+        mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+        os.makedirs(mdir, exist_ok=True)
+        path = session_exclusion_flag_path(session_id, memory_dir=mdir)
+        with open(path, "wb"):
+            pass
+        return True
+    except OSError:
+        return False
+
+
+def clear_session_exclusion_flag(session_id: str | None, memory_dir: str | None = None) -> None:
+    """セッション単位の未確定除外フラグおよび空 turn_id の補助マーカーを削除する."""
+    mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+    for p in (
+        session_exclusion_flag_path(session_id, memory_dir=mdir),
+        compact_skip_marker_path(session_id, "", memory_dir=mdir),
+        skip_marker_path(session_id, "", memory_dir=mdir),
+    ):
+        try:
+            if os.path.exists(p):
+                os.unlink(p)
+        except OSError:
+            pass
+
+
+def write_disconnected_marker(session_id: str | None, turn_id: str | None, memory_dir: str | None = None) -> bool:
+    """接続不通ターンマーカーを作成する."""
+    try:
+        mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+        os.makedirs(mdir, exist_ok=True)
+        path = disconnected_marker_path(session_id, turn_id, memory_dir=mdir)
+        with open(path, "wb"):
+            pass
+        return True
+    except OSError:
+        return False
+
+
+def clear_disconnected_marker(session_id: str | None, turn_id: str | None, memory_dir: str | None = None) -> None:
+    """接続不通ターンマーカーを削除する."""
+    try:
+        p = disconnected_marker_path(session_id, turn_id, memory_dir=memory_dir)
+        if os.path.exists(p):
+            os.unlink(p)
+    except OSError:
+        pass
+
+
+def is_turn_disconnected(session_id: str | None, turn_id: str | None, memory_dir: str | None = None) -> bool:
+    """指定された (session_id, turn_id) が接続不通（監査のみ）ターンか判定する."""
+    if isinstance(turn_id, str) and turn_id.startswith("disconnected-"):
+        return True
+    mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+    try:
+        if os.path.exists(disconnected_marker_path(session_id, turn_id, memory_dir=mdir)):
+            return True
+        if not turn_id and os.path.exists(disconnected_marker_path(session_id, "", memory_dir=mdir)):
+            return True
+    except OSError:
+        return False
+    return False
+
+
 def is_turn_excluded(session_id: str | None, turn_id: str | None, memory_dir: str | None = None) -> bool:
     """指定された (session_id, turn_id) が除外対象か判定する."""
     if isinstance(turn_id, str) and turn_id.startswith("skip-"):
         return True
+    mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
     try:
-        path = skip_marker_path(session_id, turn_id, memory_dir=memory_dir)
-        return os.path.exists(path)
+        if os.path.exists(skip_marker_path(session_id, turn_id, memory_dir=mdir)):
+            return True
+        if os.path.exists(compact_skip_marker_path(session_id, turn_id, memory_dir=mdir)):
+            return True
+        if not turn_id and os.path.exists(session_exclusion_flag_path(session_id, memory_dir=mdir)):
+            return True
+        return False
     except OSError:
         return False
 
@@ -525,3 +634,231 @@ def extract_stop_reply_text(payload: dict[str, Any]) -> str:
     if not isinstance(tpath, str) or not tpath:
         return ""
     return _extract_ag_stop_reply(tpath) if is_ag else _extract_cc_stop_reply(tpath)
+
+
+_USER_REQUEST_TAG_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL)
+
+
+def _clean_ag_user_content(content: str) -> str:
+    s = content or ""
+    m = _USER_REQUEST_TAG_RE.search(s)
+    if m:
+        s = m.group(1)
+    else:
+        meta_idx = s.find("<ADDITIONAL_METADATA>")
+        if meta_idx != -1:
+            s = s[:meta_idx]
+    return strip_leading_system_reminders(s).strip()
+
+
+def _load_full_step_content_ex(transcript_path: str, step_index: Any) -> str | None:
+    full_path = os.path.join(os.path.dirname(os.path.abspath(transcript_path)), "transcript_full.jsonl")
+    if not os.path.isfile(full_path):
+        return None
+    try:
+        for fln in _read_tail_lines_lf(full_path):
+            try:
+                fobj = json.loads(fln)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(fobj, dict) and fobj.get("step_index") == step_index:
+                fc = fobj.get("content")
+                if isinstance(fc, str):
+                    return fc
+    except OSError:
+        return None
+    return None
+
+
+def _extract_ag_turn_user_input(transcript_path: str, *, for_previous_turn: bool = False) -> tuple[str | None, bool]:
+    """Antigravity の transcript.jsonl から対象ターンの USER_INPUT 本文を抽出する."""
+    if not os.path.isfile(transcript_path):
+        return None, False
+    rows: list[dict[str, Any]] = []
+    try:
+        for ln in _read_tail_lines_lf(transcript_path):
+            try:
+                obj = json.loads(ln)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
+    except OSError:
+        return None, False
+
+    user_indices = [i for i, r in enumerate(rows) if r.get("type") == "USER_INPUT"]
+    if for_previous_turn:
+        if len(user_indices) < 2:
+            return None, False
+        target_row = rows[user_indices[-2]]
+    else:
+        if not user_indices:
+            return None, False
+        target_row = rows[user_indices[-1]]
+
+    content = target_row.get("content")
+    trunc = target_row.get("truncated_fields")
+    if isinstance(trunc, list) and "content" in trunc:
+        full_c = _load_full_step_content_ex(transcript_path, target_row.get("step_index"))
+        if full_c is not None:
+            content = full_c
+    if not isinstance(content, str):
+        return "", True
+    return _clean_ag_user_content(content), True
+
+
+def _extract_cc_turn_user_input(transcript_path: str, *, for_previous_turn: bool = False) -> tuple[str | None, bool]:
+    """Claude Code 形式の transcript_path から対象ターンのユーザー発言を抽出する."""
+    if not os.path.isfile(transcript_path):
+        return None, False
+    entries: list[dict[str, Any]] = []
+    try:
+        for ln in _read_tail_lines_lf(transcript_path):
+            try:
+                obj = json.loads(ln)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(obj, dict):
+                entries.append(obj)
+    except OSError:
+        return None, False
+
+    user_texts: list[str] = []
+    for e in entries:
+        if e.get("isSidechain") or e.get("isMeta"):
+            continue
+        if e.get("type") != "user":
+            continue
+        msg = e.get("message")
+        c = msg.get("content") if isinstance(msg, dict) else e.get("content")
+        if isinstance(c, list) and c and all(isinstance(p, dict) and p.get("type") == "tool_result" for p in c):
+            continue
+        txt = strip_leading_system_reminders(strip_images(c)).strip()
+        if txt:
+            user_texts.append(txt)
+
+    if for_previous_turn:
+        if len(user_texts) < 2:
+            return None, False
+        return user_texts[-2], True
+    if not user_texts:
+        return None, False
+    return user_texts[-1], True
+
+
+def extract_turn_user_input(
+    payload: dict[str, Any], *, for_previous_turn: bool = False
+) -> tuple[str | None, bool]:
+    """ペイロードの transcriptPath/transcript_path から対象ターンのユーザー発言を抽出する."""
+    if not isinstance(payload, dict):
+        return None, False
+    is_ag = is_antigravity_payload(payload)
+    tpath = payload.get("transcriptPath") if is_ag else payload.get("transcript_path")
+    if not isinstance(tpath, str) or not tpath:
+        return None, False
+    return (
+        _extract_ag_turn_user_input(tpath, for_previous_turn=for_previous_turn)
+        if is_ag
+        else _extract_cc_turn_user_input(tpath, for_previous_turn=for_previous_turn)
+    )
+
+
+def has_unverified_exclusion_failure(
+    session_id: str | None,
+    *,
+    memory_dir: str | None = None,
+    notices_file: str | None = None,
+    audit_log: str | None = None,
+) -> bool:
+    """除外状態の書き込み失敗が未解消のまま残っているか判定する."""
+    mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+    try:
+        if os.path.exists(session_exclusion_flag_path(session_id, memory_dir=mdir)):
+            return True
+    except OSError:
+        pass
+
+    nfile = notices_file if notices_file is not None else os.path.join(mdir, "notices.json")
+    try:
+        if os.path.isfile(nfile):
+            with open(nfile, "r", encoding="utf-8", errors="replace") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and "exclusion_write_failed" in data:
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+
+    alog = audit_log if audit_log is not None else os.path.join(mdir, "audit.log")
+    try:
+        if os.path.isfile(alog):
+            tail = _read_tail_lines_lf(alog)[-20:]
+            for ln in reversed(tail):
+                try:
+                    obj = json.loads(ln)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("stage") == "exclusion_write_failed":
+                    return True
+                if obj.get("hook") == "PreInvocation" and "payload" in obj:
+                    return False
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def evaluate_turn_exclusion(
+    payload: dict[str, Any] | None,
+    session_id: str | None,
+    raw_turn_id: str | None,
+    *,
+    reply_text: str | None = None,
+    for_previous_turn: bool = False,
+    memory_dir: str | None = None,
+    notices_file: str | None = None,
+    audit_log: str | None = None,
+) -> tuple[bool, str]:
+    """Stop 監査前・保存前・次回前回答補完前の共通除外判定ゲート.
+
+    Returns:
+        (should_exclude, reason)
+        reason は "" / "turn_excluded" / "user_refusal_or_secret" / "reply_secret" /
+        "unverified_exclusion" / "unverified_turn" のいずれか。
+    """
+    mdir = memory_dir if memory_dir is not None else paths.MEMORY_DIR
+    if is_turn_excluded(session_id, raw_turn_id, memory_dir=mdir):
+        return True, "turn_excluded"
+
+    p_dict = payload if isinstance(payload, dict) else {}
+
+    # 同一ターンの USER_INPUT を transcript から抽出し、ユーザー発言に対して拒否・秘密を評価
+    turn_user_text, transcript_verified = extract_turn_user_input(
+        p_dict, for_previous_turn=for_previous_turn
+    )
+    if turn_user_text:
+        if is_save_refusal(turn_user_text) or has_secrets(turn_user_text):
+            return True, "user_refusal_or_secret"
+
+    # Stop ペイロード自体の lastUserInput 拒否・イベント秘密チェック
+    if not for_previous_turn and p_dict and current_event_excluded(p_dict):
+        return True, "user_refusal_or_secret"
+
+    # 応答本文に対しては資格情報のみ検査（一般的な禁止表現は拒否扱いしない）
+    rtxt = reply_text if reply_text is not None else extract_stop_reply_text(p_dict)
+    if rtxt and has_secrets(rtxt):
+        return True, "reply_secret"
+
+    # ターンおよび除外状態を検証できない場合は安全側に倒して本文の記録を見送る
+    if not transcript_verified:
+        if has_unverified_exclusion_failure(
+            session_id, memory_dir=mdir, notices_file=notices_file, audit_log=audit_log
+        ):
+            return True, "unverified_exclusion"
+        if not for_previous_turn and raw_turn_id is None:
+            is_ag = is_antigravity_payload(p_dict)
+            tpath = p_dict.get("transcriptPath") if is_ag else p_dict.get("transcript_path")
+            if isinstance(tpath, str) and tpath.strip():
+                return True, "unverified_turn"
+
+    return False, ""

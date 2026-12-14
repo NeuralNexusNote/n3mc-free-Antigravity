@@ -413,11 +413,15 @@ class TestInit:
         assert any(e.get("command") is None for e in pre_entries)
         own = [e for e in pre_entries if isinstance(e.get("command"), str)]
         assert len(own) == 1 and own[0]["timeout"] == 120
-        assert not own[0]["command"].startswith('"')
+        expected_hook_cmd = n3memory.shell_path(str(fake_scripts / "n3mc-free-antigravity-hook.exe"))
+        assert own[0]["command"] == expected_hook_cmd
 
-        # shell_path のエスケープ検証
-        assert n3memory.shell_path("C:/Tools/hook.exe") == "C:/Tools/hook.exe"
-        quoted = n3memory.shell_path("C:/Users/O'Brien/$a`b/hook.exe")
+        # 特殊文字の有無を固定したケースで shell_path の引用処理を検証（引用処理は弱めない）
+        plain_path = "C:/Tools/Scripts/n3mc-free-antigravity-hook.exe"
+        special_path = "C:/Tools/dir!special/O'Brien/$a`b/hook.exe"
+        assert n3memory.shell_path(plain_path) == plain_path
+        assert not n3memory.shell_path(plain_path).startswith('"')
+        quoted = n3memory.shell_path(special_path)
         assert quoted.startswith('"') and quoted.endswith('"')
         assert "\\$" in quoted and "\\`" in quoted
 

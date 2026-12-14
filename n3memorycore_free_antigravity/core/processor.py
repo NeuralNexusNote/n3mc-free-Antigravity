@@ -369,6 +369,8 @@ def _rerank_by_reply_similarity(
     results: list[dict[str, Any]],
     query_vec: list[float] | None,
     cfg: dict[str, Any],
+    since: str | None = None,
+    until: str | None = None,
 ) -> list[dict[str, Any]]:
     if not results or query_vec is None or not cfg.get("reply_sim_rerank_enabled", False):
         return results
@@ -377,14 +379,23 @@ def _rerank_by_reply_similarity(
         return results
     try:
         placeholders = ",".join("?" for _ in turn_ids)
+        clauses = [f"m.turn_id IN ({placeholders})"]
+        params: list[Any] = list(turn_ids)
+        if since is not None:
+            clauses.append("m.timestamp >= ?")
+            params.append(since)
+        if until is not None:
+            clauses.append("m.timestamp <= ?")
+            params.append(until)
+        where = " AND ".join(clauses)
         rows = conn.execute(
             f"""
             SELECT m.turn_id, m.content, mv.embedding
               FROM memories m
               JOIN memories_vec mv ON mv.rowid = m.rowid
-             WHERE m.turn_id IN ({placeholders})
+             WHERE {where}
             """,
-            turn_ids,
+            params,
         ).fetchall()
     except Exception:  # noqa: BLE001
         return results
@@ -423,6 +434,8 @@ def _order_versions_newest_first(
     conn: Any,
     results: list[dict[str, Any]],
     cfg: dict[str, Any],
+    since: str | None = None,
+    until: str | None = None,
 ) -> list[dict[str, Any]]:
     """同じ内容の新しい版を上に並べる（§5 手順 3）."""
     if not results or not cfg.get("version_order_enabled", True):
@@ -443,7 +456,7 @@ def _order_versions_newest_first(
     rep_vec: dict[str, list[float]] = {}
     turn_key: dict[str, tuple[str, str]] = {}
     for tid in turn_ids:
-        siblings = get_memories_by_turn_id(conn, tid)
+        siblings = get_memories_by_turn_id(conn, tid, since=since, until=until)
         if not siblings:
             continue
         turn_key[tid] = (str(siblings[0].get("timestamp", "")), str(siblings[0].get("id", "")))
@@ -674,12 +687,19 @@ _CONCEPT_SYNONYMS: dict[str, tuple[str, ...]] = {
     "データベース": ("db", "database", "postgresql", "postgres", "sqlite", "mysql"),
     "database": ("db", "データベース", "postgresql", "postgres", "sqlite", "mysql"),
     "バックアップ": ("backup", "dump", "退避"),
-    "backup": ("バックアップ",),
+    "backup": ("バックアップ", "退避"),
+    "退避": ("バックアップ", "backup", "dump"),
+    "dump": ("退避", "バックアップ", "backup"),
     "キャッシュ": ("cache", "redis"),
     "cache": ("キャッシュ", "redis"),
-    "有効期限": ("ttl", "expire", "expiration", "日間", "期限"),
-    "期限": ("ttl", "expire", "expiration", "有効期限"),
+    "有効期限": ("ttl", "expire", "expiration", "日間", "期限", "有効時間"),
+    "有効時間": ("有効期限", "ttl", "session", "セッション", "期限"),
+    "期限": ("ttl", "expire", "expiration", "有効期限", "有効時間"),
     "ttl": ("有効期限", "期限", "日間"),
+    "保存期間": ("保持", "retain", "retention", "日数", "日間"),
+    "保持日数": ("保存期間", "retain", "retention", "日数", "日間", "残す"),
+    "retain": ("保存期間", "保持", "保管"),
+    "retention": ("保存期間", "保持", "保管"),
     "ライセンス": ("license", "apache", "mit", "gpl", "bsd"),
     "oss": ("ライセンス", "license", "apache", "mit", "open source"),
     "license": ("ライセンス", "apache", "mit"),
@@ -687,23 +707,74 @@ _CONCEPT_SYNONYMS: dict[str, tuple[str, ...]] = {
     "edition": ("エディション", "版"),
     "dr": ("災害復旧", "セカンダリ", "failover", "フェイルオーバー"),
     "災害復旧": ("dr", "セカンダリ", "failover", "フェイルオーバー"),
-    "拠点": ("リージョン", "region", "東京", "大阪"),
-    "リージョン": ("region", "拠点", "ap-"),
-    "ポート": ("port",),
-    "port": ("ポート",),
+    "拠点": ("リージョン", "region", "所在地", "都市", "hub", "東京", "大阪"),
+    "所在地": ("拠点", "場所", "都市", "hub", "location"),
+    "hub": ("拠点", "所在地", "都市", "センター"),
+    "リージョン": ("region", "拠点", "保管", "ap-"),
+    "region": ("リージョン", "拠点", "保管"),
+    "ポート": ("port", "待ち受け", "listen"),
+    "port": ("ポート", "待ち受け", "listen"),
+    "listen": ("ポート", "待機", "待ち受け"),
+    "本番": ("production", "prod", "稼働環境"),
+    "稼働環境": ("本番", "production", "prod"),
+    "production": ("本番", "稼働環境"),
     "バッチ": ("batch", "集計", "ジョブ", "cron"),
     "夜間": ("深夜", "早朝"),
     "管理画面": ("フロントエンド", "ダッシュボード", "admin", "next.js"),
     "動力": ("動力源", "エネルギー", "エンジン", "コア"),
     "仕組み": ("構造", "構成", "動力源", "方式"),
-    "定休日": ("休業日", "休み", "休館日"),
-    "休み": ("定休日", "休業", "休日"),
+    "定休日": ("休業日", "休み", "休館日", "closed"),
+    "休業日": ("定休日", "休み", "休館日", "closed"),
+    "休み": ("定休日", "休業", "休日", "closed"),
+    "closed": ("休業日", "定休日", "休み"),
+    "開催曜日": ("曜日", "毎週", "定例", "weekly", "weekday"),
+    "曜日": ("毎週", "weekly", "weekday", "定例"),
+    "毎週": ("曜日", "定例", "定期", "weekly", "weekday"),
+    "weekly": ("毎週", "曜日", "定例"),
+    "weekday": ("曜日", "毎週", "定期"),
+    "保守": ("メンテナンス", "maintenance"),
+    "メンテナンス": ("保守", "maintenance"),
+    "maintenance": ("メンテナンス", "保守"),
     "気温": ("温度", "氷点下", "℃", "摂氏"),
-    "レート制限": ("rate limit", "スロットリング", "リクエスト"),
+    "レート制限": ("rate limit", "スロットリング", "リクエスト", "上限"),
     "上限": ("最大", "limit", "max", "あたり"),
-    "認証": ("auth", "authentication", "oauth", "oidc", "jwt"),
+    "limit": ("上限", "最大", "制限"),
+    "再試行": ("retry", "retries", "やり直"),
+    "retry": ("再試行", "やり直"),
+    "retries": ("再試行", "やり直"),
+    "タイムアウト": ("timeout", "打ち切", "上限秒数", "秒数"),
+    "timeout": ("タイムアウト", "上限秒数", "打ち切"),
+    "認証": ("auth", "authentication", "oauth", "oidc", "jwt", "saml"),
+    "authentication": ("認証", "ログイン"),
+    "責任者": ("担当", "統括", "lead", "leads", "oversee", "owner"),
+    "担当": ("責任者", "統括", "handle", "handles", "lead"),
+    "lead": ("責任者", "担当", "統括"),
+    "leads": ("責任者", "担当", "統括"),
+    "oversee": ("統括", "責任者", "担当"),
+    "oversees": ("統括", "責任者", "担当"),
+    "audit": ("監査",),
+    "監査": ("audit",),
+    "形式": ("format", "フォーマット"),
+    "format": ("形式", "フォーマット"),
+    "出力": ("export", "書き出"),
+    "export": ("出力", "書き出"),
+    "帳票": ("レポート", "report", "reports"),
+    "レポート": ("帳票", "report", "reports"),
+    "report": ("帳票", "レポート"),
+    "reports": ("帳票", "レポート"),
+    "連絡先": ("通知", "alert", "alerts", "contact"),
+    "通知": ("連絡先", "alert", "alerts"),
+    "alert": ("通知", "連絡先"),
+    "alerts": ("通知", "連絡先"),
+    "料金": ("費用", "金額", "fee", "cost", "price", "払う", "支払"),
+    "fee": ("料金", "費用", "金額"),
     "バージョン": ("version",),
     "version": ("バージョン",),
+    "言語": ("language", "languages"),
+    "language": ("言語",),
+    "languages": ("言語",),
+    "開店": ("開く", "open", "営業"),
+    "open": ("開店", "開く", "営業"),
 }
 
 # 対比される環境・プラットフォームのスコープ定義: (クエリ検出正規表現, 根拠必須正規表現, 対立語正規表現)
@@ -752,13 +823,13 @@ _TYPED_FACT_RULES: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
         ),
     ),
     (
-        # 時刻・スケジュール（何時間＝期間 は除外）
+        # 時刻・スケジュール（何時間＝期間 は除外。日本語直結の 04:30 です 等も拾うため \b を使わない）
         re.compile(
             r"(?:何時(?!間)|時刻|チェックイン|チェックアウト|\bwhat\s+time\b)",
             re.IGNORECASE,
         ),
         re.compile(
-            r"(?:\b\d{1,2}:\d{2}\b|\d{1,2}\s*時|午前|午後|深夜|早朝|正午|\b(?:am|pm|jst|utc)\b)",
+            r"(?:(?<![0-9])\d{1,2}:\d{2}(?![0-9])|\d{1,2}\s*時|午前|午後|深夜|早朝|正午|\b(?:am|pm|jst|utc)\b)",
             re.IGNORECASE,
         ),
     ),
@@ -769,7 +840,7 @@ _TYPED_FACT_RULES: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
         re.compile(
-            r"(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+|\b0\d{1,4}-\d{1,4}-\d{3,4}\b|"
+            r"(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+|(?<![0-9])0\d{1,4}-\d{1,4}-\d{3,4}(?![0-9])|"
             r"電話|メール|\b(?:tel|email|mailto)\b)",
             re.IGNORECASE,
         ),
@@ -897,8 +968,12 @@ def _extract_content_units(segment: str, *, drop_meta_if_other: bool = True) -> 
         krun = _JA_HONORIFIC_SUFFIX_RE.sub("", m.group(0))
         if not krun:
             continue
-        if len(krun) == 1 and krun in _JA_SKIP_1CHAR_KANJI:
-            continue
+        if len(krun) == 1:
+            if krun in _JA_SKIP_1CHAR_KANJI:
+                continue
+            # ひらがな送り仮名が直後に続く 1 文字漢字は動詞・形容詞語幹（集まる、開く、待つ等）なので名詞ユニットから除外
+            if m.end() < len(rem) and "\u3041" <= rem[m.end()] <= "\u3096":
+                continue
         if krun.startswith("何") and len(krun) <= 3:
             continue
         _add(krun)
@@ -926,7 +1001,7 @@ def _extract_hard_identifiers(query: str) -> list[str]:
         is_acronym = len(tok) >= 2 and tok.isupper()
         is_mixed_or_digit = (
             any(c.isdigit() for c in tok)
-            or any(c in tok for c in "._-")
+            or any(c in tok for c in "._")
             or (any(c.isupper() for c in tok[1:]) and any(c.islower() for c in tok))
         )
         # 文頭以外の先頭大文字固有名詞（例: Sentry, Kafka, Helm, Swift, Kotlin, Android, Redis）
@@ -934,6 +1009,85 @@ def _extract_hard_identifiers(query: str) -> list[str]:
         if is_acronym or is_mixed_or_digit or is_mid_proper:
             ids.append(tok)
     return ids
+
+
+_JA_REL_MODIFIER_RE = re.compile(r"(?:に関連する|に関する|についての|における|に対する|に伴う|向けの)")
+_UNDECIDED_STATEMENT_RE = re.compile(
+    r"(?:まだ決まっていません|決まっていません|決まっていない|未定(?:です)?|未確定(?:です)?|不明(?:です)?|"
+    r"未設定(?:です)?|設定されていません|\b(?:not\s+yet\s+decided|undecided|tbd|unknown)\b)",
+    re.IGNORECASE,
+)
+_CURRENT_VALUE_QUERY_RE = re.compile(
+    r"(?:現在の|最新の|今の|現行の|\b(?:current|currently|latest)\b)",
+    re.IGNORECASE,
+)
+_HISTORY_QUERY_RE = re.compile(
+    r"(?:以前|過去|旧|昔|変更前|履歴|経緯|\b(?:previous|previously|former|history|past|old)\b)",
+    re.IGNORECASE,
+)
+_FACT_STMT_KEY_RE = re.compile(r"^(.{2,80}?)は([^は。！？\n]{1,80}?)(?:です|だ)?[。！!]?$")
+
+
+def _strip_undecided_sentences(text: str) -> str:
+    """未定・未確定を述べるだけの文を根拠テキストから除外する."""
+    if not text or not _UNDECIDED_STATEMENT_RE.search(text):
+        return text
+    parts = re.split(r"(?<=[。！？.!?\n])", text)
+    kept = [s for s in parts if s.strip() and not _UNDECIDED_STATEMENT_RE.search(s)]
+    return "".join(kept).strip()
+
+
+def _is_current_value_query(q_text: str) -> bool:
+    return bool(_CURRENT_VALUE_QUERY_RE.search(q_text or "")) and not bool(_HISTORY_QUERY_RE.search(q_text or ""))
+
+
+def _is_history_query(q_text: str) -> bool:
+    return bool(_HISTORY_QUERY_RE.search(q_text or ""))
+
+
+def _extract_fact_stmt_key(content: str) -> str | None:
+    """短文の事実陳述（『XのYはZです。』）から正規化した『対象＋属性』キーを抽出する."""
+    body = fts_index_text(str(content or "")).strip()
+    if not body or "\n" in body or len(body) > 120:
+        return None
+    m = _FACT_STMT_KEY_RE.match(body)
+    if not m:
+        return None
+    key = re.sub(r"\s+", "", m.group(1)).strip()
+    return key if len(key) >= 3 else None
+
+
+def _annotate_superseded_versions(strong: list[dict[str, Any]], q_text: str) -> list[dict[str, Any]]:
+    """同一（対象＋属性）の複数版がある場合に新旧順を整え、現在値質問では旧値に過去フラグを付与する."""
+    if len(strong) < 2 or _is_history_query(q_text):
+        return strong
+    is_current_q = _is_current_value_query(q_text)
+
+    groups: dict[str, list[int]] = {}
+    for idx, r in enumerate(strong):
+        key = _extract_fact_stmt_key(str(r.get("content", "")))
+        if key:
+            groups.setdefault(key, []).append(idx)
+
+    out = list(strong)
+    for idxs in groups.values():
+        if len(idxs) < 2:
+            continue
+        # タイムスタンプ昇順／降順を逆順投入に依存せず timestamp 降順で整列
+        saved_slots = [(out[i]["score"], out[i]["filter_score"]) for i in idxs]
+        rows_sorted = sorted(
+            (out[i] for i in idxs),
+            key=lambda r: (str(r.get("timestamp", "")), str(r.get("id", ""))),
+            reverse=True,
+        )
+        newest_ts = str(rows_sorted[0].get("timestamp", ""))
+        for pos, row, (sc, fsc) in zip(idxs, rows_sorted, saved_slots):
+            row["score"] = sc
+            row["filter_score"] = fsc
+            if is_current_q and str(row.get("timestamp", "")) < newest_ts:
+                row["superseded"] = True
+            out[pos] = row
+    return out
 
 
 def _fts_only_passes_coverage(
@@ -953,6 +1107,10 @@ def _fts_only_passes_coverage(
         unit_hits = sum(1 for u in q_units if _unit_matches_text(u, txt_low, ascii_set))
         if len(q_units) == 1:
             return unit_hits >= 1
+        # 多言語埋め込み類似度が高く（>=0.82）かつ固有対象・内容語が 1 語以上一致する場合は
+        # 言い換え・日英横断候補として後段の根拠検証ゲート（手順 3b）へ通す
+        if unit_hits >= 1 and actual_cos >= 0.82:
+            return True
         if len(q_units) == 2:
             return unit_hits >= 2 or (unit_hits >= 1 and actual_cos >= 0.80)
         min_unit_ratio = 0.40 if actual_cos >= 0.80 else 0.50
@@ -976,22 +1134,23 @@ def _candidate_has_fact_evidence(
     actual_cos: float,
 ) -> bool:
     """事実質問に対し、候補ターンが回答根拠としての裏づけを持つか検証する."""
-    if not assertive_text.strip():
+    effective_assert = _strip_undecided_sentences(assertive_text)
+    if not effective_assert.strip():
         return False
 
-    assert_low = assertive_text.lower()
+    assert_low = effective_assert.lower()
     full_low = full_turn_text.lower()
-    assert_ascii = {m.group(0).lower() for m in _ASCII_TOKEN_RE.finditer(assertive_text)}
+    assert_ascii = {m.group(0).lower() for m in _ASCII_TOKEN_RE.finditer(effective_assert)}
     full_ascii = {m.group(0).lower() for m in _ASCII_TOKEN_RE.finditer(full_turn_text)}
 
     # 1. 環境・プラットフォームの排他スコープ検証
     for q_pat, req_pat, contrast_pat in _EXCLUSIVE_SCOPES:
         if q_pat.search(q_text):
             if contrast_pat is None:
-                if not req_pat.search(assertive_text):
+                if not req_pat.search(effective_assert):
                     return False
             else:
-                if contrast_pat.search(assertive_text) and not req_pat.search(assertive_text):
+                if contrast_pat.search(effective_assert) and not req_pat.search(effective_assert):
                     return False
 
     # 2. 質問中に明示された固有名詞・技術識別子がターン全体（質問＋応答）に存在するか検証
@@ -1003,17 +1162,45 @@ def _candidate_has_fact_evidence(
     for q_type_re, ans_evidence_re in _TYPED_FACT_RULES:
         m_role = q_type_re.search(q_text)
         if m_role:
-            # 特定役職名ルール（キャプチャグループあり）はその役職語自体を assertive_text に要求
+            # 特定役職名ルール（キャプチャグループあり）はその役職語自体を effective_assert に要求
             if m_role.lastindex and m_role.group(1):
-                if m_role.group(1) not in assertive_text:
+                if m_role.group(1) not in effective_assert:
                     return False
-            elif not ans_evidence_re.search(assertive_text):
+            elif not ans_evidence_re.search(effective_assert):
                 return False
 
-    # 4. 日本語の「主題 の 属性」構造における主題・属性双方の裏づけ検証
+    # 4. 日本語の「主題 の 属性」「〜に関連する<要求属性>」構造における主題・要求属性双方の裏づけ検証
     has_cjk = bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff]", q_text))
     if has_cjk:
         cleaned_q = _JA_TRAILING_BOILERPLATE_RE.sub("", q_text.strip())
+
+        # 4a. 英語＋日本語固有名（例: "Who leads the audit for 銀河?"）
+        en_prefix_tokens = _ASCII_TOKEN_RE.findall(q_text)
+        if en_prefix_tokens and _FACT_QUERY_EN_RE.search(q_text):
+            all_mixed_units = _extract_content_units(q_text, drop_meta_if_other=True)
+            cjk_units = [u for u in all_mixed_units if not u.isascii()]
+            if cjk_units and not any(_unit_matches_text(u, full_low, full_ascii) for u in cjk_units):
+                return False
+            en_only_units = [u for u in all_mixed_units if u.isascii()]
+            if en_only_units and actual_cos < 0.84:
+                if not any(_unit_matches_text(u, assert_low, assert_ascii) for u in en_only_units):
+                    return False
+            return True
+
+        # 4b. 背景修飾句（「〜に関連する」「〜に関する」等）がある場合、修飾句の後ろの要求属性そのものを必須とする
+        rel_parts = _JA_REL_MODIFIER_RE.split(cleaned_q)
+        if len(rel_parts) >= 2:
+            head_attr_units = _extract_content_units(rel_parts[-1], drop_meta_if_other=True)
+            bg_first = rel_parts[0].split("の")[0].strip() if "の" in rel_parts[0] else rel_parts[0].strip()
+            subj_units = _extract_content_units(bg_first, drop_meta_if_other=True)
+            if subj_units and actual_cos < 0.91:
+                if not any(_unit_matches_text(u, full_low, full_ascii) for u in subj_units):
+                    return False
+            if head_attr_units:
+                if not any(_unit_matches_text(u, assert_low, assert_ascii) for u in head_attr_units):
+                    return False
+            return True
+
         if "の" in cleaned_q:
             no_parts = [p.strip() for p in cleaned_q.split("の") if p.strip()]
             if len(no_parts) >= 2:
@@ -1036,7 +1223,7 @@ def _candidate_has_fact_evidence(
                         return False
                 return True
 
-        # 「の」を含まない日本語事実質問（例: 「夜間バッチは何時に動く？」）
+        # 「の」を含まない日本語事実質問（例: 「夜間バッチは何時に動く？」「青葉では毎週いつ集まる？」）
         all_ja_units = _extract_content_units(cleaned_q, drop_meta_if_other=True)
         if all_ja_units and actual_cos < 0.91:
             if not any(_unit_matches_text(u, assert_low, assert_ascii) for u in all_ja_units):
@@ -1066,6 +1253,8 @@ def _filter_unsupported_fact_hits(
     kw_by_id: dict[str, float],
     make_row_fn: Any,
     q_text: str,
+    since: str | None = None,
+    until: str | None = None,
 ) -> list[dict[str, Any]]:
     """事実質問で裏づけを欠く候補を強い一致から外し weak_pool へ降格する."""
     if not strong or not _is_fact_query(q_text):
@@ -1077,7 +1266,7 @@ def _filter_unsupported_fact_hits(
         tid = row.get("turn_id")
         if tid:
             if tid not in turn_cache:
-                siblings = get_memories_by_turn_id(conn, str(tid))
+                siblings = get_memories_by_turn_id(conn, str(tid), since=since, until=until)
                 if not siblings:
                     siblings = [row]
                 assertive_parts = [
@@ -1252,16 +1441,26 @@ def hybrid_search(
     strong.sort(key=lambda r: (r["score"], r.get("timestamp", ""), r.get("id", "")), reverse=True)
 
     # 手順 2b: 返答類似度リランク（既定 off）
-    strong = _rerank_by_reply_similarity(conn, strong, query_vec, cfg)
+    strong = _rerank_by_reply_similarity(conn, strong, query_vec, cfg, since=since, until=until)
 
     # 手順 3: 同じ内容の版の並べ替え
-    strong = _order_versions_newest_first(conn, strong, cfg)
+    strong = _order_versions_newest_first(conn, strong, cfg, since=since, until=until)
 
     # 手順 3b: 未登録事実に対する CPU 根拠検証ゲート（裏づけを欠く候補は相対足切り前に weak_pool へ降格）
     if gate_enabled:
         strong = _filter_unsupported_fact_hits(
-            conn, strong, weak_pool, meta_by_id, raw_cos_by_id, kw_by_id, _make_row, q_text
+            conn,
+            strong,
+            weak_pool,
+            meta_by_id,
+            raw_cos_by_id,
+            kw_by_id,
+            _make_row,
+            q_text,
+            since=since,
+            until=until,
         )
+        strong = _annotate_superseded_versions(strong, q_text)
 
     # 手順 4: 相対の足切り
     if strong and rel_ratio > 0.0:
@@ -1349,7 +1548,7 @@ def hybrid_search(
     for tid in selected_tids:
         if stop_pairs:
             break
-        siblings = get_memories_by_turn_id(conn, tid)
+        siblings = get_memories_by_turn_id(conn, tid, since=since, until=until)
         added: list[dict[str, Any]] = []
         omitted = 0
         for idx, s in enumerate(siblings):
@@ -1374,21 +1573,22 @@ def hybrid_search(
     # 内部キーを整理
     clean_results: list[dict[str, Any]] = []
     for r in final_results:
-        clean_results.append(
-            {
-                "id": r["id"],
-                "content": r["content"],
-                "score": float(r["score"]),
-                "timestamp": r["timestamp"],
-                "turn_id": r.get("turn_id"),
-                "weak": bool(r.get("weak", False)),
-                "agent_name": r.get("agent_name"),
-                "session_id": r.get("session_id"),
-                "filter_score": float(r["filter_score"]),
-                "cos_sim": float(r["cos_sim"]),
-                "keyword_relevance": float(r["keyword_relevance"]),
-            }
-        )
+        item: dict[str, Any] = {
+            "id": r["id"],
+            "content": r["content"],
+            "score": float(r["score"]),
+            "timestamp": r["timestamp"],
+            "turn_id": r.get("turn_id"),
+            "weak": bool(r.get("weak", False)),
+            "agent_name": r.get("agent_name"),
+            "session_id": r.get("session_id"),
+            "filter_score": float(r["filter_score"]),
+            "cos_sim": float(r["cos_sim"]),
+            "keyword_relevance": float(r["keyword_relevance"]),
+        }
+        if r.get("superseded"):
+            item["superseded"] = True
+        clean_results.append(item)
 
     return {"results": clean_results, "pairs": pairs, "pairs_omitted": pairs_omitted}
 
@@ -1439,8 +1639,9 @@ def render_memory_context(
             shown_num_by_id[str(r["id"])] = counter
             agent = r.get("agent_name") or "-"
             tid_part = f" turn={r['turn_id']}" if r.get("turn_id") else ""
+            past_part = " [past]" if r.get("superseded") else ""
             lines.append(
-                f"## [{counter}] score={float(r['score']):.4f} saved={_fmt_saved(str(r.get('timestamp', '')))} {agent}{tid_part}"
+                f"## [{counter}] score={float(r['score']):.4f} saved={_fmt_saved(str(r.get('timestamp', '')))} {agent}{tid_part}{past_part}"
             )
             lines.append(str(r.get("content", "")))
             lines.append("")

@@ -520,16 +520,30 @@ def get_all_memories(
     return [_row_to_dict(r) for r in rows]
 
 
-def get_memories_by_turn_id(conn: sqlite3.Connection, turn_id: str) -> list[dict[str, Any]]:
+def get_memories_by_turn_id(
+    conn: sqlite3.Connection,
+    turn_id: str,
+    since: str | None = None,
+    until: str | None = None,
+) -> list[dict[str, Any]]:
     """同一 turn_id のレコードを [user] → [assistant]/[claude] 順（各役割内 rowid 昇順）で返す."""
+    clauses = ["turn_id = ?"]
+    params: list[Any] = [turn_id]
+    if since is not None:
+        clauses.append("timestamp >= ?")
+        params.append(since)
+    if until is not None:
+        clauses.append("timestamp <= ?")
+        params.append(until)
+    where = " AND ".join(clauses)
     rows = conn.execute(
-        """
+        f"""
         SELECT rowid, id, content, timestamp, owner_id, local_id, agent_name, session_id, turn_id
           FROM memories
-         WHERE turn_id = ?
+         WHERE {where}
          ORDER BY rowid ASC
         """,
-        (turn_id,),
+        params,
     ).fetchall()
     items = [_row_to_dict(r) for r in rows]
     users = [r for r in items if str(r.get("content", "")).startswith("[user")]
