@@ -392,6 +392,8 @@ How memories are recalled can be tuned in `~/.n3mc-free-antigravity/config.json`
 
 The specification includes the setting that does not inject the same text twice (`pair_dedupe_enabled`).
 
+In addition, two optional search-precision settings (both `true` by default) can be disabled by setting them to `false` in `config.json`: `fts_stopwords` filters common function words and noise grams from keyword queries, and `fact_evidence_gate_enabled` demotes candidates that clearly cannot answer a factual question into weak matches.
+
 ### Sharing memory with another N3MC on the same PC (optional)
 
 If you already use another N3MC Free or Pro on this PC — for example the edition for another AI agent — this one can save to and search that memory instead of keeping its own. Write the other server's port and the absolute path of its data folder in `~/.n3mc-free-antigravity/config.json`:

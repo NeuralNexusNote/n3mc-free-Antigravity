@@ -21,6 +21,7 @@ import contextlib
 import datetime
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -382,6 +383,8 @@ def _config_value_ok(key: str, value: Any) -> bool:
     if isinstance(default, str):
         return isinstance(value, str)
     if isinstance(value, bool):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
         return False
     if key == "server_port":
         return isinstance(value, int) and 1 <= value <= 65535

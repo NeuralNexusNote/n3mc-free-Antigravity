@@ -682,100 +682,8 @@ _JA_META_NOUNS = frozenset(
 )
 _JA_HONORIFIC_SUFFIX_RE = re.compile(r"(?:さん|様|氏|君|ちゃん|先生|殿)$")
 
-_CONCEPT_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "db": ("データベース", "database", "postgresql", "postgres", "sqlite", "mysql", "mariadb"),
-    "データベース": ("db", "database", "postgresql", "postgres", "sqlite", "mysql"),
-    "database": ("db", "データベース", "postgresql", "postgres", "sqlite", "mysql"),
-    "バックアップ": ("backup", "dump", "退避"),
-    "backup": ("バックアップ", "退避"),
-    "退避": ("バックアップ", "backup", "dump"),
-    "dump": ("退避", "バックアップ", "backup"),
-    "キャッシュ": ("cache", "redis"),
-    "cache": ("キャッシュ", "redis"),
-    "有効期限": ("ttl", "expire", "expiration", "日間", "期限", "有効時間"),
-    "有効時間": ("有効期限", "ttl", "session", "セッション", "期限"),
-    "期限": ("ttl", "expire", "expiration", "有効期限", "有効時間"),
-    "ttl": ("有効期限", "期限", "日間"),
-    "保存期間": ("保持", "retain", "retention", "日数", "日間"),
-    "保持日数": ("保存期間", "retain", "retention", "日数", "日間", "残す"),
-    "retain": ("保存期間", "保持", "保管"),
-    "retention": ("保存期間", "保持", "保管"),
-    "ライセンス": ("license", "apache", "mit", "gpl", "bsd"),
-    "oss": ("ライセンス", "license", "apache", "mit", "open source"),
-    "license": ("ライセンス", "apache", "mit"),
-    "エディション": ("edition", "版"),
-    "edition": ("エディション", "版"),
-    "dr": ("災害復旧", "セカンダリ", "failover", "フェイルオーバー"),
-    "災害復旧": ("dr", "セカンダリ", "failover", "フェイルオーバー"),
-    "拠点": ("リージョン", "region", "所在地", "都市", "hub", "東京", "大阪"),
-    "所在地": ("拠点", "場所", "都市", "hub", "location"),
-    "hub": ("拠点", "所在地", "都市", "センター"),
-    "リージョン": ("region", "拠点", "保管", "ap-"),
-    "region": ("リージョン", "拠点", "保管"),
-    "ポート": ("port", "待ち受け", "listen"),
-    "port": ("ポート", "待ち受け", "listen"),
-    "listen": ("ポート", "待機", "待ち受け"),
-    "本番": ("production", "prod", "稼働環境"),
-    "稼働環境": ("本番", "production", "prod"),
-    "production": ("本番", "稼働環境"),
-    "バッチ": ("batch", "集計", "ジョブ", "cron"),
-    "夜間": ("深夜", "早朝"),
-    "管理画面": ("フロントエンド", "ダッシュボード", "admin", "next.js"),
-    "動力": ("動力源", "エネルギー", "エンジン", "コア"),
-    "仕組み": ("構造", "構成", "動力源", "方式"),
-    "定休日": ("休業日", "休み", "休館日", "closed"),
-    "休業日": ("定休日", "休み", "休館日", "closed"),
-    "休み": ("定休日", "休業", "休日", "closed"),
-    "closed": ("休業日", "定休日", "休み"),
-    "開催曜日": ("曜日", "毎週", "定例", "weekly", "weekday"),
-    "曜日": ("毎週", "weekly", "weekday", "定例"),
-    "毎週": ("曜日", "定例", "定期", "weekly", "weekday"),
-    "weekly": ("毎週", "曜日", "定例"),
-    "weekday": ("曜日", "毎週", "定期"),
-    "保守": ("メンテナンス", "maintenance"),
-    "メンテナンス": ("保守", "maintenance"),
-    "maintenance": ("メンテナンス", "保守"),
-    "気温": ("温度", "氷点下", "℃", "摂氏"),
-    "レート制限": ("rate limit", "スロットリング", "リクエスト", "上限"),
-    "上限": ("最大", "limit", "max", "あたり"),
-    "limit": ("上限", "最大", "制限"),
-    "再試行": ("retry", "retries", "やり直"),
-    "retry": ("再試行", "やり直"),
-    "retries": ("再試行", "やり直"),
-    "タイムアウト": ("timeout", "打ち切", "上限秒数", "秒数"),
-    "timeout": ("タイムアウト", "上限秒数", "打ち切"),
-    "認証": ("auth", "authentication", "oauth", "oidc", "jwt", "saml"),
-    "authentication": ("認証", "ログイン"),
-    "責任者": ("担当", "統括", "lead", "leads", "oversee", "owner"),
-    "担当": ("責任者", "統括", "handle", "handles", "lead"),
-    "lead": ("責任者", "担当", "統括"),
-    "leads": ("責任者", "担当", "統括"),
-    "oversee": ("統括", "責任者", "担当"),
-    "oversees": ("統括", "責任者", "担当"),
-    "audit": ("監査",),
-    "監査": ("audit",),
-    "形式": ("format", "フォーマット"),
-    "format": ("形式", "フォーマット"),
-    "出力": ("export", "書き出"),
-    "export": ("出力", "書き出"),
-    "帳票": ("レポート", "report", "reports"),
-    "レポート": ("帳票", "report", "reports"),
-    "report": ("帳票", "レポート"),
-    "reports": ("帳票", "レポート"),
-    "連絡先": ("通知", "alert", "alerts", "contact"),
-    "通知": ("連絡先", "alert", "alerts"),
-    "alert": ("通知", "連絡先"),
-    "alerts": ("通知", "連絡先"),
-    "料金": ("費用", "金額", "fee", "cost", "price", "払う", "支払"),
-    "fee": ("料金", "費用", "金額"),
-    "バージョン": ("version",),
-    "version": ("バージョン",),
-    "言語": ("language", "languages"),
-    "language": ("言語",),
-    "languages": ("言語",),
-    "開店": ("開く", "open", "営業"),
-    "open": ("開店", "開く", "営業"),
-}
+# 同義語表には依存せず（空表）、否定根拠ベースで判定する
+_CONCEPT_SYNONYMS: dict[str, tuple[str, ...]] = {}
 
 # 対比される環境・プラットフォームのスコープ定義: (クエリ検出正規表現, 根拠必須正規表現, 対立語正規表現)
 _EXCLUSIVE_SCOPES: tuple[tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str] | None], ...] = (
@@ -971,8 +879,13 @@ def _extract_content_units(segment: str, *, drop_meta_if_other: bool = True) -> 
         if len(krun) == 1:
             if krun in _JA_SKIP_1CHAR_KANJI:
                 continue
-            # ひらがな送り仮名が直後に続く 1 文字漢字は動詞・形容詞語幹（集まる、開く、待つ等）なので名詞ユニットから除外
-            if m.end() < len(rem) and "\u3041" <= rem[m.end()] <= "\u3096":
+            # ひらがな送り仮名が直後に続く 1 文字漢字は動詞・形容詞語幹（集まる、開く、待つ等）なので除外
+            # ただし格助詞・係助詞（はがのをにでへとも）が続く場合は 1 文字名詞として残す
+            if (
+                m.end() < len(rem)
+                and "\u3041" <= rem[m.end()] <= "\u3096"
+                and rem[m.end()] not in "はがのをにでへとも"
+            ):
                 continue
         if krun.startswith("何") and len(krun) <= 3:
             continue
@@ -998,7 +911,8 @@ def _extract_hard_identifiers(query: str) -> list[str]:
         low = tok.lower()
         if low in _EN_FTS_STOPWORDS or low in _EN_GENERIC_QUERY_WORDS:
             continue
-        is_acronym = len(tok) >= 2 and tok.isupper()
+        # 3文字以上の大文字略語（DSN, SSH, VPN, API 等。2文字の一般カテゴリ OS/UI/DB 等は具体値で言い換えられるため除外）
+        is_acronym = len(tok) >= 3 and tok.isupper()
         is_mixed_or_digit = (
             any(c.isdigit() for c in tok)
             or any(c in tok for c in "._")
@@ -1102,19 +1016,18 @@ def _fts_only_passes_coverage(
     txt_low = idx_txt.lower()
     ascii_set = {m.group(0).lower() for m in _ASCII_TOKEN_RE.finditer(idx_txt)}
 
-    # 内容ユニット（カタカナ語全体・漢字名詞・英単語・同義語展開）がある場合はそれでカバレッジ判定
+    # 内容ユニット（カタカナ語全体・漢字名詞・英単語）がある場合はそれでカバレッジ判定
     if q_units:
         unit_hits = sum(1 for u in q_units if _unit_matches_text(u, txt_low, ascii_set))
         if len(q_units) == 1:
             return unit_hits >= 1
-        # 多言語埋め込み類似度が高く（>=0.82）かつ固有対象・内容語が 1 語以上一致する場合は
-        # 言い換え・日英横断候補として後段の根拠検証ゲート（手順 3b）へ通す
-        if unit_hits >= 1 and actual_cos >= 0.82:
+        # 多言語埋め込み類似度が一定以上（>=0.76）かつ実内容語（全語一致）が 1 語以上一致する場合は
+        # 言い換え・日英横断候補として後段の否定根拠ゲート（手順 3b）へ通す
+        if unit_hits >= 1 and actual_cos >= 0.76:
             return True
         if len(q_units) == 2:
-            return unit_hits >= 2 or (unit_hits >= 1 and actual_cos >= 0.80)
-        min_unit_ratio = 0.40 if actual_cos >= 0.80 else 0.50
-        return unit_hits >= 2 and (unit_hits / float(len(q_units))) >= min_unit_ratio
+            return unit_hits >= 2
+        return unit_hits >= 2 and (unit_hits / float(len(q_units))) >= 0.50
 
     if not q_all_terms:
         return True
@@ -1133,7 +1046,7 @@ def _candidate_has_fact_evidence(
     full_turn_text: str,
     actual_cos: float,
 ) -> bool:
-    """事実質問に対し、候補ターンが回答根拠としての裏づけを持つか検証する."""
+    """事実質問に対し、『答えられない』明確な否定根拠がある候補だけを降格する."""
     effective_assert = _strip_undecided_sentences(assertive_text)
     if not effective_assert.strip():
         return False
@@ -1143,7 +1056,10 @@ def _candidate_has_fact_evidence(
     assert_ascii = {m.group(0).lower() for m in _ASCII_TOKEN_RE.finditer(effective_assert)}
     full_ascii = {m.group(0).lower() for m in _ASCII_TOKEN_RE.finditer(full_turn_text)}
 
-    # 1. 環境・プラットフォームの排他スコープ検証
+    q_has_cjk = bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff]", q_text))
+    c_has_cjk = bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff]", full_turn_text))
+
+    # 1. 環境・プラットフォームの排他スコープ矛盾
     for q_pat, req_pat, contrast_pat in _EXCLUSIVE_SCOPES:
         if q_pat.search(q_text):
             if contrast_pat is None:
@@ -1153,41 +1069,41 @@ def _candidate_has_fact_evidence(
                 if contrast_pat.search(effective_assert) and not req_pat.search(effective_assert):
                     return False
 
-    # 2. 質問中に明示された固有名詞・技術識別子がターン全体（質問＋応答）に存在するか検証
-    for ident in _extract_hard_identifiers(q_text):
-        if not _unit_matches_text(ident, full_low, full_ascii):
+    # 2. 引用固有名は常に必須。ASCII 識別子は同一スクリプト間（言語横断を除く）でのみ必須とする
+    for m_q in _QUOTED_ENTITY_RE.finditer(q_text):
+        q_ent = m_q.group(1).strip()
+        if len(q_ent) >= 2 and not _unit_matches_text(q_ent, full_low, full_ascii):
             return False
 
-    # 3. 要求される回答値の型（金額・時刻・連絡先・役職名）の検証
+    # 英語クエリ→日本語記録のときだけカタカナ転写され得るため ASCII 識別子必須を外し、それ以外は必須とする
+    if q_has_cjk or not c_has_cjk:
+        for ident in _extract_hard_identifiers(q_text):
+            if not _unit_matches_text(ident, full_low, full_ascii):
+                return False
+
+    # 3. 要求される回答値の型（金額・時刻・連絡先・特定役職名）の明確な不一致
     for q_type_re, ans_evidence_re in _TYPED_FACT_RULES:
         m_role = q_type_re.search(q_text)
         if m_role:
-            # 特定役職名ルール（キャプチャグループあり）はその役職語自体を effective_assert に要求
             if m_role.lastindex and m_role.group(1):
                 if m_role.group(1) not in effective_assert:
                     return False
             elif not ans_evidence_re.search(effective_assert):
                 return False
 
-    # 4. 日本語の「主題 の 属性」「〜に関連する<要求属性>」構造における主題・要求属性双方の裏づけ検証
-    has_cjk = bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff]", q_text))
-    if has_cjk:
+    # 4. 英語＋日本語固有名の混在質問（例: "Which typeface was chosen for 浅葱?"）
+    if q_has_cjk and _ASCII_TOKEN_RE.search(q_text) and _FACT_QUERY_EN_RE.search(q_text):
+        all_mixed_units = _extract_content_units(q_text, drop_meta_if_other=True)
+        cjk_units = [u for u in all_mixed_units if not u.isascii()]
+        if cjk_units and not any(_unit_matches_text(u, full_low, full_ascii) for u in cjk_units):
+            return False
+        return True
+
+    # 5. 日本語どうしの事実質問（言語横断 ja-en は表層語不一致で落とさない）
+    if q_has_cjk and c_has_cjk:
         cleaned_q = _JA_TRAILING_BOILERPLATE_RE.sub("", q_text.strip())
 
-        # 4a. 英語＋日本語固有名（例: "Who leads the audit for 銀河?"）
-        en_prefix_tokens = _ASCII_TOKEN_RE.findall(q_text)
-        if en_prefix_tokens and _FACT_QUERY_EN_RE.search(q_text):
-            all_mixed_units = _extract_content_units(q_text, drop_meta_if_other=True)
-            cjk_units = [u for u in all_mixed_units if not u.isascii()]
-            if cjk_units and not any(_unit_matches_text(u, full_low, full_ascii) for u in cjk_units):
-                return False
-            en_only_units = [u for u in all_mixed_units if u.isascii()]
-            if en_only_units and actual_cos < 0.84:
-                if not any(_unit_matches_text(u, assert_low, assert_ascii) for u in en_only_units):
-                    return False
-            return True
-
-        # 4b. 背景修飾句（「〜に関連する」「〜に関する」等）がある場合、修飾句の後ろの要求属性そのものを必須とする
+        # 5a. 背景修飾句（「〜に関連する」「〜に関する」等）がある場合、後ろの要求属性ヘッドが不在なら明確に未登録
         rel_parts = _JA_REL_MODIFIER_RE.split(cleaned_q)
         if len(rel_parts) >= 2:
             head_attr_units = _extract_content_units(rel_parts[-1], drop_meta_if_other=True)
@@ -1201,45 +1117,41 @@ def _candidate_has_fact_evidence(
                     return False
             return True
 
-        if "の" in cleaned_q:
-            no_parts = [p.strip() for p in cleaned_q.split("の") if p.strip()]
-            if len(no_parts) >= 2:
-                subj_units = _extract_content_units(no_parts[0], drop_meta_if_other=True)
-                # 3段以上（A の B の C）で最終段がメタ名詞のみ（例: 店長の氏名）なら直前段も属性に含める
-                last_units = _extract_content_units(no_parts[-1], drop_meta_if_other=False)
-                if len(no_parts) >= 3 and (not last_units or all(u in _JA_META_NOUNS for u in last_units)):
-                    attr_units = _extract_content_units(" ".join(no_parts[1:]), drop_meta_if_other=True)
-                else:
-                    attr_units = _extract_content_units(no_parts[-1], drop_meta_if_other=True)
+        # 5b. 「主題 の 属性」構造（指示詞・疑問詞の「どの/どこの/この/その/あの/くらいの」等は分割しない）
+        _genitive_parts = [
+            p.strip()
+            for p in re.split(r"(?<![こそあど])(?<!どこ)(?<!どれ)(?<!くらい)(?<!ほど)(?<!ため)(?<!もの)の", cleaned_q)
+            if p.strip()
+        ]
+        if len(_genitive_parts) >= 2 and not re.search(r"[はがをにでへ]", _genitive_parts[0]):
+            no_parts = _genitive_parts
+            subj_units = _extract_content_units(no_parts[0], drop_meta_if_other=True)
+            last_units = _extract_content_units(no_parts[-1], drop_meta_if_other=False)
+            if len(no_parts) >= 3 and (not last_units or all(u in _JA_META_NOUNS for u in last_units)):
+                attr_units = _extract_content_units(" ".join(no_parts[1:]), drop_meta_if_other=True)
+            else:
+                attr_units = _extract_content_units(no_parts[-1], drop_meta_if_other=True)
 
-                # 主題（Subject）が候補ターン全体（質問＋回答）に存在するか（超高類似度 >=0.91 の言い換えは許容）
-                if subj_units and actual_cos < 0.91:
-                    if not any(_unit_matches_text(u, full_low, full_ascii) for u in subj_units):
-                        return False
+            # 主題が候補ターンにまったく含まれない場合は別対象（超高類似度 >=0.91 のみ許容）
+            if subj_units and actual_cos < 0.91:
+                if not any(_unit_matches_text(u, full_low, full_ascii) for u in subj_units):
+                    return False
 
-                # 質問された属性（Attribute）が主張文（assertive_text）に存在するか
-                if attr_units:
-                    if not any(_unit_matches_text(u, assert_low, assert_ascii) for u in attr_units):
-                        return False
-                return True
+            # 単一事実文で別属性を述べている場合、またはベクトル下限未満（<0.85）で属性語が一切出現しない
+            # 主題のみ一致候補は未登録属性として降格する
+            if attr_units and (_extract_fact_stmt_key(effective_assert) is not None or actual_cos < 0.85):
+                if not any(_unit_matches_text(u, assert_low, assert_ascii) for u in attr_units):
+                    return False
+            return True
 
-        # 「の」を含まない日本語事実質問（例: 「夜間バッチは何時に動く？」「青葉では毎週いつ集まる？」）
-        all_ja_units = _extract_content_units(cleaned_q, drop_meta_if_other=True)
-        if all_ja_units and actual_cos < 0.91:
-            if not any(_unit_matches_text(u, assert_low, assert_ascii) for u in all_ja_units):
-                return False
         return True
 
-    # 5. 英語の事実質問における内容語裏づけ検証
-    en_units = _extract_content_units(q_text, drop_meta_if_other=True)
-    if len(en_units) >= 2 and actual_cos < 0.91:
-        assert_hits = sum(1 for u in en_units if _unit_matches_text(u, assert_low, assert_ascii))
-        full_hits = sum(1 for u in en_units if _unit_matches_text(u, full_low, full_ascii))
-        if assert_hits < 1 or full_hits < max(2, math.ceil(len(en_units) * 0.5)):
-            return False
-    elif len(en_units) == 1 and actual_cos < 0.90:
-        if not _unit_matches_text(en_units[0], assert_low, assert_ascii):
-            return False
+    # 6. 英語どうしの事実質問（言い換えを落とさないよう、全語不一致かつ中類似度以下のみ降格）
+    if not q_has_cjk and not c_has_cjk:
+        en_units = _extract_content_units(q_text, drop_meta_if_other=True)
+        if en_units and actual_cos < 0.88:
+            if not any(_unit_matches_text(u, full_low, full_ascii) for u in en_units):
+                return False
 
     return True
 
@@ -1283,16 +1195,42 @@ def _filter_unsupported_fact_hits(
         assert_c = "" if _is_interrogative_user_chunk(raw_c) else cleaned_c
         return assert_c, cleaned_c
 
-    kept: list[dict[str, Any]] = []
-    for r in strong:
+    # 同一（対象＋属性）キーを持つ新旧候補は組で判定する（片方だけ通れば全件を通し、全件不通過なら全件を下げる）
+    row_keys: list[str | None] = [_extract_fact_stmt_key(str(r.get("content", ""))) for r in strong]
+    raw_pass: list[bool] = []
+    passed_keys: set[str] = set()
+    for r, key in zip(strong, row_keys):
         rid = str(r["id"])
         actual_cos = raw_cos_by_id.get(rid, float(r.get("cos_sim", 0.0)))
         assert_txt, full_txt = _get_turn_texts(r)
-        if _candidate_has_fact_evidence(q_text, assert_txt, full_txt, actual_cos):
+        ok = _candidate_has_fact_evidence(q_text, assert_txt, full_txt, actual_cos)
+        raw_pass.append(ok)
+        if ok and key:
+            passed_keys.add(key)
+
+    kept: list[dict[str, Any]] = []
+    kept_ids: set[str] = set()
+    for r, key, ok in zip(strong, row_keys, raw_pass):
+        rid = str(r["id"])
+        if ok or (key is not None and key in passed_keys):
             kept.append(r)
+            kept_ids.add(rid)
         else:
             base = meta_by_id.get(rid, r)
             weak_pool[rid] = make_row_fn(base, raw_cos_by_id.get(rid, 0.0), kw_by_id.get(rid, 0.0))
+
+    # 通過した（対象＋属性）組について、cos しきい値割れで weak_pool に落ちていた同組の別版（新版等）も救済する
+    if passed_keys:
+        for wid in list(weak_pool.keys()):
+            if wid in kept_ids:
+                continue
+            wrow = weak_pool[wid]
+            wkey = _extract_fact_stmt_key(str(wrow.get("content", "")))
+            if wkey and wkey in passed_keys:
+                kept.append(wrow)
+                kept_ids.add(wid)
+                del weak_pool[wid]
+
     return kept
 
 
@@ -1426,10 +1364,19 @@ def hybrid_search(
 
         # FTS のみヒット（eff_cos == 0.0）の場合、部分 N-gram や機能語 1 語の一致による昇格を抑制
         if gate_enabled and eff_cos == 0.0 and in_fts:
+            cov_cos = actual_cos
+            if not in_vec and query_vec is not None and base.get("rowid") is not None:
+                try:
+                    cand_vec = get_vector(conn, int(base["rowid"]))
+                    if cand_vec is not None:
+                        cov_cos = _vec_cosine(query_vec, cand_vec)
+                        raw_cos_by_id[rid] = cov_cos
+                except Exception:  # noqa: BLE001
+                    pass
             if not _fts_only_passes_coverage(
-                str(base.get("content", "")), q_text, q_cov_terms, q_cov_units, actual_cos
+                str(base.get("content", "")), q_text, q_cov_terms, q_cov_units, cov_cos
             ):
-                weak_pool[rid] = _make_row(base, actual_cos, kw_val)
+                weak_pool[rid] = _make_row(base, cov_cos, kw_val)
                 continue
 
         row = _make_row(base, eff_cos, kw_val)

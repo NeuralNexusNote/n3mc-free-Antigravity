@@ -427,27 +427,27 @@ class TestR1TimeBoundsConsistency:
         monkeypatch.setattr(processor, "embed_query", lambda q: q_vec)
 
         # 24時間前の質問と現在の回答が同一ターン
-        db.insert_memory(db_conn, "q-cross", "[user] 紫苑の予算額は？", t_q, "own1", q_vec, turn_id="cross")
-        db.insert_memory(db_conn, "a-cross", "[assistant] 紫苑の予算額は300万円です。", t_a, "own1", q_vec, turn_id="cross")
+        db.insert_memory(db_conn, "q-cross", "[user] 雪見亭の予算額は？", t_q, "own1", q_vec, turn_id="cross")
+        db.insert_memory(db_conn, "a-cross", "[assistant] 雪見亭の予算額は300万円です。", t_a, "own1", q_vec, turn_id="cross")
 
         # 期間未指定ならペアに q と a が両方入り、a の根拠で強い一致になる
-        out_all = processor.hybrid_search(db_conn, "紫苑の予算額は？", dict(n3memory.DEFAULT_CONFIG))
+        out_all = processor.hybrid_search(db_conn, "雪見亭の予算額は？", dict(n3memory.DEFAULT_CONFIG))
         assert [r["id"] for r in out_all["pairs"].get("cross", [])] == ["q-cross", "a-cross"]
 
         # until=12時間前: 期間外の a-cross は pairs に出ず、根拠にも使われない
-        out_until = processor.hybrid_search(db_conn, "紫苑の予算額は？", dict(n3memory.DEFAULT_CONFIG), until=t_cut)
+        out_until = processor.hybrid_search(db_conn, "雪見亭の予算額は？", dict(n3memory.DEFAULT_CONFIG), until=t_cut)
         assert all(r["id"] != "a-cross" for r in out_until["results"])
         assert all(r["id"] != "a-cross" for rows in out_until["pairs"].values() for r in rows)
         assert [r for r in out_until["results"] if not r["weak"]] == []
-        rendered = processor.render_memory_context("紫苑の予算額は？", out_until)
+        rendered = processor.render_memory_context("雪見亭の予算額は？", out_until)
         assert "300万円" not in rendered
 
         # 境界一致（until == t_a）なら含まれる
-        out_exact = processor.hybrid_search(db_conn, "紫苑の予算額は？", dict(n3memory.DEFAULT_CONFIG), until=t_a)
+        out_exact = processor.hybrid_search(db_conn, "雪見亭の予算額は？", dict(n3memory.DEFAULT_CONFIG), until=t_a)
         assert "a-cross" in [r["id"] for r in out_exact["pairs"].get("cross", [])]
 
         # since のみ（since == t_cut）なら q-cross が除外され a-cross のみ残る
-        out_since = processor.hybrid_search(db_conn, "紫苑の予算額は？", dict(n3memory.DEFAULT_CONFIG), since=t_cut)
+        out_since = processor.hybrid_search(db_conn, "雪見亭の予算額は？", dict(n3memory.DEFAULT_CONFIG), since=t_cut)
         assert [r["id"] for r in out_since["pairs"].get("cross", [])] == ["a-cross"]
 
         # --show-turn の全件表示は期間フィルタされないまま維持される
@@ -464,26 +464,26 @@ class TestR1TimeBoundsConsistency:
         q_vec = self._basis(0)
         monkeypatch.setattr(processor, "embed_query", lambda q: q_vec)
 
-        db.insert_memory(db_conn, "in-1", "[assistant] 紫苑の予算額は100万円です。", t_in, "own1", q_vec, turn_id="t-in")
-        base_out = processor.hybrid_search(db_conn, "紫苑の予算額", dict(n3memory.DEFAULT_CONFIG), until=t_cut)
+        db.insert_memory(db_conn, "in-1", "[assistant] 雪見亭の予算額は100万円です。", t_in, "own1", q_vec, turn_id="t-in")
+        base_out = processor.hybrid_search(db_conn, "雪見亭の予算額", dict(n3memory.DEFAULT_CONFIG), until=t_cut)
         base_ids = [r["id"] for r in base_out["results"]]
 
         # 期間外の行を同一ターンおよび別ターンに追加しても、範囲内の順位とペアは変わらない
-        db.insert_memory(db_conn, "out-same", "[assistant] 紫苑の予算額は999万円です。", t_out, "own1", q_vec, turn_id="t-in")
-        db.insert_memory(db_conn, "out-other", "[assistant] 紫苑の予算額は888万円です。", t_out, "own1", q_vec, turn_id="t-out")
-        after_out = processor.hybrid_search(db_conn, "紫苑の予算額", dict(n3memory.DEFAULT_CONFIG), until=t_cut)
+        db.insert_memory(db_conn, "out-same", "[assistant] 雪見亭の予算額は999万円です。", t_out, "own1", q_vec, turn_id="t-in")
+        db.insert_memory(db_conn, "out-other", "[assistant] 雪見亭の予算額は888万円です。", t_out, "own1", q_vec, turn_id="t-out")
+        after_out = processor.hybrid_search(db_conn, "雪見亭の予算額", dict(n3memory.DEFAULT_CONFIG), until=t_cut)
         assert [r["id"] for r in after_out["results"]] == base_ids
         assert [r["id"] for r in after_out["pairs"].get("t-in", [])] == ["in-1"]
 
         # FastAPI /search 経由でも期間外行が pairs に漏れない
         conn_api = db.get_connection(n3memory.DB_PATH)
         db.init_db(conn_api)
-        db.insert_memory(conn_api, "api-q", "[user] 紫苑の予算額は？", t_in, "own1", q_vec, turn_id="api-t")
-        db.insert_memory(conn_api, "api-a", "[assistant] 紫苑の予算額は300万円です。", t_out, "own1", q_vec, turn_id="api-t")
+        db.insert_memory(conn_api, "api-q", "[user] 雪見亭の予算額は？", t_in, "own1", q_vec, turn_id="api-t")
+        db.insert_memory(conn_api, "api-a", "[assistant] 雪見亭の予算額は300万円です。", t_out, "own1", q_vec, turn_id="api-t")
         conn_api.close()
         monkeypatch.setattr(processor, "get_model", lambda: None)
         with TestClient(n3memory.app, base_url="http://127.0.0.1:18527") as client:
-            resp = client.post("/search", json={"query": "紫苑の予算額", "until": t_cut})
+            resp = client.post("/search", json={"query": "雪見亭の予算額", "until": t_cut})
             assert resp.status_code == 200
             body = resp.json()
             assert all("300万円" not in r["content"] for r in body["results"])
@@ -505,11 +505,11 @@ class TestR2R3AttributeGateAndVersioning:
         v_hi = self._vec_with_cos(0.88)
         monkeypatch.setattr(processor, "embed_query", lambda q: q_vec)
 
-        db.insert_memory(db_conn, "known", "[assistant] 北斗のバックアップの保存期間は90日です。", now, "own1", v_hi, turn_id="t1")
-        db.insert_memory(db_conn, "undecided", "[assistant] 北斗の暗号方式はまだ決まっていません。", now, "own1", v_hi, turn_id="t2")
+        db.insert_memory(db_conn, "known", "[assistant] 松風システムのバックアップの保存期間は90日です。", now, "own1", v_hi, turn_id="t1")
+        db.insert_memory(db_conn, "undecided", "[assistant] 松風システムの暗号方式はまだ決まっていません。", now, "own1", v_hi, turn_id="t2")
 
         # 既知属性を背景修飾に含む未登録属性質問は強い候補 0 件
-        out = processor.hybrid_search(db_conn, "北斗のバックアップの保存期間に関連する暗号方式は？", dict(n3memory.DEFAULT_CONFIG))
+        out = processor.hybrid_search(db_conn, "松風システムのバックアップの保存期間に関連する暗号方式は？", dict(n3memory.DEFAULT_CONFIG))
         assert [r for r in out["results"] if not r["weak"]] == []
         assert out["pairs"] == {}
 

@@ -55,7 +55,7 @@ class TestFtsIndexWords:
             "[user] 設定ファイルの場所は?",
             "[claude] 設定は ~/.n3mc-free-antigravity/config.json にあります",
             "[user] ブラウザの拡張を作りたい",
-            "[claude] 白樺の記憶の設定です",
+            "[claude] 白梅の記憶の設定です",
         ]
         for i, txt in enumerate(samples):
             insert_memory(db_conn, f"id{i}", txt, f"2026-01-01T00:00:0{i}+00:00", "own1", dummy_vec)
