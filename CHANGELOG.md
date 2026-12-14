@@ -4,7 +4,7 @@ All notable changes to N3MemoryCore Free for Antigravity are documented here.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.9.5] - Unreleased
+## [1.9.5] - 2026-12-14
 
 ### Added
 - **Optional connection to another N3MC server on the same PC**: with
