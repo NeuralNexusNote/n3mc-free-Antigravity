@@ -29,23 +29,25 @@ _SENTENCE_SPLIT_RE = re.compile(
     r"[\r\n\u2028\u2029\u0085]+|(?<=[。！？])|(?<=[.!?])\s+"
 )
 
-# 日本語：明示的な保存拒否（会話・記録・記憶・返答・ターン等を対象）
-_JA_EXPLICIT_REFUSAL_RE = re.compile(
+# 日本語：明示的な保存拒否（節単位の線形走査で O(N) 保証）
+_JA_CONV_SUBJECT_RE = re.compile(
     r"(?:この(?:会話|やりと?り|チャット|ターン|発言|メッセージ|返答|応答|内容|話)|"
     r"いまの(?:会話|話|内容)|今の(?:会話|話|内容)|"
     r"オフレコ|秘密にして|内緒にして)"
-    r"[^\r\n。！？、,]*?"
+)
+_JA_REFUSAL_VERB_RE = re.compile(
     r"(?:保存(?:は)?(?:やめて|しないで|しない|するな|不要|なし|禁止)|"
     r"記憶(?:は)?(?:しないで|やめて|するな|しない)|"
-    r"覚え(?:ないで|るな)|記録(?:は)?(?:しないで|やめて|するな))|"
+    r"覚え(?:ないで|るな)|記録(?:は)?(?:しないで|やめて|するな))"
+)
+_JA_END_REFUSAL_RE = re.compile(
     r"(?:保存(?:は)?(?:やめて|しないで|するな)(?:ください|下さい|くれ)?|"
     r"覚え(?:ないで|るな)(?:ください|下さい|くれ)?|"
     r"記憶(?:しないで|やめて)(?:ください|下さい|くれ)?|"
     r"記録(?:しないで|やめて)(?:ください|下さい|くれ)?)"
-    r"\s*[。！!？?]*$|"
-    r"(?:オフレコ(?:で|にして|お願い)|off\s+the\s+record)",
-    re.IGNORECASE,
+    r"\s*[。！!？?]*$"
 )
+_JA_OFF_RECORD_RE = re.compile(r"(?:オフレコ(?:で|にして|お願い)|off\s+the\s+record)", re.IGNORECASE)
 
 # 日本語：同一節内の実装・ファイル出力依頼（コード・ファイル・ログ・DB 等への保存禁止）
 _JA_CODE_SUBJECT_RE = re.compile(
@@ -64,10 +66,14 @@ _EN_CONV_TARGET = (
     r"these\s+(?:messages|turns)|our\s+conversation|what\s+i\s+(?:just\s+)?said)"
 )
 _EN_BARE_TARGET_END = r"(?:this|it)\s*(?:to\s+memory|in\s+memory)?\s*[.!]*$"
-_EN_REFUSAL_RE = re.compile(
-    rf"\b{_EN_NEG}\s+{_EN_VERB}\s+(?:{_EN_CONV_TARGET}|{_EN_BARE_TARGET_END})|"
+_EN_EXPLICIT_CONV_REFUSAL_RE = re.compile(
+    rf"\b{_EN_NEG}\s+{_EN_VERB}\s+{_EN_CONV_TARGET}\b|"
     r"\boff\s+the\s+record\b|"
     r"\bforget\s+this\s+(?:conversation|turn|message|chat)\b",
+    re.IGNORECASE,
+)
+_EN_BARE_REFUSAL_RE = re.compile(
+    rf"\b{_EN_NEG}\s+{_EN_VERB}\s+{_EN_BARE_TARGET_END}",
     re.IGNORECASE,
 )
 _EN_QUESTION_PREFIX_RE = re.compile(
@@ -95,15 +101,14 @@ _SERVICE_TOKEN_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"\bBearer\s+([A-Za-z0-9._\-+/=]{12,})\b", re.IGNORECASE)
 
-# キー名 + 区切り（= / : / ：）+ 値（引用符・バッククォート対応）
-_SECRET_KEY_ASSIGN_RE = re.compile(
+# キー名 + 区切り（= / : / ：）の頭部（値本体は括弧・引用符の対応を見て線形抽出し A1/A2 を両立）
+_SECRET_KEY_HEAD_RE = re.compile(
     r'(?:(?<![A-Za-z0-9_])["\'`]?'
     r'(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|'
     r'client[_-]?secret|secret[_-]?key|private[_-]?key|token|secret|password|passwd|pwd)'
     r'["\'`]?'
     r'|パスワード|シークレット|APIキー|アクセストークン|秘密鍵)'
-    r'\s*(?:[:：=])\s*'
-    r'(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|`([^`\r\n]+)`|([^\s,;\}]+))',
+    r'[ \t]*(?:[:：=])[ \t]*',
     re.IGNORECASE,
 )
 
@@ -116,13 +121,158 @@ _DUMMY_RE = re.compile(
     r"^(?:x{4,}|\*{4,}|<[^>]+>|your[_-]?[a-z0-9_-]+|changeme|placeholder|example|dummy|test|none|null|true|false|redacted)$",
     re.IGNORECASE,
 )
-_CODE_EXPR_RE = re.compile(
-    r"(?:^[A-Za-z_][A-Za-z0-9_.]*\([^)]*\)(?:\[[^\]]+\])?$|"  # 関数呼び出し・返り値添字 get_token() / response.json()["token"]
-    r"^[A-Za-z_][A-Za-z0-9_.]*\[[^\]]+\]$|"                  # 添字・型注釈 Optional[str] / cfg["token"]
-    r"^(?:[a-z_][a-z0-9_]*|[A-Z][a-z0-9_]*|[A-Z_][A-Z0-9_]*)(?:\.(?:[a-z_][a-z0-9_]*|[A-Z][a-z0-9_]*|[A-Z_][A-Z0-9_]*))+$)"  # 属性チェーン（JWT 等のランダム混在文字列を除く）
-)
+_IDENT_LOWER_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+_IDENT_TITLE_RE = re.compile(r"^[A-Z][a-z0-9_]*$")
+_IDENT_UPPER_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_IDENT_ANY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PLAIN_WORD_RE = re.compile(r"^(?:[a-z]+|[A-Z]+|[A-Z][a-z]+)$")
 _NON_SECRET_JA_RE = re.compile(r"(?:環境変数|設定ファイル|から読|を参照|を入力|は不要|なし)")
+
+
+def _is_clean_code_ident(seg: str) -> bool:
+    """JWT 等のランダム混在文字列を除いた通常のコード識別子か O(len) で判定する."""
+    return bool(
+        _IDENT_LOWER_RE.match(seg)
+        or _IDENT_UPPER_RE.match(seg)
+        or _IDENT_TITLE_RE.match(seg)
+    )
+
+
+def _is_code_expression(val: str) -> bool:
+    """関数呼び出し・添字・型注記・属性チェーンなどのコード式か 1 回の線形走査で判定する."""
+    s = (val or "").strip()
+    n = len(s)
+    if n < 2:
+        return False
+    if not (s[0].isalpha() or s[0] == "_"):
+        return False
+
+    # 先頭の識別子チェーン（a.b.c）を走査
+    i = 0
+    segs: list[str] = []
+    while i < n:
+        start = i
+        if not (s[i].isalpha() or s[i] == "_"):
+            return False
+        i += 1
+        while i < n and (s[i].isalnum() or s[i] == "_"):
+            i += 1
+        segs.append(s[start:i])
+        if i < n and s[i] == ".":
+            i += 1
+            if i >= n:
+                return False
+            continue
+        break
+
+    # 識別子チェーンのみで終わる場合: 2 セグメント以上かつ全セグメントが通常識別子なら属性参照
+    if i == n:
+        return len(segs) >= 2 and all(_is_clean_code_ident(seg) for seg in segs)
+
+    # 括弧呼び出し・添字・型注記（例: fn(a, b), Dict[str, Any], resp.json()["token"]）
+    if s[i] not in "([":
+        return False
+
+    has_group = False
+    while i < n:
+        ch = s[i]
+        if ch in "([":
+            open_ch = ch
+            close_ch = ")" if ch == "(" else "]"
+            depth = 1
+            in_quote: str | None = None
+            i += 1
+            while i < n and depth > 0:
+                c = s[i]
+                if in_quote is not None:
+                    if c == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if c == in_quote:
+                        in_quote = None
+                else:
+                    if c in ("'", '"'):
+                        in_quote = c
+                    elif c == open_ch:
+                        depth += 1
+                    elif c == close_ch:
+                        depth -= 1
+                i += 1
+            if depth != 0 or in_quote is not None:
+                return False
+            has_group = True
+        elif ch == ".":
+            i += 1
+            if i >= n or not (s[i].isalpha() or s[i] == "_"):
+                return False
+            while i < n and (s[i].isalnum() or s[i] == "_"):
+                i += 1
+        else:
+            return False
+    return has_group
+
+
+def _extract_assigned_value(text: str, start: int) -> str:
+    """代入区切りの直後から、引用符・括弧の対応を見て値またはコード式全体を線形抽出する."""
+    n = len(text)
+    if start >= n or text[start] in "\r\n":
+        return ""
+    first = text[start]
+    if first in ('"', "'", "`"):
+        q = first
+        i = start + 1
+        while i < n and text[i] not in "\r\n":
+            if text[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if text[i] == q:
+                return text[start + 1 : i]
+            i += 1
+        return text[start + 1 : i]
+
+    i = start
+    depth_p = 0
+    depth_b = 0
+    depth_c = 0
+    in_quote: str | None = None
+    while i < n and text[i] not in "\r\n":
+        c = text[i]
+        if in_quote is not None:
+            if c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if c in ("'", '"'):
+            if depth_p + depth_b + depth_c > 0:
+                in_quote = c
+                i += 1
+                continue
+        if c == "(":
+            depth_p += 1
+        elif c == ")":
+            if depth_p == 0:
+                break
+            depth_p -= 1
+        elif c == "[":
+            depth_b += 1
+        elif c == "]":
+            if depth_b == 0:
+                break
+            depth_b -= 1
+        elif c == "{":
+            depth_c += 1
+        elif c == "}":
+            if depth_c == 0:
+                break
+            depth_c -= 1
+        elif depth_p == 0 and depth_b == 0 and depth_c == 0:
+            if c in " \t,;":
+                break
+        i += 1
+    return text[start:i]
 
 
 def strip_images(payload: Any) -> str:
@@ -207,7 +357,7 @@ def _is_secret_looking_value(val: str) -> bool:
         return False
     if _ENV_REF_RE.match(v) or _DUMMY_RE.match(v) or _NON_SECRET_JA_RE.search(v):
         return False
-    if _CODE_EXPR_RE.match(v):
+    if _is_code_expression(v):
         return False
     if len(v) < 16 and _PLAIN_WORD_RE.match(v):
         return False
@@ -230,12 +380,8 @@ def has_secrets(text: str) -> bool:
     for m in _BEARER_RE.finditer(text):
         if _is_secret_looking_value(m.group(1)):
             return True
-    for m in _SECRET_KEY_ASSIGN_RE.finditer(text):
-        val = next((g for g in m.groups() if g is not None), "")
-        while val.endswith(")") and val.count(")") > val.count("("):
-            val = val[:-1]
-        while val.endswith("]") and val.count("]") > val.count("["):
-            val = val[:-1]
+    for m in _SECRET_KEY_HEAD_RE.finditer(text):
+        val = _extract_assigned_value(text, m.end())
         if _is_secret_looking_value(val):
             return True
     return False
@@ -248,20 +394,27 @@ def _is_sentence_save_refusal(sentence: str) -> bool:
     # 英語の疑問文（Why does the hook never save ...?）は拒否ではない
     if _EN_QUESTION_PREFIX_RE.match(s) and s.endswith("?"):
         return False
+    # 英語：会話を名指しした明示的拒否（this conversation 等）は保存先指定語より優先する
+    if _EN_EXPLICIT_CONV_REFUSAL_RE.search(s):
+        return True
     # 英語の保存先指定（Don't save it to disk, ... / Never store it in plain text.）は拒否ではない
     if _EN_NON_CONV_DEST_RE.search(s):
         return False
-    if _EN_REFUSAL_RE.search(s):
+    if _EN_BARE_REFUSAL_RE.search(s):
         return True
-    # 日本語：明示的な会話・応答の保存拒否を優先判定
-    if _JA_EXPLICIT_REFUSAL_RE.search(s):
-        # 同一節内にコード・ファイル等の主語があり、会話主語がない場合は実装依頼として除外しない
-        has_conv_subject = bool(
-            re.search(
-                r"(?:この(?:会話|やりと?り|チャット|ターン|発言|メッセージ|返答|応答|話)|オフレコ|内緒)",
-                s,
-            )
-        )
+    # 日本語：節単位の線形走査で明示的な会話・応答の保存拒否を優先判定
+    if _JA_OFF_RECORD_RE.search(s):
+        return True
+    has_conv_subject = False
+    for clause in _JA_CLAUSE_SPLIT_RE.split(s):
+        if not clause:
+            continue
+        c_has_conv = bool(_JA_CONV_SUBJECT_RE.search(clause))
+        if c_has_conv:
+            has_conv_subject = True
+            if _JA_REFUSAL_VERB_RE.search(clause):
+                return True
+    if _JA_END_REFUSAL_RE.search(s):
         if not has_conv_subject:
             for clause in _JA_CLAUSE_SPLIT_RE.split(s):
                 if re.search(r"(?:保存|記憶|記録|覚え)", clause) and _JA_CODE_SUBJECT_RE.search(clause):

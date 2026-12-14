@@ -389,6 +389,8 @@ cat ~/.n3mc-free-antigravity/.memory/audit.log | tail -3
 
 同じ文を 2 回差し込まない設定（`pair_dedupe_enabled`）は、指示書にあります。
 
+このほか、既定で `true` の任意設定として `fts_stopwords`（キーワード検索から機能語や定型ノイズ語を除く）と `fact_evidence_gate_enabled`（事実質問に明らかに答えられない候補を弱い候補へ下げる）があり、`config.json` で `false` にすると無効にできます。
+
 ### 同じ PC のほかの N3MC と記憶を共有する(任意)
 
 この PC でほかの N3MC Free または Pro（たとえば、ほかの AI エージェント用の版）をすでに使っているなら、自分の記憶を持つ代わりに、その記憶へ保存し、その記憶を検索できます。`~/.n3mc-free-antigravity/config.json` に、相手のサーバーのポートと、データフォルダの絶対パスを書きます:
