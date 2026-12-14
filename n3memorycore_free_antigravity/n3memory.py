@@ -1985,15 +1985,25 @@ def _delete_turn_pending(session_id: str | None) -> None:
 
 
 def _record_turn_exclusion(session_id: str | None, prev_turn_id: str | None) -> tuple[bool, bool, bool]:
-    """除外ターンを skip-<UUID4> + skip_ マーカーで記録する."""
+    """除外ターンを skip-<UUID4> + skip_ マーカー（＋補助マーカー・旧 ID 除去）で記録する."""
     skip_tid = f"skip-{uuid.uuid4()}"
     tid_written = _write_turn_id(session_id, skip_tid)
     marker_written = exclusion.write_skip_marker(session_id, skip_tid, memory_dir=MEMORY_DIR)
+    exclusion.write_compact_skip_marker(session_id, skip_tid, memory_dir=MEMORY_DIR)
     prev_marked = False
     if tid_written:
         _delete_turn_pending(session_id)
     else:
+        # 古い有効 turn_id への誤帰属を防ぐため、可能なら旧 turn_id ファイルを除去する
+        try:
+            old_p = _turn_id_path(session_id)
+            if os.path.exists(old_p):
+                os.unlink(old_p)
+        except OSError:
+            pass
         prev_marked = exclusion.write_skip_marker(session_id, prev_turn_id or "", memory_dir=MEMORY_DIR)
+        exclusion.write_compact_skip_marker(session_id, prev_turn_id or "", memory_dir=MEMORY_DIR)
+        exclusion.write_session_exclusion_flag(session_id, memory_dir=MEMORY_DIR)
     if not tid_written or not marker_written:
         _append_audit_stage(
             {
@@ -2006,6 +2016,23 @@ def _record_turn_exclusion(session_id: str | None, prev_turn_id: str | None) -> 
         if not tid_written and not prev_marked:
             _notify("exclusion_write_failed", exclusion.EXCLUSION_WRITE_FAILED_NOTICE)
     return tid_written, marker_written, prev_marked
+
+
+def _record_turn_disconnected(session_id: str | None, prev_turn_id: str | None) -> None:
+    """接続先サーバー不通のターンを disconnected-<UUID4> として隔離し、旧 turn_id への誤紐付けを防ぐ."""
+    disc_tid = f"disconnected-{uuid.uuid4()}"
+    tid_written = _write_turn_id(session_id, disc_tid)
+    exclusion.write_disconnected_marker(session_id, disc_tid, memory_dir=MEMORY_DIR)
+    _delete_turn_pending(session_id)
+    if not tid_written:
+        try:
+            old_p = _turn_id_path(session_id)
+            if os.path.exists(old_p):
+                os.unlink(old_p)
+        except OSError:
+            pass
+        exclusion.write_disconnected_marker(session_id, prev_turn_id or "", memory_dir=MEMORY_DIR)
+        exclusion.write_disconnected_marker(session_id, "", memory_dir=MEMORY_DIR)
 
 
 def _read_tail_lines_lf(path: str) -> list[str]:
@@ -2377,9 +2404,9 @@ def cmd_hook_submit(raw_stdin: str) -> int:
                 "This turn was neither searched nor saved; it is kept only in audit.log."
             )
             _notify("shared_server_unavailable", msg)
+            _record_turn_disconnected(session_id, prev_tid_before)
             if is_ag and cur_key:
                 _write_turn_key(session_id, cur_key)
-                _delete_turn_pending(session_id)
             notices = _take_notices()
             _print_hook_output(
                 render_placeholder(
@@ -2452,22 +2479,38 @@ def cmd_hook_submit(raw_stdin: str) -> int:
         )
 
     if prev_reply and prev_reply.strip():
-        if exclusion.is_turn_excluded(session_id, salvage_prev_tid, memory_dir=MEMORY_DIR) or exclusion.has_secrets(prev_reply):
-            extra_notices.append(exclusion.EXCLUSION_NOTICE)
+        if exclusion.is_turn_disconnected(session_id, salvage_prev_tid, memory_dir=MEMORY_DIR):
+            pass
         else:
-            salvage_tid = salvage_prev_tid or str(uuid.uuid4())
-            purified_prev = purify_text(prev_reply)
-            for chunk in add_chunk_prefixes(chunk_text(purified_prev, max_chars=400, overlap=40), assistant_role):
-                _save_record(
-                    chunk,
-                    cfg,
-                    agent_name=agent_name,
-                    session_id=session_id,
-                    turn_id=salvage_tid,
-                    project=project_name,
-                    server_ok=server_ok,
-                    connected_port=connected_port,
-                )
+            prev_excl, prev_excl_reason = exclusion.evaluate_turn_exclusion(
+                payload,
+                session_id,
+                salvage_prev_tid,
+                reply_text=prev_reply,
+                for_previous_turn=True,
+                memory_dir=MEMORY_DIR,
+                notices_file=NOTICES_FILE,
+                audit_log=AUDIT_LOG,
+            )
+            if prev_excl:
+                if prev_excl_reason in ("unverified_exclusion", "unverified_turn"):
+                    extra_notices.append(exclusion.EXCLUSION_WRITE_FAILED_NOTICE)
+                else:
+                    extra_notices.append(exclusion.EXCLUSION_NOTICE)
+            else:
+                salvage_tid = salvage_prev_tid or str(uuid.uuid4())
+                purified_prev = purify_text(prev_reply)
+                for chunk in add_chunk_prefixes(chunk_text(purified_prev, max_chars=400, overlap=40), assistant_role):
+                    _save_record(
+                        chunk,
+                        cfg,
+                        agent_name=agent_name,
+                        session_id=session_id,
+                        turn_id=salvage_tid,
+                        project=project_name,
+                        server_ok=server_ok,
+                        connected_port=connected_port,
+                    )
 
     # 3. 検索＆レンダリング（例外が起きてもステップ 4 の保存は必ず実行する）
     if not stripped_user:
@@ -2524,12 +2567,9 @@ def cmd_hook_submit(raw_stdin: str) -> int:
         )
     tid_written = _write_turn_id(session_id, new_turn_id)
     if tid_written:
-        empty_skip = exclusion.skip_marker_path(session_id, "", memory_dir=MEMORY_DIR)
-        if os.path.exists(empty_skip):
-            try:
-                os.unlink(empty_skip)
-            except OSError:
-                pass
+        exclusion.clear_session_exclusion_flag(session_id, memory_dir=MEMORY_DIR)
+        exclusion.clear_disconnected_marker(session_id, "", memory_dir=MEMORY_DIR)
+        _clear_notice("exclusion_write_failed")
     else:
         _append_audit_stage(
             {"hook": "PreInvocation", "stage": "turn_id_write_failed", "turn_pending_written": pending_written}
@@ -2589,8 +2629,8 @@ def cmd_save_antigravity_turn(raw_stdin: str) -> int:
 
     raw_turn_id = unconfirmed_pending_tid if unconfirmed_pending_tid is not None else turn_id_from_file
 
-    # 除外チェック（仮 UUID 発番の前に生の raw_turn_id で判定し、空文字マーカーも正しく拾う）
-    if exclusion.is_turn_excluded(session_id, raw_turn_id, memory_dir=MEMORY_DIR):
+    # 接続不通（監査のみ）ターンは復旧後も保存・送信しない
+    if exclusion.is_turn_disconnected(session_id, raw_turn_id, memory_dir=MEMORY_DIR):
         if is_ag:
             print(json.dumps({"decision": "stop"}))
         return 0
@@ -2603,13 +2643,27 @@ def cmd_save_antigravity_turn(raw_stdin: str) -> int:
         extracted = exclusion.extract_stop_reply_text(payload)
         reply_text = sanitize_surrogates(extracted) if extracted else None
 
-    # Stop ペイロード（lastUserInput の保存拒否・イベント秘密）および応答の資格情報チェック
-    # （返答本文には保存拒否判定をかけない）
-    if exclusion.current_event_excluded(payload) or (reply_text and exclusion.has_secrets(reply_text)):
-        if not exclusion.write_skip_marker(session_id, raw_turn_id or "", memory_dir=MEMORY_DIR):
-            _append_audit_stage(
-                {"stage": "exclusion_write_failed", "turn_id_written": False, "marker_written": False, "previous_turn_marked": False}
-            )
+    # 共通除外判定ゲート（既存除外・同一ターン USER_INPUT の拒否/秘密・応答の秘密・検証不能時の安全側スキップ）
+    should_excl, excl_reason = exclusion.evaluate_turn_exclusion(
+        payload,
+        session_id,
+        raw_turn_id,
+        reply_text=reply_text,
+        for_previous_turn=False,
+        memory_dir=MEMORY_DIR,
+        notices_file=NOTICES_FILE,
+        audit_log=AUDIT_LOG,
+    )
+    if should_excl:
+        if excl_reason in ("user_refusal_or_secret", "reply_secret"):
+            exclusion.write_compact_skip_marker(session_id, raw_turn_id or "", memory_dir=MEMORY_DIR)
+            if not exclusion.write_skip_marker(session_id, raw_turn_id or "", memory_dir=MEMORY_DIR):
+                _append_audit_stage(
+                    {"stage": "exclusion_write_failed", "turn_id_written": False, "marker_written": False, "previous_turn_marked": False}
+                )
+                _notify("exclusion_write_failed", exclusion.EXCLUSION_WRITE_FAILED_NOTICE)
+        elif excl_reason in ("unverified_exclusion", "unverified_turn"):
+            _append_audit_stage({"hook": "Stop", "stage": "exclusion_unverified_skipped", "reason": excl_reason})
             _notify("exclusion_write_failed", exclusion.EXCLUSION_WRITE_FAILED_NOTICE)
         if is_ag:
             print(json.dumps({"decision": "stop"}))
@@ -2829,6 +2883,9 @@ def _housekeeping() -> None:
                 or (name.startswith("turn_key_") and name.endswith(".txt"))
                 or (name.startswith("turn_pending_") and name.endswith(".txt"))
                 or name.startswith("skip_")
+                or name.startswith("x_")
+                or name.startswith("xe_")
+                or name.startswith("d_")
             ):
                 p = os.path.join(MEMORY_DIR, name)
                 try:

@@ -126,11 +126,16 @@ def main() -> int:
         cur_tid = exclusion.resolve_stop_turn_id(
             sess_str, is_ag, memory_dir=mdir, turn_id_file=TURN_ID_FILE
         )
-        if exclusion.is_turn_excluded(sess_str, cur_tid, memory_dir=mdir):
-            skip_audit = True
-        elif exclusion.current_event_excluded(parsed_dict):
-            skip_audit = True
-        elif exclusion.has_secrets(exclusion.extract_stop_reply_text(parsed_dict)):
+        should_exclude, _excl_reason = exclusion.evaluate_turn_exclusion(
+            parsed_dict,
+            sess_str,
+            cur_tid,
+            for_previous_turn=False,
+            memory_dir=mdir,
+            notices_file=os.path.join(mdir, "notices.json"),
+            audit_log=AUDIT_LOG,
+        )
+        if should_exclude:
             skip_audit = True
     else:
         if exclusion.has_secrets(raw_stdin):
