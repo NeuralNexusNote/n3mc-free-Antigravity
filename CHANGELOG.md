@@ -4,6 +4,29 @@ All notable changes to N3MemoryCore Free for Antigravity are documented here.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-15
+
+### Changed
+- **The rules file says what is not saved**: the template (`<!-- n3mc-free-antigravity-behavior
+  v4 -->`) gains a "What Is Not Saved" section: code blocks become `[code
+  omitted]`, only the last message of each Antigravity turn is saved (not the
+  tool calls or their output), and refused turns and messages with credentials
+  are not saved. An unedited v3 file is backed up and replaced.
+- **`python3 -m` on a PC without `python`**: the rules file tells Antigravity
+  to run the memory commands as `python3 -m` there (common on Linux).
+- **Only you can read `audit.log` (Linux)**: the log, which holds the raw text
+  of every message, is created with mode 0600 and its folders are kept at
+  0700; a log and folders an earlier version made are tightened on the next
+  write.
+- **Chunks of English text start at a word**: the 40-character overlap between
+  chunks no longer begins in the middle of a word, so no word fragment goes
+  into the keyword index.
+
+### Fixed
+- **A rules file written by 1.9.1 – 1.9.2 is replaced too**: its template is
+  now among the known ones, so it is backed up and replaced instead of being
+  reported as edited by hand.
+
 ## [1.9.5] - 2026-12-14
 
 ### Added

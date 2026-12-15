@@ -1,4 +1,4 @@
-# N3MemoryCore (N3MC) v1.9.5 [Immutable Memory]
+# N3MemoryCore (N3MC) v1.10.0 [Immutable Memory]
 > A NeuralNexusNote™ product
 
 > **What is "Immutable Memory"?** Every save is physically committed to disk the instant it occurs — no buffering, no async writes. Even a forced kill of the process immediately after saving leaves the data intact. This is the core design principle of N3MC.
@@ -48,9 +48,9 @@ There are two ways to set it up. Method A, generating the code from this specifi
 **Method A: Generate from the spec (primary, recommended)**
 
 1. **Make a folder**: in File Explorer, create one empty folder (for example `C:\Users\<you>\n3mc-free-Antigravity`). The code is generated in this folder and stays in use after setup; do not delete or move it later.
-2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.9.5_Free_EN.md` into that folder (put nothing else in it).
+2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.10.0_Free_EN.md` into that folder (put nothing else in it).
 3. **Open Antigravity in that folder**: open Antigravity and open the folder created in step 1 as your workspace. (In a terminal, change to that folder and run `agy`.)
-4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.5_Free_EN.md`."
+4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.10.0_Free_EN.md`."
    - Code implementation, hook registration, and configuration file updates are all done automatically by Antigravity. The only step for you is to confirm the install folder at the start (see "Install folder check" below).
    - **💡 Neon is recommended for code generation.** It offers a good balance of speed, cost, and implementation quality.
 
@@ -151,7 +151,7 @@ n3mc-free-Antigravity/                       # Repository root
 ├── LICENSE / NOTICE / CHANGELOG.md / PHILOSOPHY.md / SECURITY.md
 ├── .gitignore
 ├── .github/                                 # issue templates and the PyPI publish workflow
-├── N3MemoryCore_v1.9.5_Free_EN.md / _JP.md  # this specification
+├── N3MemoryCore_v1.10.0_Free_EN.md / _JP.md  # this specification
 ├── n3memorycore_free_antigravity/           # ★ The Python package (PEP 8 lowercase)
 │   ├── __init__.py                          # exposes __version__
 │   ├── paths.py                             # resolves ~/.n3mc-free-antigravity/ (or $N3MC_FREE_ANTIGRAVITY_HOME) and ~/.gemini/config/hooks.json (or $N3MC_HOOKS_CONFIG_PATH) at import time
@@ -226,7 +226,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "n3memorycore-free-antigravity"
-version = "1.9.5"
+version = "1.10.0"
 description = "Persistent hybrid-search memory store for Antigravity (Free Edition)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -1343,12 +1343,13 @@ Up to v1.3.x, `--search` results were also written to `~/.n3mc-free-antigravity/
 
 ### Behavior Guidelines File Versioning (`_ensure_behavior_md`)
 
-Antigravity loads `.agents/rules/n3mc-behavior.md` automatically at session start. The first line of the template (`_BEHAVIOR_MD_CONTENT`) is the version marker `<!-- n3mc-free-antigravity-behavior v3 -->` (`v2` in v1.4.0 – v1.5.0), and the template contains the following sections:
+Antigravity loads `.agents/rules/n3mc-behavior.md` automatically at session start. The first line of the template (`_BEHAVIOR_MD_CONTENT`) is the version marker `<!-- n3mc-free-antigravity-behavior v4 -->` (`v2` in v1.4.0 – v1.5.0, `v3` in v1.9.1 – v1.9.5), and the template contains the following sections:
 
-- **Fully Automatic Saving** — hooks save every conversation. Do not call `--buffer` manually. Stay silent on successful saves.
+- **Fully Automatic Saving** — hooks save every conversation: every non-empty user message and, of each Antigravity response, the last message of the turn. Do not call `--buffer` manually. Stay silent on successful saves.
+- **What Is Not Saved** — a record is not a full copy of the session. Fenced code blocks become `[code omitted]`; of an Antigravity turn only the last message is saved, not the earlier messages, the tool calls or their output (command output, file contents); a turn the user asks not to save and a message that holds a credential are not saved (§4.5 "Save refusals and credentials"). When code or output a record mentions is needed, read the file or run the command again. This keeps Antigravity from assuming that the memory holds code or command output.
 - **Recalled Memory Context** — every turn, `# Recalled Memory Context` arrives as the output of the PreInvocation hook. Read `## Top matches` first and use `## Previous matching Q-A exchanges` as supplementary context. If several versions of the same content appear, the one with the newer `saved` is the current one. If there is a `> ⚠️ N3MC notice:` line, relay its content to the user.
 - **Weak Matches** — records under `## Possibly related (weak matches — may be unrelated)` did not pass the relevance floors and are often unrelated. Use one only when it is actually relevant to the question; if it is not, ignore it and do not mention it.
-- **Active RAG** — when context is insufficient, run `python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"` yourself (the `python -m` form, not `n3mc-free-antigravity`; see §4 ② for why).
+- **Active RAG** — when context is insufficient, run `python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"` yourself (the `python -m` form, not `n3mc-free-antigravity`; see §4 ② for why). On a PC without `python`, run `python3 -m`, also when a line shown says `python -m`.
 - **Cut Exchanges** — if a Q-A exchange has an `_(… omitted …)_` line and the omitted part is needed for the answer, run the `python -m n3memorycore_free_antigravity.n3memory --show-turn <turn_id>` written there to read the full text.
 - **Recall Acknowledgment** — only when search results actually shape the reply, open the reply with a short acknowledgment in the user's language.
 - **Fatal-Failure Warning** — surface physical save failures prominently.
@@ -1362,7 +1363,7 @@ File handling:
 | Content is **identical to one of the previously distributed templates** | Back it up (`n3mc-behavior.md.bak-n3mc-<datetime>`), then replace it with the current template |
 | Anything else (edited by the user) | **Do not replace it.** Emit the notice `behavior_md_edited:<hash>` ("The rules file <absolute path> has been edited by hand, so it was not updated. Merge the new template manually if needed."), where `<hash>` is the first 12 hex chars of the SHA-256 of the file's absolute path |
 
-- "Identical to a previous template" is decided by comparing the first 16 hex chars of the SHA-256 of the content (with line endings normalized to LF) against `_KNOWN_BEHAVIOR_MD_HASHES`. The templates up to v1.3.x are `ade0a59b94f59f9a` and `34ed39efe5a3833d`. The `v2` template of v1.4.0 – v1.5.0 is `5af3c015c06c62c1`.
+- "Identical to a previous template" is decided by comparing the first 16 hex chars of the SHA-256 of the content (with line endings normalized to LF) against `_KNOWN_BEHAVIOR_MD_HASHES`. The templates up to v1.3.x are `ade0a59b94f59f9a` and `34ed39efe5a3833d`. The `v2` template of v1.4.0 – v1.5.0 is `5af3c015c06c62c1`. The `v3` templates are `ed71d5f581ff7d49` (v1.9.1 – v1.9.2) and `46fb0b4810bf85a7` (v1.9.5).
 - **Whenever the template changes, bump the marker version and add the hash of the previous template to `_KNOWN_BEHAVIOR_MD_HASHES`.**
 - **Old notice key**: the v1.4.0 key `behavior_md_edited` (without a path hash) can no longer be cleared by the rule above, so `_ensure_behavior_md` removes it whenever it runs.
 - **One notice per file**: notices live in one `notices.json` per PC, but rules files are per project, so the key includes a hash of the path and the message names the file. With one key without the path, the message would not say which project's file was meant, and it would keep appearing once a day after the user had merged the template, because nothing would clear it.
@@ -1370,7 +1371,7 @@ File handling:
 - **Template text**: `_BEHAVIOR_MD_CONTENT` is exactly the text below, with a line feed after the last line. Write it as it is; do not rephrase it. The section list above is a summary of it. When this text changes, the marker version goes up and the hash of this text joins `_KNOWN_BEHAVIOR_MD_HASHES` (rule above), so the text itself has to be reproducible.
 
 ````markdown
-<!-- n3mc-free-antigravity-behavior v3 -->
+<!-- n3mc-free-antigravity-behavior v4 -->
 # N3MemoryCore Behavioral Guidelines
 
 These guidelines apply to every Antigravity session in this project. They are
@@ -1378,9 +1379,17 @@ loaded automatically from `.agents/rules/` at session start.
 
 ## Fully Automatic Saving
 All conversations are saved by hooks (PreInvocation + Stop). Do NOT call
-`--buffer` manually. Every non-empty user message and Antigravity response is
-recorded character-for-character; there is no length filter and no skip-pattern
-filter. Make NO acknowledgement when a save succeeds — silence is correct.
+`--buffer` manually. Every non-empty user message is recorded, and of each
+Antigravity response the last message; there is no length filter. Make NO
+acknowledgement when a save succeeds — silence is correct.
+
+## What Is Not Saved
+A record is not a full copy of the session. Fenced code blocks are saved as
+`[code omitted]`. Of each Antigravity turn only the last message is saved: earlier
+messages, tool calls and their output (command output, file contents) are not.
+A turn the user asks not to save and a message that holds a credential are not
+saved. When you need code or output that a record mentions, read the file or
+run the command again.
 
 ## Recalled Memory Context
 Every turn, the PreInvocation hook adds a `# Recalled Memory Context` block
@@ -1404,6 +1413,9 @@ reliably include the Python `Scripts/` directory where the `n3mc-free-antigravit
 lives, so `n3mc-free-antigravity --search ...` works in interactive shells but fails in
 production with `command not found`. `python -m` resolves through the Python
 interpreter (which is on `PATH`) and is portable across venvs and platforms.
+Where `python` is not a command (common on Linux), run the same command as
+`python3 -m n3memorycore_free_antigravity.n3memory ...`, also when a line shown to
+you says `python -m`.
 
 ## Cut Exchanges
 A Q-A exchange may end with a line like
@@ -1544,13 +1556,14 @@ Reads the Stop-hook JSON from stdin, extracts Antigravity's reply from `transcri
 
 N3MC is marketed as **complete preservation** (完全保存). The hook write path therefore honors these six guarantees:
 
-1. Every user message and every Antigravity response is recorded in FULL, character-for-character, with no truncation.
+1. Every user message and every Antigravity response is recorded in FULL, character-for-character, with no truncation. The "Antigravity response" is the last message of Antigravity's turn (not the earlier messages, the tool calls or their output). The exceptions are those of 3.
 2. Long content is split into overlapping chunks by `chunk_text` (max_chars=400, overlap=40, paragraph → sentence → hard-window hierarchy). Each chunk is tagged `[user]` / `[assistant]` for single-chunk content, or `[user i/N]` / `[assistant i/N]` for multi-chunk content.
    - **Sentence ends**: a sentence ends at `.` `!` `?` followed by whitespace, **or** at `。` `！` `？` (no whitespace needed). With the ASCII marks alone, Japanese text without blank lines would fall through to the 400-character hard window and be cut mid-sentence.
+   - **The overlap starts at a word** (`_overlap_tail`): the overlap is the previous chunk's last 40 characters (or as many as fit). Only when that cut falls inside an ASCII word (the characters on both sides of the cut are ASCII letters, digits or `_`), the tail starts after its first whitespace instead. A tail without whitespace (Japanese or Chinese text, for example) is kept as it is. Why: cut by count alone, many English chunks began with a word fragment (`ation of the …`); the fragment goes into the full-text index as a word of its own and matches no query.
    - **Length bound**: no chunk is longer than `max_chars`, overlap and separator included. When the previous chunk's 40-character tail, the separator and the next part would together exceed `max_chars`, the tail is shortened to fit (to nothing when the part alone fills the chunk; the separator is then dropped too). A part longer than `max_chars` goes to the hard window, whose windows are at most `max_chars` long. Why: if the tail were added without checking, `chunk_text('x' * 10 + '\n\n' + 'y' * 400)` would return a 412-character chunk; for Japanese text, where a character is about one token, that moves a chunk toward the embedding model's 512-token input limit, beyond which the text is not embedded.
    - **What "character-for-character" covers**: every character of the message is in some chunk, in order. The chunk boundaries are not byte-exact: paragraphs are stripped and re-joined with one blank line (`\n\n`), sentences with one space, and neighbouring chunks share up to 40 characters of overlap. Joining the chunks therefore does not reproduce the original whitespace between paragraphs and sentences; `audit.log` keeps the raw input.
 3. NO length filter, NO skip-pattern filter (the only turns left out are those of §4.5 "Save refusals and credentials"). Fenced code blocks ARE substituted with `[code omitted]` per documented product design (applied once to the **whole** message before chunking — §5.4); this is the single documented exception and applies to conversation records only (source code is not in scope of complete recording). N3MemoryCore records conversation text, not source code. Inline backtick spans are preserved.
-4. An append-only JSONL audit log at `~/.n3mc-free-antigravity/.memory/audit.log` is written BEFORE anything can fail. This is the last-resort authoritative transcript. Every hook invocation (PreInvocation + Stop) writes one JSON record: `{"ts", "hook", "raw", "payload"}`.
+4. An append-only JSONL audit log at `~/.n3mc-free-antigravity/.memory/audit.log` is written BEFORE anything can fail. This is the last-resort authoritative transcript. Every hook invocation (PreInvocation + Stop) writes one JSON record: `{"ts", "hook", "raw", "payload"}`. **Only the user can read `audit.log`** (it holds the raw text of every message, code blocks and credentials included; the folder also holds the database): every writer of the log (the two hooks and `_append_audit_stage` of `n3mc-free-antigravity`) appends through `paths.append_audit_line`, which creates the log with mode `0600` and keeps `~/.n3mc-free-antigravity` and `~/.n3mc-free-antigravity/.memory` at `0700`; on every write it takes the group and other bits off the folders, `audit.log` and `audit.log.1` an earlier version made (POSIX). A failing `chmod` is ignored (the write goes on).
 5. On HTTP POST failure to the embedding server, writes fall back to `_buffer_direct` (direct SQLite insert without an embedding; re-indexed by the next `--repair`). Silent drops are forbidden; every failure path either succeeds via fallback or emits to stderr.
 6. Image-only prompts still trigger repair + search + assistant-turn save + audit-log entry, and still start a new `turn_id`. Only Step 4 (user save) is skipped because there is no user text to record.
 
@@ -1568,7 +1581,7 @@ N3MC is marketed as **complete preservation** (完全保存). The hook write pat
 - **[Implementation Specs] Detection of unindexed data**: Detect records that exist in the `memories` table but not in `memories_vec` **or** `memories_fts` as unindexed data (both indexes checked, written as `m.rowid NOT IN (SELECT rowid FROM memories_vec)` and the same for `memories_fts`; **do not LEFT JOIN `memories_vec`**: in a join, sqlite-vec looks up the vec0 table once per `memories` row, about 0.5 ms per record on a file DB, so the check would grow with the DB — 0.5 s at 1,600 records, about 10 s at 20,000 — and, because `--hook-submit` calls `/repair` before every prompt, every prompt would wait that long even with nothing to repair. Each `NOT IN` subquery is read once: 3.6 ms at 1,600 records, the same rows as the join). Generate embeddings for vec-missing records and re-insert into FTS for fts-missing records (into `memories_fts`, and into `memories_fts_bi` when its row is missing too). Also runs the one-time FTS punctuation cleaning migration on first execution (see §3 "FTS punctuation stripping"). Output a warning only if 1 or more records were repaired (`n3mc-free-antigravity --repair` prints `Repaired N record(s)` to stdout only when the count is 1 or more, and nothing when it is 0; `--hook-submit` prints `N3MC: Repaired N record(s)` to stderr). **`count`**: the `count` of the `/repair` response and of the warning is the number of records this call actually changed — an FTS row cleaned or re-inserted, or a vector added. A record that was looked at but not changed (its embedding could not be computed and its FTS row was already there) is not counted. Counting every record looked at would make each call report `Repaired N record(s)` while the embedding model is unavailable, though it repaired none. **Two repairs at once**: the embeddings are computed outside any write transaction (§3.5 "No write lock while embedding"), so two repairs (two chats, a hook and `--repair`) may pick the same rows. Write each batch inside `BEGIN IMMEDIATE` and, for every row, check again there whether its `memories_fts` row and its `memories_vec` row already exist; insert only what is still missing. Without this the second repair would fail with `UNIQUE constraint failed on memories_vec primary key` (nothing would be lost).
 ### 5.3 AI Behavioral Guidelines
 
-- **[AI Behavioral Guidelines] Fully Automatic Saving**: All conversations are automatically saved by hooks (PreInvocation / Stop). Antigravity does not need to judge what to save or manually call `--buffer`. **Every non-empty user message and every non-empty Antigravity response is recorded in FULL, character-for-character, with no truncation.** There is no length filter (no `len(text) >= 10` / `>= 3` threshold) and no skip-pattern filter (no `_SKIP_PATTERNS` "ok / yes / thanks" routine-response filter). Short acknowledgements such as `ok` or `yes` are recorded like any other input.
+- **[AI Behavioral Guidelines] Fully Automatic Saving**: All conversations are automatically saved by hooks (PreInvocation / Stop). Antigravity does not need to judge what to save or manually call `--buffer`. **Every non-empty user message and every non-empty Antigravity response (the last message of the turn) is recorded in FULL, character-for-character, with no truncation, except for the replacements and turns of §5.1, 3.** There is no length filter (no `len(text) >= 10` / `>= 3` threshold) and no skip-pattern filter (no `_SKIP_PATTERNS` "ok / yes / thanks" routine-response filter). Short acknowledgements such as `ok` or `yes` are recorded like any other input.
 - **[AI Behavioral Guidelines] Silence on successful save**: When a save succeeds, make no report or acknowledgment — maintain silence.
 - **[AI Behavioral Guidelines] Active RAG**: When knowledge is insufficient, proactively execute `--search` (`python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`) to retrieve relevant memories.
 - **[AI Behavioral Guidelines] Recall acknowledgment**: When `--search` results **actually shape your reply** (you are recalling information saved in an earlier turn), open the reply with a short acknowledgment **in the user's language**, e.g. Japanese 「前回の回答がメモリに保存されています。」 or English "Pulling this from earlier memory in this session." **If no relevant memory was found, or if retrieved snippets did not influence your answer, do not announce anything.** Never announce the mere act of searching — only the act of recalling. This lets the user see the memory layer is alive each turn.
@@ -1705,7 +1718,7 @@ After computing scores, `hybrid_search` shapes the results in the following orde
 
 ---
 
-## 6. Autonomous Evaluation ([N3MC v1.9.5 Evidence Report])
+## 6. Autonomous Evaluation ([N3MC v1.10.0 Evidence Report])
 After implementation is complete, autonomously resolve the following tests and report a perfect score (⭐⭐⭐⭐⭐).
 
 > **How to run them (to save time)**: when the tests use a temporary data folder:
@@ -1769,7 +1782,7 @@ After implementation is complete, autonomously resolve the following tests and r
       ```
       Pass criterion: prints `OK` (the check looks for this package's entry point or module, so another edition's `n3mc_hook.py` does not satisfy it). If this assertion fails, **the implementation is not complete** — run `n3mc-free-antigravity --init` (Method B) or re-run the idempotent installer (Method A) in §4 ① before continuing. Without this gate, the next two sub-tests will appear to pass when run from inside the project directory (where local hooks may exist or developers run hooks manually) yet fail silently for any session the user opens elsewhere — exactly the cross-session RAG failure this gate exists to prevent.
    2. **PreInvocation**: From an Antigravity session running **outside the n3mc-free-Antigravity project directory** (e.g. `~`), send a user message and confirm that `# Recalled Memory Context` is included in that turn's context (via the hook's `injectSteps`). Confirm that both the preceding Antigravity response (read from the transcript when Stop did not save it, §4 ②) and the user message are saved to the DB (check `n3mc-free-antigravity --list` for records with `[assistant]` and `[user]` prefixes). The "outside the project directory" stipulation is essential — running the test from inside the project would mask a missing global registration.
-   3. **Stop**: After session termination of that same outside-the-project session, confirm that Antigravity's final response is saved to the DB. Confirm that the first line of the project's `.agents/rules/n3mc-behavior.md` is `<!-- n3mc-free-antigravity-behavior v3 -->`. Confirm that the project's `.claude/CLAUDE.md` contains **no** `@import` line for `memory_context.md`.
+   3. **Stop**: After session termination of that same outside-the-project session, confirm that Antigravity's final response is saved to the DB. Confirm that the first line of the project's `.agents/rules/n3mc-behavior.md` is `<!-- n3mc-free-antigravity-behavior v4 -->`. Confirm that the project's `.claude/CLAUDE.md` contains **no** `@import` line for `memory_context.md`.
 
 8. **stdout output test (no memory_context.md)**: Run `--search` and confirm that results are **printed to stdout** and that `~/.n3mc-free-antigravity/.memory/memory_context.md` is **not created**.
 
@@ -1918,7 +1931,8 @@ Embeddings are replaced with deterministic fake vectors built from `zlib.crc32` 
 | `TestSearchShaping` | Candidates below `vector_min_cos` are discarded; relative cutoff; `_version_group` rows survive the cutoff; the newer version comes first; identical content is collapsed; `pair_top_n`, `pair_max_chars`, and `pairs_omitted`; a 30-day-old record from another session with high similarity survives the relative cutoff while a current-session record with lower similarity is present; a keyword-only hit from another session survives `min_score`; the order is still by the final score (current session first); a 400-day-old record with high similarity is returned even when it is the only candidate (`min_score` and the relative cutoff ignore `time_decay`); when a new and a 400-day-old record with the same similarity are both present, both are returned and the new one comes first |
 | `TestRender` | `saved=` is local time; the versions sentence; the omission line contains `--show-turn`; notices appear at the top; weak rows appear under `## Possibly related (weak matches — may be unrelated)` after Top matches and before the Q-A exchanges, numbered on from Top matches; with no top matches, `_No relevant memories found._` is followed by the weak-matches heading (rows from `[1]`); no weak heading when there are no weak rows |
 | `TestNoContextFile` | `--search` does not create `memory_context.md`; `--stop` removes the `@import` of this installation's `CONTEXT_FILE` from CLAUDE.md (with backup, keeping CRLF, paths containing spaces, forward or back slashes); does not touch the file when no line matches; deletes the old file and creates the marker; keeps a relative `@../.memory/memory_context.md`, an `@` line pointing at another folder's `memory_context.md`, and `@docs/notes_about_memory_context.md`; removes an `@import` on the first line of a CLAUDE.md with a BOM and writes it back with the BOM; a cp932 CLAUDE.md stays byte-for-byte unchanged and `--stop` raises no exception |
-| `TestBehaviorMd` | Leaves the file alone when the marker matches; `_KNOWN_BEHAVIOR_MD_HASHES` contains the three hashes `ade0a59b94f59f9a`, `34ed39efe5a3833d` and `5af3c015c06c62c1` (this specification gives only the hashes, not the old bodies, so the test checks that they are in the constant); backs up and replaces a file whose hash is in that constant (the test uses a stand-in old template and adds its hash to the constant; the new file starts with `<!-- n3mc-free-antigravity-behavior v3 -->` and contains the Weak Matches section); does not replace a hand-edited file and emits a notice; the notice key contains a hash of the path and the message contains the path; two hand-edited files give two notices; the notice is cleared when the file's first line becomes the current marker |
+| `TestBehaviorMd` | Leaves the file alone when the marker matches; `_KNOWN_BEHAVIOR_MD_HASHES` contains the five hashes `ade0a59b94f59f9a`, `34ed39efe5a3833d`, `5af3c015c06c62c1`, `ed71d5f581ff7d49` and `46fb0b4810bf85a7` (this specification gives only the hashes, not the old bodies, so the test checks that they are in the constant); backs up and replaces a file whose hash is in that constant (the test uses a stand-in old template and adds its hash to the constant; the new file starts with `<!-- n3mc-free-antigravity-behavior v4 -->` and contains the Weak Matches and What Is Not Saved sections and `python3 -m`, and not `character-for-character` or `skip-pattern`); does not replace a hand-edited file and emits a notice; the notice key contains a hash of the path and the message contains the path; two hand-edited files give two notices; the notice is cleared when the file's first line becomes the current marker |
+| `TestAuditLogIsPrivate` | the two hooks and `_append_audit_stage` write through `append_audit_line`; (POSIX) even with umask `002` a new `audit.log` is `0600` and `~/.n3mc-free-antigravity` and `~/.n3mc-free-antigravity/.memory` are `0700`; folders at `0775` and `audit.log` / `audit.log.1` at `0664` from an earlier version are `0600` / `0700` after a write; a failing `chmod` does not fail the write |
 | `TestServerDecision` | Healthy / different `code_version` / another folder / no `root` and unverifiable; uses `/shutdown` first; 403 when `root` differs; does not wait on a dead PID file; when the PID-file server listens on another port whose `/health` reports this folder, `/shutdown` goes to that port and a new server starts without the 60-second wait; a port reporting another `root` gets no `/shutdown`; the `Host` check uses the port the server listens on, not the current `config.json` |
 | `TestNotices` | When `last_shown` in `notices.json` is a string or a damaged value, `_take_notices` raises no exception, shows the notice and sets `last_shown` to now |
 | `TestServerStart` | A child that exits during the wait stops the wait at once and emits `server_start_failed` naming `server.log`; within 5 minutes of a failure no new start is attempted; a later successful start clears the notice and the marker; a PID-file process still starting after 60 s is neither replaced nor duplicated; `Popen` gets the detach flags for the platform and stderr goes to `server.log` (process creation replaced by a fake); two `ensure_server` calls started together with no PID file and no server call `Popen` once; when the reserving call's `Popen` raises, the reservation is removed and a later call can start the server; the call that lost never rewrites the PID file; an empty PID file younger than 60 s counts as starting; the `cwd` passed to `Popen` is the data folder (`HOME_DIR`) (for a source checkout run in place, that folder); with a server that accepts the connection but never answers `/health` (each check runs into its timeout), `_wait_for_starting` and `_start_server` both stop after 60 s of clock time and no `/health` call gets more than the time left |
@@ -1973,7 +1987,7 @@ Embeddings are replaced with deterministic fake vectors built from `zlib.crc32` 
 
 | Test Class | Tests |
 |---|---|
-| `TestChunkLimit` | No chunk is longer than `max_chars` (paragraph and sentence paths, `max_chars` 400 and small values, Japanese text); `chunk_text('x' * 10 + '\n\n' + 'y' * 400)` keeps all 410 letters and returns chunks of at most 400 |
+| `TestChunkLimit` | No chunk is longer than `max_chars` (paragraph and sentence paths, `max_chars` 400 and small values, Japanese text); `chunk_text('x' * 10 + '\n\n' + 'y' * 400)` keeps all 410 letters and returns chunks of at most 400; in English text every chunk after the first starts at a word; in Japanese text without spaces the overlap stays 40 characters |
 | `TestWindowsHookPaths` | `is_own_hook` recognizes `C:\Tools\n3mc-free-antigravity-hook.exe` and `C:\Tools\n3mc-free-antigravity-stop-hook.exe` written with backslashes and no quotes, and `--init` then replaces such an entry instead of adding a second one |
 
 ### Connected mode: `test_connected_mode.py` (no model needed)

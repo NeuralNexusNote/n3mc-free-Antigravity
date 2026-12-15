@@ -1,4 +1,4 @@
-# N3MemoryCore Free for Antigravity (n3mc-free-antigravity) v1.9.5
+# N3MemoryCore Free for Antigravity (n3mc-free-antigravity) v1.10.0
 
 **Give Antigravity a memory that does not fade — free, on your own PC.**
 
@@ -31,9 +31,9 @@ Of the AI's memory, N3MC covers the **conversation history** layer (what was sai
 ## The shortest way to start
 
 1. In File Explorer, create an empty folder
-2. Put the specification `N3MemoryCore_v1.9.5_Free_EN.md` into it (put nothing else in it)
+2. Put the specification `N3MemoryCore_v1.10.0_Free_EN.md` into it (put nothing else in it)
 3. Open Antigravity and open that folder as your workspace (in a terminal, change to that folder and run `agy`)
-4. Send: "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.5_Free_EN.md`."
+4. Send: "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.10.0_Free_EN.md`."
 5. When it is done, restart Antigravity (close every Antigravity window; see [Restart Antigravity](#4-restart-antigravity))
 
 After the restart, open the same session and send "I restarted". Antigravity checks that memory works and tells you what to do next.
@@ -263,8 +263,8 @@ Nothing is deleted or replaced automatically in either edition.
 
 | File | Description |
 |---|---|
-| `N3MemoryCore_v1.9.5_Free_JP.md` | Free edition (Japanese) |
-| `N3MemoryCore_v1.9.5_Free_EN.md` | Free edition (English) |
+| `N3MemoryCore_v1.10.0_Free_JP.md` | Free edition (Japanese) |
+| `N3MemoryCore_v1.10.0_Free_EN.md` | Free edition (English) |
 
 > 💡 **A note on annotations in the specification**
 > Throughout the specification file (Markdown), you'll find annotations describing the design intent behind each instruction — written to give you precise control over AI behavior. Before having Antigravity generate the code, take a moment to read through them. They contain more than just code: the logic behind how to work with AI effectively.
@@ -278,9 +278,9 @@ There are two ways to set it up. Method A, generating the code from the specific
 Let Antigravity generate the code from the specification:
 
 1. **Make a folder**: in File Explorer, create one empty folder (for example `C:\Users\<you>\n3mc-free-antigravity`). The code is generated in this folder and stays in use after setup; do not delete or move it later.
-2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.9.5_Free_EN.md` into that folder (put nothing else in it).
+2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.10.0_Free_EN.md` into that folder (put nothing else in it).
 3. **Open Antigravity in that folder**: open Antigravity and open the folder from step 1 as your workspace. (In a terminal, change to that folder and run `agy`.)
-4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.5_Free_EN.md`."
+4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.10.0_Free_EN.md`."
 
 Antigravity shows the folder and asks you once to confirm it; then it writes the code, configures the hooks, and sets everything up. It stops instead if the folder holds other files, so that a project of yours is not overwritten.
 Setup takes about 30 minutes to 1 hour (varies by environment and model).
@@ -388,7 +388,7 @@ Once setup is complete, everything works automatically from the next session:
 
 ### Search settings
 
-How memories are recalled can be tuned in `~/.n3mc-free-antigravity/config.json`. The main settings and what they do are described in the specification (`N3MemoryCore_v1.9.5_Free_EN.md`, §3 `config.json`), including `vector_min_cos` (`0.85`), `min_score` (`0.2`), `relative_min_score_ratio` (`0.6`), `search_result_limit` (`20`), `min_results` (`3`), `weak_related_bonus` (`0.025`), `version_sim_threshold` (`0.98`), `version_min_chars` (`100`), `pair_top_n` (`3`), and `pair_max_chars` (`3000`).
+How memories are recalled can be tuned in `~/.n3mc-free-antigravity/config.json`. The main settings and what they do are described in the specification (`N3MemoryCore_v1.10.0_Free_EN.md`, §3 `config.json`), including `vector_min_cos` (`0.85`), `min_score` (`0.2`), `relative_min_score_ratio` (`0.6`), `search_result_limit` (`20`), `min_results` (`3`), `weak_related_bonus` (`0.025`), `version_sim_threshold` (`0.98`), `version_min_chars` (`100`), `pair_top_n` (`3`), and `pair_max_chars` (`3000`).
 
 The specification includes the setting that does not inject the same text twice (`pair_dedupe_enabled`).
 

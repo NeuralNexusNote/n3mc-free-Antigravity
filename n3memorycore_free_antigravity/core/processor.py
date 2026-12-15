@@ -190,6 +190,23 @@ def _hard_window(text: str, max_chars: int, overlap: int) -> list[str]:
     return chunks
 
 
+def _is_ascii_word_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _overlap_tail(cur: str, n: int) -> str:
+    """The last ``n`` characters of ``cur``; when that cut falls inside an ASCII word, the tail starts after
+    its first whitespace instead (the overlap starts at a word). A tail without whitespace is kept."""
+    if n <= 0:
+        return ""
+    tail = cur[-n:]
+    if len(cur) > n and _is_ascii_word_char(cur[-n - 1]) and _is_ascii_word_char(tail[0]):
+        for i, ch in enumerate(tail):
+            if ch.isspace():
+                return tail[i:].lstrip()
+    return tail
+
+
 def _pack_units(units: list[str], sep: str, max_chars: int, overlap: int) -> list[str]:
     chunks: list[str] = []
     cur = ""
@@ -208,13 +225,9 @@ def _pack_units(units: list[str], sep: str, max_chars: int, overlap: int) -> lis
             cur = cur + sep + unit
         else:
             chunks.append(cur)
-            tail = cur[-overlap:] if overlap > 0 else ""
-            # オーバーラップ＋区切り＋次ユニットが max_chars を超えないように短縮
-            avail = max_chars - len(unit) - len(sep)
-            if tail and avail > 0:
-                cur = tail[-avail:] + sep + unit
-            else:
-                cur = unit
+            # オーバーラップ＋区切り＋次ユニットが max_chars を超えないように短縮し、語の途中から始めない
+            tail = _overlap_tail(cur, min(overlap, max_chars - len(unit) - len(sep)))
+            cur = (tail + sep + unit) if tail else unit
     if cur:
         chunks.append(cur)
     return chunks

@@ -34,6 +34,39 @@ TURN_ID_FILE = os.path.join(MEMORY_DIR, "turn_id.txt")
 CONTEXT_FILE = os.path.join(MEMORY_DIR, "memory_context.md")
 
 
+def strip_group_other(path: str) -> None:
+    """POSIX: take the group and other bits off ``path`` (an earlier version may have made it 0664 / 0775).
+    A failing chmod is ignored."""
+    if os.name == "nt":
+        return
+    try:
+        mode = os.stat(path).st_mode & 0o777
+        if mode & 0o077:
+            os.chmod(path, mode & 0o700)
+    except OSError:
+        pass
+
+
+def _private_dir(path: str) -> None:
+    if path:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        strip_group_other(path)
+
+
+def append_audit_line(path: str, line: str) -> None:
+    """Append one line to audit.log, which only the user can read: the log is created 0600, its folder and
+    the data folder are kept 0700, and audit.log / audit.log.1 lose group and other bits."""
+    folder = os.path.dirname(os.path.abspath(path))
+    if os.path.basename(folder) == ".memory":   # the data folder above .memory holds the database too
+        _private_dir(os.path.dirname(folder))
+    _private_dir(folder)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    strip_group_other(path)
+    strip_group_other(path + ".1")
+
+
 def claude_paths(project_dir: str | None = None) -> dict[str, str]:
     """プロジェクトフォルダ配下のルール・旧設定パスを返す."""
     base = os.path.abspath(project_dir) if project_dir else os.path.abspath(os.getcwd())

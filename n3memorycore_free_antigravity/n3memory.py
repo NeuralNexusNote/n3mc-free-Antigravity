@@ -96,6 +96,7 @@ from .paths import (
     SERVER_LOG,
     SERVER_START_FAILED,
     TURN_ID_FILE,
+    append_audit_line,
     claude_paths,
     hooks_config_path,
     python_cmd,
@@ -150,16 +151,18 @@ _SYSTEM_PROMPT_PREFIXES = (
     "<system-reminder>",
 )
 
-_BEHAVIOR_MD_MARKER = "<!-- n3mc-free-antigravity-behavior v3 -->"
+_BEHAVIOR_MD_MARKER = "<!-- n3mc-free-antigravity-behavior v4 -->"
 _KNOWN_BEHAVIOR_MD_HASHES = frozenset(
     {
         "ade0a59b94f59f9a",
         "34ed39efe5a3833d",
         "5af3c015c06c62c1",
+        "ed71d5f581ff7d49",
+        "46fb0b4810bf85a7",
     }
 )
 _BEHAVIOR_MD_CONTENT = (
-    "<!-- n3mc-free-antigravity-behavior v3 -->\n"
+    "<!-- n3mc-free-antigravity-behavior v4 -->\n"
     "# N3MemoryCore Behavioral Guidelines\n"
     "\n"
     "These guidelines apply to every Antigravity session in this project. They are\n"
@@ -167,9 +170,17 @@ _BEHAVIOR_MD_CONTENT = (
     "\n"
     "## Fully Automatic Saving\n"
     "All conversations are saved by hooks (PreInvocation + Stop). Do NOT call\n"
-    "`--buffer` manually. Every non-empty user message and Antigravity response is\n"
-    "recorded character-for-character; there is no length filter and no skip-pattern\n"
-    "filter. Make NO acknowledgement when a save succeeds — silence is correct.\n"
+    "`--buffer` manually. Every non-empty user message is recorded, and of each\n"
+    "Antigravity response the last message; there is no length filter. Make NO\n"
+    "acknowledgement when a save succeeds — silence is correct.\n"
+    "\n"
+    "## What Is Not Saved\n"
+    "A record is not a full copy of the session. Fenced code blocks are saved as\n"
+    "`[code omitted]`. Of each Antigravity turn only the last message is saved: earlier\n"
+    "messages, tool calls and their output (command output, file contents) are not.\n"
+    "A turn the user asks not to save and a message that holds a credential are not\n"
+    "saved. When you need code or output that a record mentions, read the file or\n"
+    "run the command again.\n"
     "\n"
     "## Recalled Memory Context\n"
     "Every turn, the PreInvocation hook adds a `# Recalled Memory Context` block\n"
@@ -193,6 +204,9 @@ _BEHAVIOR_MD_CONTENT = (
     "lives, so `n3mc-free-antigravity --search ...` works in interactive shells but fails in\n"
     "production with `command not found`. `python -m` resolves through the Python\n"
     "interpreter (which is on `PATH`) and is portable across venvs and platforms.\n"
+    "Where `python` is not a command (common on Linux), run the same command as\n"
+    "`python3 -m n3memorycore_free_antigravity.n3memory ...`, also when a line shown to\n"
+    "you says `python -m`.\n"
     "\n"
     "## Cut Exchanges\n"
     "A Q-A exchange may end with a line like\n"
@@ -252,12 +266,8 @@ def _atomic_write_text(path: str, text: str) -> None:
 
 def _append_audit_stage(record: dict[str, Any]) -> None:
     try:
-        parent = os.path.dirname(os.path.abspath(AUDIT_LOG))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
         rec = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(), **record}
-        with open(AUDIT_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=True) + "\n")
+        append_audit_line(AUDIT_LOG, json.dumps(rec, ensure_ascii=True))
     except Exception as exc:  # noqa: BLE001
         print(f"N3MC: audit.log write failed: {exc}", file=sys.stderr)
 
