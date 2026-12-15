@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import exclusion
-from .paths import AUDIT_LOG, MEMORY_DIR, TURN_ID_FILE, python_cmd
+from .paths import AUDIT_LOG, MEMORY_DIR, TURN_ID_FILE, append_audit_line, python_cmd
 
 _SESSION_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
@@ -64,17 +64,13 @@ def _read_prev_turn_id(session_id: str | None) -> str | None:
 
 def _write_audit(raw_text: str, payload: Any) -> None:
     try:
-        parent = os.path.dirname(AUDIT_LOG)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
         rec = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "hook": "PreInvocation",
             "raw": raw_text[:4096],
             "payload": payload,
         }
-        with open(AUDIT_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=True) + "\n")
+        append_audit_line(AUDIT_LOG, json.dumps(rec, ensure_ascii=True))
     except Exception as exc:  # noqa: BLE001
         print(f"N3MC: audit.log write failed: {exc}", file=sys.stderr)
 
