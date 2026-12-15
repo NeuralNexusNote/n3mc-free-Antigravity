@@ -1,4 +1,4 @@
-# N3MemoryCore Free for Antigravity (n3mc-free-antigravity) v1.10.0
+# N3MemoryCore Free for Antigravity (n3mc-free-antigravity) v1.10.1
 
 **Antigravity に、消えない記憶を。無料で、あなたの PC の中に。**
 
@@ -31,9 +31,9 @@ AI の記憶のうち、N3MC は**会話履歴**の層（いつ、どの会話�
 ## 最短の始め方
 
 1. エクスプローラーで、空のフォルダを作る
-2. そのフォルダに指示書 `N3MemoryCore_v1.10.0_Free_JP.md` を入れる（指示書のほかに何も入れない）
+2. そのフォルダに指示書 `N3MemoryCore_v1.10.1_Free_JP.md` を入れる（指示書のほかに何も入れない）
 3. Antigravity を開き、そのフォルダをワークスペースとして開く（ターミナルでは、そのフォルダに移って `agy` を起動する）
-4. 「この指示書 `N3MemoryCore_v1.10.0_Free_JP.md` に従って N3MemoryCore を実装してください」と送る
+4. 「この指示書 `N3MemoryCore_v1.10.1_Free_JP.md` に従って N3MemoryCore を実装してください」と送る
 5. 終わったら、Antigravity を再起動する（Antigravity のウィンドウをすべて閉じます。[Antigravity を再起動する](#4-antigravity-を再起動する) を見てください）
 
 再起動のあとは、同じセッションを開いて「再起動しました」と送ってください。記憶が働いているかを Antigravity が確かめ、次にすることを案内します。
@@ -260,8 +260,8 @@ AI が覚えていてくれるのは便利ですが、その記憶がどこに�
 
 | ファイル | 内容 |
 |---|---|
-| `N3MemoryCore_v1.10.0_Free_JP.md` | Free版（日本語） |
-| `N3MemoryCore_v1.10.0_Free_EN.md` | Free版（英語） |
+| `N3MemoryCore_v1.10.1_Free_JP.md` | Free版（日本語） |
+| `N3MemoryCore_v1.10.1_Free_EN.md` | Free版（英語） |
 
 > 💡 **指示書内の「注釈」について**
 > 指示書（Markdown）内の各所に、AIの挙動を厳格に制御するための「設計意図」を注釈として記しています。コードを生成する前に、ぜひ一度この注釈に目を通してください。そこには、単なるコード以上の「AIを使いこなすための論理」が詰まっています。
@@ -275,9 +275,9 @@ AI が覚えていてくれるのは便利ですが、その記憶がどこに�
 指示書から、Antigravity にコードを生成させます：
 
 1. **フォルダを作る**: エクスプローラーで、空のフォルダを 1 つ作ります（例: `C:\Users\<あなたの名前>\n3mc-free-antigravity`）。コードはこのフォルダに作られ、セットアップのあとも使い続けます。あとで消したり動かしたりしないでください。
-2. **指示書を入れる**: ダウンロードした指示書 `N3MemoryCore_v1.10.0_Free_JP.md` を、そのフォルダに入れます（このフォルダには、指示書のほかに何も入れません）。
+2. **指示書を入れる**: ダウンロードした指示書 `N3MemoryCore_v1.10.1_Free_JP.md` を、そのフォルダに入れます（このフォルダには、指示書のほかに何も入れません）。
 3. **そのフォルダで Antigravity を開く**: Antigravity を開き、1 のフォルダをワークスペースとして開きます。（ターミナルで使うときは、そのフォルダに移って `agy` を起動します。）
-4. **頼む**: プロンプト欄に「この指示書 `N3MemoryCore_v1.10.0_Free_JP.md` に従って N3MemoryCore を実装してください」と書いて送ります。
+4. **頼む**: プロンプト欄に「この指示書 `N3MemoryCore_v1.10.1_Free_JP.md` に従って N3MemoryCore を実装してください」と書いて送ります。
 
 Antigravity は、フォルダを表示して 1 回だけ確認を求めます。そのあと、コードの記述、フックの設定、初期設定のすべてを行います。フォルダにほかのファイルがあるときは、あなたのプロジェクトを上書きしないように、作業を止めます。
 セットアップには約 30 分〜1 時間かかります（環境やモデルにより異なります）。
@@ -385,7 +385,7 @@ cat ~/.n3mc-free-antigravity/.memory/audit.log | tail -3
 
 ### 検索の設定
 
-記憶の呼び出し方は、`~/.n3mc-free-antigravity/config.json` の設定で調整できます。主な設定の名前と意味は、指示書（`N3MemoryCore_v1.10.0_Free_JP.md`、§3 `config.json`）に書いてあります（`vector_min_cos` `0.85`、`min_score` `0.2`、`relative_min_score_ratio` `0.6`、`search_result_limit` `20`、`min_results` `3`、`weak_related_bonus` `0.025`、`version_sim_threshold` `0.98`、`version_min_chars` `100`、`pair_top_n` `3`、`pair_max_chars` `3000` など）。
+記憶の呼び出し方は、`~/.n3mc-free-antigravity/config.json` の設定で調整できます。主な設定の名前と意味は、指示書（`N3MemoryCore_v1.10.1_Free_JP.md`、§3 `config.json`）に書いてあります（`vector_min_cos` `0.85`、`min_score` `0.2`、`relative_min_score_ratio` `0.6`、`search_result_limit` `20`、`min_results` `3`、`weak_related_bonus` `0.025`、`version_sim_threshold` `0.98`、`version_min_chars` `100`、`pair_top_n` `3`、`pair_max_chars` `3000` など）。
 
 同じ文を 2 回差し込まない設定（`pair_dedupe_enabled`）は、指示書にあります。
 
