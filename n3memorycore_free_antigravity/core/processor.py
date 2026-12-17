@@ -534,8 +534,106 @@ def _order_versions_newest_first(
     return out
 
 
-def _collapse_identical_content(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """完全に同じ content を最上位位置へ 1 件に集約し、順位値以外は最新レコードから取る."""
+# 手順 4b: 答えのある往復。返答は 。!！?？ の続き・改行・空白の前の ASCII の "." で部分に分ける("1.5" は分けない)。
+# 部分の終わり(終わりの空白・閉じかっこ・閉じ引用符を除く)が ? か ？ なら、疑問符で終わる("!?" と "?!" も同じ)。
+_ROLE_PREFIX_RE = re.compile(r"^\[[^\]]*\]\s*")
+_PART_SPLIT_RE = re.compile(r"(?<=[。!！?？])(?![。!！?？)）」』】〕\]}\"'”’》〉])|\n|(?<=\.)\s")
+_PART_TRAIL = " \t\r\n\u3000)）」』】〕]}\"'”’》〉"
+
+
+def _strip_role(content: str | None) -> str:
+    return _ROLE_PREFIX_RE.sub("", content or "", count=1).strip()
+
+
+def _ends_with_question(part: str) -> bool:
+    s = part.rstrip(_PART_TRAIL)
+    if not s:
+        return False
+    if s[-1] in "?？":
+        return True
+    return s[-1] in "!！" and len(s) >= 2 and s[-2] in "?？"
+
+
+def _is_question_row(content: str | None) -> bool:
+    return str(content or "").startswith("[user") and _ends_with_question(_strip_role(content))
+
+
+def reply_tier(reply: str | None) -> int:
+    """1: 返答があり、終わりが疑問符でない。2: 疑問符で終わるが、その前に疑問符で終わらない部分がある。
+    3: 返答がない、または返答のすべての部分が疑問符で終わる(聞き返しだけ)。"""
+    parts = [x.strip() for x in _PART_SPLIT_RE.split(reply or "") if x and x.strip()]
+    if not parts:
+        return 3
+    if not _ends_with_question(parts[-1]):
+        return 1
+    return 3 if all(_ends_with_question(x) for x in parts) else 2
+
+
+def _reply_tiers(
+    conn: Any, turn_ids: Any, since: str | None = None, until: str | None = None
+) -> dict[str, int]:
+    """候補の往復の返答を、検索と同じ期間で 1 回の SQL で読み、往復ごとの段を返す."""
+    texts: dict[str, list[str]] = {str(t): [] for t in turn_ids}
+    extra, params = "", []
+    if since is not None:
+        extra += " AND timestamp >= ?"
+        params.append(since)
+    if until is not None:
+        extra += " AND timestamp <= ?"
+        params.append(until)
+    tids = list(texts)
+    for i in range(0, len(tids), 500):
+        part = tids[i:i + 500]
+        q = ",".join("?" * len(part))
+        for tid, c in conn.execute(
+            f"SELECT turn_id, content FROM memories WHERE turn_id IN ({q}){extra} ORDER BY rowid",
+            part + params,
+        ):
+            if _is_assistant_row(c):
+                texts[str(tid)].append(_strip_role(c))
+    return {t: reply_tier("\n".join(v)) for t, v in texts.items()}
+
+
+def _answered_choice(
+    conn: Any, results: list[dict[str, Any]], query: str, since: str | None, until: str | None
+) -> tuple[dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
+    """決まり 1: 同じ文の質問の行([user] で疑問符で終わる)は、いちばん小さい段の往復のうち新しいものを代表にする。
+    決まり 2: 検索の問いと同じ文の質問で、往復がすべて段 3 なら、その往復の行は通常の行にしない。
+    戻り値は (質問の本文 → 代表の行の id, 残す行, 弱い候補に移す行)。"""
+    q = (query or "").strip()
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for r in results:
+        c = str(r.get("content", ""))
+        if r.get("turn_id") is not None and _is_question_row(c):
+            groups.setdefault(c, []).append(r)
+    asked = {c for c in groups if _strip_role(c) == q}
+    todo = {c: rows for c, rows in groups.items() if len(rows) >= 2 or c in asked}
+    if not todo:
+        return {}, results, []
+    tiers = _reply_tiers(conn, {str(r["turn_id"]) for rows in todo.values() for r in rows}, since, until)
+    rep: dict[str, str] = {}
+    drop: set[str] = set()
+    for c, rows in todo.items():
+        best = min(tiers.get(str(r["turn_id"]), 3) for r in rows)
+        if c in asked:
+            drop.update(str(r["turn_id"]) for r in rows if tiers.get(str(r["turn_id"]), 3) == 3)
+            if best == 3:
+                continue
+        rep[c] = str(max(
+            (r for r in rows if tiers.get(str(r["turn_id"]), 3) == best),
+            key=lambda x: (str(x.get("timestamp", "")), str(x.get("id", ""))),
+        )["id"])
+    kept = [r for r in results if str(r.get("turn_id")) not in drop or r.get("turn_id") is None]
+    moved = [r for r in results if r.get("turn_id") is not None and str(r.get("turn_id")) in drop]
+    return rep, kept, moved
+
+
+def _collapse_identical_content(
+    results: list[dict[str, Any]], rep: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
+    """完全に同じ content を最上位位置へ 1 件に集約し、順位値以外は最新レコードから取る
+    (rep にある質問は、その代表の行から取る)."""
+    rep = rep or {}
     by_content: dict[str, list[int]] = {}
     for idx, r in enumerate(results):
         by_content.setdefault(str(r.get("content", "")), []).append(idx)
@@ -553,7 +651,8 @@ def _collapse_identical_content(results: list[dict[str, Any]]) -> list[dict[str,
             collapsed.append(r)
             continue
         top_row = results[idxs[0]]
-        newest_row = max(
+        chosen = [results[i] for i in idxs if str(results[i].get("id")) == rep.get(content)]
+        newest_row = chosen[0] if chosen else max(
             (results[i] for i in idxs),
             key=lambda x: (str(x.get("timestamp", "")), str(x.get("id", ""))),
         )
@@ -1437,8 +1536,16 @@ def hybrid_search(
                 )
         strong = kept
 
+    # 手順 4b: 同じ文の質問の、答えのある往復(返答は検索と同じ期間で読む)
+    rep_rows: dict[str, str] = {}
+    if strong:
+        rep_rows, strong, moved = _answered_choice(conn, strong, q_text, since, until)
+        for r in moved:
+            rid = str(r["id"])
+            weak_pool[rid] = _make_row(meta_by_id[rid], raw_cos_by_id.get(rid, 0.0), kw_by_id.get(rid, 0.0))
+
     # 手順 5: 完全に同じ content の集約
-    strong = _collapse_identical_content(strong)
+    strong = _collapse_identical_content(strong, rep_rows)
 
     # 手順 6: turn_id ごとの 2 件上限と search_result_limit
     final_results: list[dict[str, Any]] = []
