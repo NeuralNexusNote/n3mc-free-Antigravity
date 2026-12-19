@@ -125,6 +125,8 @@ Antigravityに「一生モノの資産」となる長期記憶を実装せよ。
 > 5. サインインし直したら、新しいターミナルを開き、`python --version` が 3.10 以上を表示することを確かめる。
 > 6. Antigravity を起動し、同じフォルダを開いて、このセットアップをもう一度依頼する。
 >
+> **入れたあとは `python` コマンドが要らない**: パッケージを入れたあと、N3MC 自身は `python` コマンドに頼らない。フックと rules ファイルは、パッケージの入った Python の絶対パスを使う（§4 ①、「AI 行動指針ファイルの版」）。そのため、`py -3` しか動かない PC（Linux では `python3` しかない PC）でも、rules ファイルが示すコマンドはすべて動く。セットアップを確かめるときは、素の `python` ではなく、rules ファイルが示す形でコマンドを実行する。
+>
 > このメッセージは初心者向けに書け。1 つの手順に 1 つの操作、やさしい言葉で書き、サインアウト(または再起動)が必要なことをはっきり伝えよ。
 >
 > Python 本体を自分でインストールしてはならない。入れたあとは、利用者が Windows からサインアウトする(または PC を再起動する)まで Antigravity から見えず、このセッションのまま続けられないためである。Python のパッケージ(下の `pip install`)と、Windows の Visual C++ ランタイム(下記)は自動で入れる。どちらも再起動は要らない。
@@ -1295,7 +1297,7 @@ else:
 - `agent_name = "claude-code"`、応答プレフィックス `[claude]` で保存。
 - `PreInvocation` は `injectSteps` で包まず検索結果 Markdown をそのまま標準出力に出力。`Stop` は `{"decision": "stop"}` を出力しない。
 
-> **🛑 推奨呼び出し形式**: `.agents/rules/n3mc-behavior.md` の Active RAG ルールでは、PATH 依存を避けるため、コンソールスクリプトではなく `python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`（および `--show-turn <turn_id>`）を案内する。
+> **🛑 推奨呼び出し形式**: `.agents/rules/n3mc-behavior.md` の Active RAG ルールでは、コンソールスクリプトや素の `python` ではなく、パッケージの入った Python の絶対パスで `<python> -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`（および `--show-turn <turn_id>`）を案内する。`<python>` は `shell_path(sys.executable)`（`cli_form()`、「AI 行動指針ファイルの版」）。サブシェルの PATH に Python の `Scripts/` フォルダが入るとは限らず、`python` はない（Windows では Microsoft Store のショートカットだけ、Linux では `python3` だけ）か、別の Python のことがあるためである。
 
 ### `--stop` フック仕様（セッション終了処理）
 
@@ -1350,14 +1352,14 @@ v1.3.x までは、`--search` の結果を `~/.n3mc-free-antigravity/.memory/mem
 
 ### AI 行動指針ファイルの版（`_ensure_behavior_md`）
 
-`.agents/rules/n3mc-behavior.md` は Antigravity がセッション開始時に自動で読み込む。ひな形（`_BEHAVIOR_MD_CONTENT`）の 1 行目は版の目印 `<!-- n3mc-free-antigravity-behavior v4 -->`（v1.4.0〜v1.5.0 は `v2`、v1.9.1〜v1.9.5 は `v3`）とし、次の節を含める:
+`.agents/rules/n3mc-behavior.md` は Antigravity がセッション開始時に自動で読み込む。ひな形（`_BEHAVIOR_MD_CONTENT`）の 1 行目は版の目印 `<!-- n3mc-free-antigravity-behavior v5 -->`（v1.4.0〜v1.5.0 は `v2`、v1.9.1〜v1.9.5 は `v3`、公開した v1.10.0〜v1.10.3 のパッケージは `v4`）とする。ひな形は、コマンドを示す所に `{cli}` を持つ。ファイルは、`--stop` を実行するプロセスの `cli_form()` = `f"{shell_path(sys.executable)} -m n3memorycore_free_antigravity.n3memory"`（パッケージの入った Python の絶対パス。`shell_path` は §4 ①）で `{cli}` を置き換えて書く（`_render_behavior_md()`）。そのため、Antigravity はちょうどその Python を実行する。次の節を含める:
 
 - **Fully Automatic Saving** — 全会話はフックが保存する。保存するのは、空でないユーザー発言と、Antigravity の返答のうちそのターンの最後のメッセージである。`--buffer` を手で呼ばない。保存成功時は沈黙。
 - **What Is Not Saved** — 記録はセッションの全文の写しではない。コードブロックは `[code omitted]` になる。Antigravity のターンは最後のメッセージだけで、それより前のメッセージ、ツールの呼び出しとその出力（コマンドの出力、ファイルの中身）は保存しない。ユーザーが保存しないよう頼んだターンと、認証情報を含むメッセージも保存しない（§4.5「保存拒否と資格情報」）。記録に出てくるコードや出力が要るときは、ファイルを読むかコマンドを実行し直す。Antigravity が、記憶にコードやコマンドの出力が残っていると読み違えないためである。
 - **Recalled Memory Context** — 毎ターン、PreInvocation フックの出力として `# Recalled Memory Context` が入る。`## Top matches` を先に読み、`## Previous matching Q-A exchanges` は補助として使う。同じ内容の版が複数あれば `saved` が新しいほうが今の版。`> ⚠️ N3MC notice:` の行があれば、その内容をユーザーに伝える。
 - **Weak Matches** — `## Possibly related (weak matches — may be unrelated)` の下の記録は関連度の下限を通っておらず、関係がないことが多い。質問に実際に関係があるときだけ使う。関係がなければ無視し、触れない。
-- **Active RAG** — 足りないときは `python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"` を自分で実行する（`n3mc-free-antigravity` ではなく `python -m` 形式。理由は §4 ②）。`python` がない PC では、示された行が `python -m` でも `python3 -m` で実行する。
-- **Cut Exchanges** — Q-A の往復に `_(… omitted …)_` の行があり、省略された部分が答えに要るときは、そこに書かれた `python -m n3memorycore_free_antigravity.n3memory --show-turn <turn_id>` を実行して全文を読む。
+- **Active RAG** — 足りないときは `{cli} --search "<keywords>"` を自分で実行する（`n3mc-free-antigravity`、`python`、`python3` ではなく絶対パスの形。理由は §4 の「推奨呼び出し形式」）。`python -m` や `python3 -m` の形で示されたコマンドも、絶対パスの形で実行する。
+- **Cut Exchanges** — Q-A の往復に `_(… omitted …)_` の行があり、省略された部分が答えに要るときは、そこに書かれた `--show-turn <turn_id>` のコマンドを、絶対パスの形で実行して全文を読む。
 - **Recall Acknowledgment** — 検索結果を実際に使ったときだけ、返答の冒頭でユーザーの言語で一言そえる。
 - **Fatal-Failure Warning** — 物理保存の失敗を強調表示する。
 
@@ -1365,20 +1367,20 @@ v1.3.x までは、`--search` の結果を `~/.n3mc-free-antigravity/.memory/mem
 
 | 既存ファイル | 動作 |
 |---|---|
-| ない | ひな形を書く |
-| 1 行目が今の目印と同じ | ファイルには何もしない。このパスの知らせ `behavior_md_edited:<hash>` を消す（ユーザーがひな形を取り込んだ） |
-| 中身が**過去に配布したひな形のどれかと同じ** | 控え（`n3mc-behavior.md.bak-n3mc-<日時>`）を取ってから、今のひな形で置き換える |
+| ない | 置き換えたひな形を書く |
+| 中身が、このインストールで置き換えたひな形と同じ | 何もしない。このパスの知らせ `behavior_md_edited:<hash>` を消す |
+| 中身から**コマンドの形を抜いたもの**（下）が今のひな形と同じ。または、中身のハッシュ（コマンドの形を抜く前でも後でも）が `_KNOWN_BEHAVIOR_MD_HASHES` にある（過去に配布したひな形） | 控え（`n3mc-behavior.md.bak-n3mc-<日時>`）を取ってから、置き換えたひな形を書き、知らせを消す。Python のパスが変わったとき（venv を移したなど）と、前のすべての版がこれに当たる |
+| 1 行目が今の目印と同じ（この版でそれ以外のもの。ユーザーがひな形を取り込んで手を入れた） | ファイルには何もしない。このパスの知らせ `behavior_md_edited:<hash>` を消す |
 | それ以外（ユーザーが手で編集した） | **置き換えない。** 知らせ `behavior_md_edited:<hash>` を出す（"The rules file <absolute path> has been edited by hand, so it was not updated. Merge the new template manually if needed."）。`<hash>` はファイルの絶対パスの SHA-256 の先頭 12 桁（16 進） |
-
-- 「過去のひな形と同じ」の判定は、改行を LF にそろえた中身の SHA-256 の先頭 16 桁を `_KNOWN_BEHAVIOR_MD_HASHES` と比べる。v1.3.x までのひな形は `ade0a59b94f59f9a` と `34ed39efe5a3833d`。v1.4.0〜v1.5.0 の `v2` のひな形は `5af3c015c06c62c1`。`v3` のひな形は `ed71d5f581ff7d49`（v1.9.1〜v1.9.2）と `46fb0b4810bf85a7`（v1.9.5）。
-- **ひな形を変えたら、目印の版を上げ、変える前のひな形のハッシュを `_KNOWN_BEHAVIOR_MD_HASHES` に足すこと。**
+- 中身は改行を LF にそろえ、先頭の BOM を除いて比べる。「過去のひな形」かどうかは、中身の SHA-256 の先頭 16 桁を、そのままのものとコマンドの形を抜いたものの両方で `_KNOWN_BEHAVIOR_MD_HASHES` と比べて決める。**コマンドの形を抜く**（`_strip_cli_form`）とは、``(?:"[^"\n]*"|[^\s`"]+) -m n3memorycore_free_antigravity\.n3memory`` に合う所をすべて `{cli}` に置き換えることである。ひな形自体にはこの形のコマンドがほかにないので、置き換えたひな形から抜くと、ひな形に戻る。v1.3.x までのひな形は `ade0a59b94f59f9a` と `34ed39efe5a3833d`。v1.4.0〜v1.5.0 の `v2` のひな形は `5af3c015c06c62c1`。`v3` のひな形は `ed71d5f581ff7d49`（v1.9.1〜v1.9.2）と `46fb0b4810bf85a7`（v1.9.5）。公開した v1.10.0〜v1.10.3 のパッケージの `v4` のひな形は `70ad83a599fd29c4`。
+- **ひな形を変えたら、目印の版を上げ、変える前のひな形（置き換える前の、`{cli}` を持つもの）のハッシュを `_KNOWN_BEHAVIOR_MD_HASHES` に足すこと。**
 - **古い知らせのキー**: v1.4.0 のキー `behavior_md_edited`（パスのハッシュなし）は上の決まりでは消えないので、`_ensure_behavior_md` が動くたびに消す。
 - **ファイルごとに 1 つの知らせ**: 知らせは PC に 1 つの `notices.json` に入るが、rules ファイルはプロジェクトごとにあるので、キーにパスのハッシュを含め、メッセージにファイル名を出す。パスを含まない 1 つのキーだと、メッセージはどのプロジェクトのファイルのことかを示さず、ユーザーがひな形を取り込んだあとも、消すものがないので 1 日 1 回出続ける。
 - **`notices.json` の形**: 1 つの JSON オブジェクト `{<key>: {"message": <文>, "last_shown": <エポック秒 か null>}}`。`_notify` は、同じキーに同じ文がすでに入っていなければ、`last_shown: null` で文を入れる（同じ文なら何も変えず、`audit.log` にも書き足さない）。知らせは、`last_shown` が null か、86,400 秒以上前のときに出す。出したら `last_shown` を今の時刻にする。この間隔はキーごとに数える。`last_shown` が数として読めない（文字列、壊れた値）ときは、まだ出していないもの（null）として扱い、出したあと今の時刻を書く。例外にすると、検索とその発言の保存が止まる。
 - **ひな形の本文**: `_BEHAVIOR_MD_CONTENT` は、下の文そのままで、最後の行のあとに改行を 1 つ付けたものである。そのまま書くこと。言い換えない（ひな形は英語のまま配る）。上の節の一覧は、この本文の要約である。本文を変えるときは、目印の版を上げ、この本文のハッシュを `_KNOWN_BEHAVIOR_MD_HASHES` に足す（上の決まり）ので、本文そのものを再現できる必要がある。
 
 ````markdown
-<!-- n3mc-free-antigravity-behavior v4 -->
+<!-- n3mc-free-antigravity-behavior v5 -->
 # N3MemoryCore Behavioral Guidelines
 
 These guidelines apply to every Antigravity session in this project. They are
@@ -1414,21 +1416,19 @@ it.
 
 ## Active RAG
 When prior context would help, run a search proactively. **Always invoke via
-`python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`**, NOT the bare `n3mc-free-antigravity`
-console script. Antigravity spawns a subprocess whose `PATH` does not
-reliably include the Python `Scripts/` directory where the `n3mc-free-antigravity` entry-point
-lives, so `n3mc-free-antigravity --search ...` works in interactive shells but fails in
-production with `command not found`. `python -m` resolves through the Python
-interpreter (which is on `PATH`) and is portable across venvs and platforms.
-Where `python` is not a command (common on Linux), run the same command as
-`python3 -m n3memorycore_free_antigravity.n3memory ...`, also when a line shown to
-you says `python -m`.
+`{cli} --search "<keywords>"`**: the Python that has N3MC, by its full path.
+Do NOT use the bare `n3mc-free-antigravity` console script, `python` or
+`python3`: in the subprocess Antigravity spawns, the Python `Scripts/`
+directory may be missing from `PATH`, and `python` may be missing or another
+Python (only a Microsoft Store shortcut on Windows, no `python` command on
+Linux, another venv). When a line shown to you gives a command that starts
+with `python -m` or `python3 -m`, run it with the full-path form above instead.
 
 ## Cut Exchanges
 A Q-A exchange may end with a line like
 `_(N more chunk(s) of this exchange omitted. Full text: ...)_`. If the omitted
 part is needed for your answer, run the command shown there
-(`python -m n3memorycore_free_antigravity.n3memory --show-turn <turn_id>`) and read the full
+(`{cli} --show-turn <turn_id>`) and read the full
 text before answering.
 
 ## Recall Acknowledgment
@@ -1590,7 +1590,7 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
 
 - **【AI行動指針】全自動保存**: 全会話はフック（PreInvocation / Stop）により自動保存される。Antigravity が自分で判断して `--buffer` を手動呼び出しする必要はない。**空でないユーザー発言と、Antigravity 回答（そのターンの最後のメッセージ）はすべて、一字一句、切り捨てなしで記録される。ただし、§5.1 の 3 の置き換えと除くターンは除く。** 長さフィルタ（`len(text) >= 10` / `>= 3` のようなもの）は**ない**。スキップパターンフィルタ（`_SKIP_PATTERNS`、「ok / yes / thanks」定型応答フィルタのようなもの）も**ない**。`ok` や `yes` のような短い応答も他と同様に記録される。
 - **【AI行動指針】確定報告の沈黙**: 保存成功時は報告や挨拶を一切行わず、沈黙を守れ。
-- **【AI行動指針】Active RAG**: 知識不足時、自発的に `--search`（`python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`）を実行せよ。
+- **【AI行動指針】Active RAG**: 知識不足時、自発的に `--search`（rules ファイルが示す絶対パスの形、`<python> -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`）を実行せよ。
 - **【AI行動指針】想起時の明示**: `--search` の結果を**実際に応答に活用した**（以前保存された情報を想起して答えた）場合は、返答冒頭にユーザー言語で一言そえよ。例:「前回の回答がメモリに保存されています。」「以前の会話から該当情報を取り出しました。」／英語なら "Pulling this from earlier memory in this session."。**関連メモリが無かった / 取得内容を実際には使わなかった場合は告知しない。** 「検索した」ことではなく「想起した」ことだけを述べよ。これにより、ユーザーは記憶レイヤが生きていることを毎ターン視認できる。
 - **【AI行動指針】記憶コンテキストの読み方**: 毎ターンの記憶は PreInvocation フックの出力（`# Recalled Memory Context`）として入る。`## Top matches` を先に読み、Q-A の往復は補助として使う。同じ内容の版が複数あれば `saved` が新しいほうが今の版。往復が省略されていて全文が要るときは、省略の行にある `--show-turn` を実行する。`> ⚠️ N3MC notice:` があればユーザーに伝える。
 - **【AI行動指針】弱い候補**: `## Possibly related (weak matches — may be unrelated)` の下の記録は関連度の下限を通っておらず、検索が空にならないように足しただけのもの。質問に実際に関係があるときだけ使う。関係がなければ無視し、触れない（「関係のない記憶が見つかった」とも言わない）。
@@ -1790,7 +1790,7 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
       ```
       合格基準: `OK` が出力されること（この確認はこのパッケージのエントリポイントかモジュールを探すので、ほかの版の `n3mc_hook.py` では満たされない）。失敗した場合は**実装が完了していない** — `n3mc-free-antigravity --init`（方法 B）または §4 ① の冪等インストーラ（方法 A）を再実行してから次のサブテストへ進むこと。このゲートを飛ばすと、プロジェクトディレクトリ内で実行する次の 2 サブテストは（ローカルフックや手動実行のおかげで）通ってしまうが、ユーザーが他のディレクトリで開くセッションでは静かに発火しない — まさにこのゲートが防ぎたい「セッション間 RAG が機能しない」事故が温存される。
    2. **PreInvocation**: **n3mc-free-Antigravity プロジェクトディレクトリの外**（例: `~`）で起動した Antigravity セッションからユーザー発言を送り、`# Recalled Memory Context` がそのターンのコンテキストに入っていること（フックの `injectSteps`）。直前の Antigravity 回答（Stop が保存しなかったときはトランスクリプトから読む。§4 ②）とユーザー発言の両方が DB に保存されていること（`n3mc-free-antigravity --list` で `[assistant]`・`[user]` プレフィックス付きレコードを確認）。「プロジェクト外で実行する」ことが必須 — プロジェクト内で実行するとグローバル登録の欠落を見逃す。
-   3. **Stop**: 同じプロジェクト外セッションを終了した後、Antigravity の最終回答が DB に保存されていること。プロジェクトの `.agents/rules/n3mc-behavior.md` の 1 行目が `<!-- n3mc-free-antigravity-behavior v4 -->` であること。プロジェクトの `.claude/CLAUDE.md` に `memory_context.md` の `@import` 行が**ない**こと。
+   3. **Stop**: 同じプロジェクト外セッションを終了した後、Antigravity の最終回答が DB に保存されていること。プロジェクトの `.agents/rules/n3mc-behavior.md` の 1 行目が `<!-- n3mc-free-antigravity-behavior v5 -->` であること。プロジェクトの `.claude/CLAUDE.md` に `memory_context.md` の `@import` 行が**ない**こと。
 
 8. **stdout 出力テスト（memory_context.md を作らない）**: `--search` を実行し、結果が **stdout に出力される**こと、および `~/.n3mc-free-antigravity/.memory/memory_context.md` が**作られない**ことを確認せよ。
 
@@ -1940,7 +1940,7 @@ python -m pytest tests/ -v
 | `test_short_answer.py` | 同じ質問の答えのある往復（§5「検索結果の絞り込みと並べ替え」の手順 5）: 返答の段（「45」→ 1、「120名です。ほかに確認しますか？」→ 2、「どの件ですか？」「本館ですか？（改行）別館ですか？」「1.5倍ですか？」と返答なし → 3）。「45」のあとに同じ質問への聞き返しが来ても、「45」の往復が代表になり、聞き返しの往復は通常の行にも往復にも出ない。新しい答え（「46」）が代表になる。往復がすべて聞き返しか返答なしの質問は、通常の行にならない。質問の履歴を探す検索は、今までどおり質問を見つける。質問でない同じ文の行は、今までどおりいちばん新しい記録にまとまる。チャンクに分かれた返答は、つないだ文の終わりで段が決まる。返答は検索の期間の中で読む |
 | `TestRender` | `saved=` がローカル時刻、版の一文、省略の行に `--show-turn`、知らせが先頭に出る、弱い候補が Top matches の後、Q-A の往復の前に `## Possibly related (weak matches — may be unrelated)` の下に出て、番号は Top matches から続く、Top matches が 0 件なら `_No relevant memories found._` の後に弱い候補の見出しが出る（行は `[1]` から）、弱い候補がなければその見出しは出ない |
 | `TestNoContextFile` | `--search` が `memory_context.md` を作らない、`--stop` が CLAUDE.md からこのインストールの `CONTEXT_FILE` の `@import` を取り除く（控えあり・CRLF のまま・空白を含むパス・スラッシュでもバックスラッシュでも）、該当行がなければ触れない、旧ファイルを消してマーカーを作る、相対の `@../.memory/memory_context.md`、ほかのフォルダの `memory_context.md` を指す `@` の行、`@docs/notes_about_memory_context.md` は残す、BOM 付きの CLAUDE.md の 1 行目の `@import` を取り除き BOM を付けたまま書き戻す、cp932 の CLAUDE.md はバイト単位で変わらず `--stop` は例外にならない |
-| `TestBehaviorMd` | 目印が同じなら触れない、`_KNOWN_BEHAVIOR_MD_HASHES` に `ade0a59b94f59f9a`・`34ed39efe5a3833d`・`5af3c015c06c62c1`・`ed71d5f581ff7d49`・`46fb0b4810bf85a7` の 5 つが入っている（この指示書にあるのはハッシュだけで、過去のひな形の本文はないので、定数に入っていることを確かめる）、ハッシュがその定数にあるファイルなら控えを取って置き換える（テストでは、代わりの古いひな形を使い、そのハッシュを定数に足す。新しいファイルの 1 行目は `<!-- n3mc-free-antigravity-behavior v4 -->` で、Weak Matches と What Is Not Saved の節、`python3 -m` を含み、`character-for-character` と `skip-pattern` を含まない）、手で編集したものは置き換えず知らせを出す、知らせのキーにパスのハッシュが入り、メッセージにパスが入る、手で編集したファイルが 2 つあれば知らせも 2 つ、ファイルの 1 行目が今の目印になったら知らせが消える |
+| `TestBehaviorMd` | 目印が同じなら触れない、`_KNOWN_BEHAVIOR_MD_HASHES` に `ade0a59b94f59f9a`・`34ed39efe5a3833d`・`5af3c015c06c62c1`・`ed71d5f581ff7d49`・`46fb0b4810bf85a7`・`70ad83a599fd29c4` の 6 つが入っている（この指示書にあるのはハッシュだけで、過去のひな形の本文はないので、定数に入っていることを確かめる）、ハッシュがその定数にあるファイルなら控えを取って置き換える（テストでは、代わりの古いひな形を使い、そのハッシュを定数に足す。新しいファイルの 1 行目は `<!-- n3mc-free-antigravity-behavior v5 -->` で、Weak Matches と What Is Not Saved の節、ひな形の `{cli}` の所に `cli_form()` のコマンドの形、`python -m` や `python3 -m` で始まるコマンドについての文を含み、`character-for-character` と `skip-pattern` を含まない。ひな形そのものは `` `{cli} --search "<keywords>"` `` を含み、`n3memorycore_free_antigravity.n3memory` を含まない）、`sys.executable` を `C:/Py 3/python.exe` にすると、書いたファイルは `` `"C:/Py 3/python.exe" -m n3memorycore_free_antigravity.n3memory --search "<keywords>"` `` を含み、コマンドの形を抜くとひな形と同じになる、2 回目の `--stop` ではそのまま、別の `sys.executable` では控えを取って新しいパスで書き直す、前のひな形と書き出しだけが同じファイルは編集されたものとして知らせる、今の目印でユーザーの行を足したファイルは残す、手で編集したものは置き換えず知らせを出す、知らせのキーにパスのハッシュが入り、メッセージにパスが入る、手で編集したファイルが 2 つあれば知らせも 2 つ、ファイルの 1 行目が今の目印になったら知らせが消える |
 | `TestAuditLogIsPrivate` | 2 つのフックと `_append_audit_stage` は `append_audit_line` で書く。（POSIX）umask `002` でも、新しい `audit.log` は `0600`、`~/.n3mc-free-antigravity` と `~/.n3mc-free-antigravity/.memory` は `0700`。以前の版が作った `0775` のフォルダと `0664` の `audit.log`・`audit.log.1` は、書き込みのあと `0600` / `0700` になる。`chmod` の失敗では書き込みは失敗しない |
 | `TestServerDecision` | 正常／`code_version` 違い／別のフォルダ／`root` なしで確かめられない、`/shutdown` を先に使う、`root` が違えば 403、死んだ PID ファイルは待たない、PID ファイルのサーバーが別のポートで待ち受けていて、その `/health` がこのフォルダを返すときは、そのポートに `/shutdown` を送り、60 秒待たずに新しいサーバーを起動する。別の `root` を返すポートには `/shutdown` を送らない。`Host` の確認は、いまの `config.json` ではなく、サーバーが待ち受けているポートを使う |
 | `TestNotices` | `notices.json` の `last_shown` が文字列や壊れた値でも `_take_notices` は例外にならず、知らせを出して `last_shown` を今の時刻にする |

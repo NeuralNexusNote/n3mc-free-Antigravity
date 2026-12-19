@@ -125,6 +125,8 @@ Exclude source code and accumulate high-density "intent, conclusions, and evalua
 > 5. After signing in, open a new terminal and confirm that `python --version` prints 3.10 or later.
 > 6. Start Antigravity, open the same folder, and ask it to run this setup again.
 >
+> **No `python` command needed afterwards**: once the package is installed, N3MC itself never relies on a `python` command. The hooks and the rules file use the full path of the Python that has the package (§4 ①, "Behavior Guidelines File Versioning"), so a PC where only `py -3` works (or, on Linux, only `python3`) can run every command the rules file gives. When you check the setup, run the commands in the form the rules file gives, not with a bare `python`.
+>
 > Write this message for a beginner: one action per step, plain words, and say clearly that the sign-out (or restart) is required.
 >
 > Do not install Python itself: after it is installed, Antigravity does not see it until the user signs out of Windows (or restarts the PC), so this session could not go on. The Python packages (the `pip install` below) and, on Windows, the Visual C++ runtime (below) are installed automatically: neither needs a restart.
@@ -1299,7 +1301,7 @@ If the input payload contains `conversationId` or `lastUserInput`, or `hookEvent
 - Save with `agent_name = "claude-code"` and `[claude]` speaker prefix.
 - `PreInvocation` outputs raw Markdown directly to stdout (no `injectSteps` wrapper); `Stop` does NOT output `{"decision": "stop"}`.
 
-> **🛑 Preferred CLI invocation form**: In `.agents/rules/n3mc-behavior.md`, instruct Antigravity to call `python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"` (and `--show-turn <turn_id>`) rather than the bare console script, because subshell `PATH` may not include Python's `Scripts/` folder.
+> **🛑 Preferred CLI invocation form**: In `.agents/rules/n3mc-behavior.md`, instruct Antigravity to call the Python that has the package by its full path, `<python> -m n3memorycore_free_antigravity.n3memory --search "<keywords>"` (and `--show-turn <turn_id>`), where `<python>` is `shell_path(sys.executable)` (`cli_form()`, "Behavior Guidelines File Versioning"), rather than the bare console script or a bare `python`: the subshell `PATH` may not include Python's `Scripts/` folder, and `python` may be missing (only a Microsoft Store shortcut on Windows, only `python3` on Linux) or be another Python.
 
 ### `--stop` Hook Specification (Session Termination Processing)
 
@@ -1354,14 +1356,14 @@ Up to v1.3.x, `--search` results were also written to `~/.n3mc-free-antigravity/
 
 ### Behavior Guidelines File Versioning (`_ensure_behavior_md`)
 
-Antigravity loads `.agents/rules/n3mc-behavior.md` automatically at session start. The first line of the template (`_BEHAVIOR_MD_CONTENT`) is the version marker `<!-- n3mc-free-antigravity-behavior v4 -->` (`v2` in v1.4.0 – v1.5.0, `v3` in v1.9.1 – v1.9.5), and the template contains the following sections:
+Antigravity loads `.agents/rules/n3mc-behavior.md` automatically at session start. The first line of the template (`_BEHAVIOR_MD_CONTENT`) is the version marker `<!-- n3mc-free-antigravity-behavior v5 -->` (`v2` in v1.4.0 – v1.5.0, `v3` in v1.9.1 – v1.9.5, `v4` in the published v1.10.0 – v1.10.3 packages). The template holds `{cli}` where a command is given; the file is written with `{cli}` replaced by `cli_form()` = `f"{shell_path(sys.executable)} -m n3memorycore_free_antigravity.n3memory"` of the process that runs `--stop` (`_render_behavior_md()`; `shell_path` of §4 ①), the full path of the Python that has the package, so Antigravity runs exactly that Python. The template contains the following sections:
 
 - **Fully Automatic Saving** — hooks save every conversation: every non-empty user message and, of each Antigravity response, the last message of the turn. Do not call `--buffer` manually. Stay silent on successful saves.
 - **What Is Not Saved** — a record is not a full copy of the session. Fenced code blocks become `[code omitted]`; of an Antigravity turn only the last message is saved, not the earlier messages, the tool calls or their output (command output, file contents); a turn the user asks not to save and a message that holds a credential are not saved (§4.5 "Save refusals and credentials"). When code or output a record mentions is needed, read the file or run the command again. This keeps Antigravity from assuming that the memory holds code or command output.
 - **Recalled Memory Context** — every turn, `# Recalled Memory Context` arrives as the output of the PreInvocation hook. Read `## Top matches` first and use `## Previous matching Q-A exchanges` as supplementary context. If several versions of the same content appear, the one with the newer `saved` is the current one. If there is a `> ⚠️ N3MC notice:` line, relay its content to the user.
 - **Weak Matches** — records under `## Possibly related (weak matches — may be unrelated)` did not pass the relevance floors and are often unrelated. Use one only when it is actually relevant to the question; if it is not, ignore it and do not mention it.
-- **Active RAG** — when context is insufficient, run `python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"` yourself (the `python -m` form, not `n3mc-free-antigravity`; see §4 ② for why). On a PC without `python`, run `python3 -m`, also when a line shown says `python -m`.
-- **Cut Exchanges** — if a Q-A exchange has an `_(… omitted …)_` line and the omitted part is needed for the answer, run the `python -m n3memorycore_free_antigravity.n3memory --show-turn <turn_id>` written there to read the full text.
+- **Active RAG** — when context is insufficient, run `{cli} --search "<keywords>"` yourself (the full-path form, not `n3mc-free-antigravity`, `python` or `python3`; see "Preferred CLI invocation form" in §4). A command shown in a `python -m` or `python3 -m` form is run in the full-path form.
+- **Cut Exchanges** — if a Q-A exchange has an `_(… omitted …)_` line and the omitted part is needed for the answer, run the `--show-turn <turn_id>` command written there, in the full-path form, to read the full text.
 - **Recall Acknowledgment** — only when search results actually shape the reply, open the reply with a short acknowledgment in the user's language.
 - **Fatal-Failure Warning** — surface physical save failures prominently.
 
@@ -1369,20 +1371,20 @@ File handling:
 
 | Existing file | Behavior |
 |---|---|
-| None | Write the template |
-| First line equals the current marker | Do nothing to the file; clear the notice `behavior_md_edited:<hash>` for this path (the user has merged the template) |
-| Content is **identical to one of the previously distributed templates** | Back it up (`n3mc-behavior.md.bak-n3mc-<datetime>`), then replace it with the current template |
+| None | Write the rendered template |
+| The content equals the template rendered for this installation | Nothing; clear the notice `behavior_md_edited:<hash>` for this path |
+| The content **with its command forms taken out** (below) equals the current template, or the hash of the content, with or without its command forms taken out, is in `_KNOWN_BEHAVIOR_MD_HASHES` (a previously distributed template) | Back it up (`n3mc-behavior.md.bak-n3mc-<datetime>`), then write the rendered template; clear the notice. This covers another Python path (a moved venv) and every earlier version |
+| First line equals the current marker (anything else at this version: the user has merged the template and edited it) | Do nothing to the file; clear the notice `behavior_md_edited:<hash>` for this path |
 | Anything else (edited by the user) | **Do not replace it.** Emit the notice `behavior_md_edited:<hash>` ("The rules file <absolute path> has been edited by hand, so it was not updated. Merge the new template manually if needed."), where `<hash>` is the first 12 hex chars of the SHA-256 of the file's absolute path |
-
-- "Identical to a previous template" is decided by comparing the first 16 hex chars of the SHA-256 of the content (with line endings normalized to LF) against `_KNOWN_BEHAVIOR_MD_HASHES`. The templates up to v1.3.x are `ade0a59b94f59f9a` and `34ed39efe5a3833d`. The `v2` template of v1.4.0 – v1.5.0 is `5af3c015c06c62c1`. The `v3` templates are `ed71d5f581ff7d49` (v1.9.1 – v1.9.2) and `46fb0b4810bf85a7` (v1.9.5).
-- **Whenever the template changes, bump the marker version and add the hash of the previous template to `_KNOWN_BEHAVIOR_MD_HASHES`.**
+- Content is compared with line endings normalized to LF (and a leading BOM set aside). "A previous template" is decided by comparing the first 16 hex chars of the SHA-256 of the content against `_KNOWN_BEHAVIOR_MD_HASHES`, both as it is and with its command forms taken out. **Taking the command forms out** (`_strip_cli_form`): replace every match of ``(?:"[^"\n]*"|[^\s`"]+) -m n3memorycore_free_antigravity\.n3memory`` with `{cli}`. The template itself names no other command in that form, so the rendered template taken out is the template again. The templates up to v1.3.x are `ade0a59b94f59f9a` and `34ed39efe5a3833d`. The `v2` template of v1.4.0 – v1.5.0 is `5af3c015c06c62c1`. The `v3` templates are `ed71d5f581ff7d49` (v1.9.1 – v1.9.2) and `46fb0b4810bf85a7` (v1.9.5). The `v4` template of the published v1.10.0 – v1.10.3 packages is `70ad83a599fd29c4`.
+- **Whenever the template changes, bump the marker version and add the hash of the previous template (unrendered, with `{cli}`) to `_KNOWN_BEHAVIOR_MD_HASHES`.**
 - **Old notice key**: the v1.4.0 key `behavior_md_edited` (without a path hash) can no longer be cleared by the rule above, so `_ensure_behavior_md` removes it whenever it runs.
 - **One notice per file**: notices live in one `notices.json` per PC, but rules files are per project, so the key includes a hash of the path and the message names the file. With one key without the path, the message would not say which project's file was meant, and it would keep appearing once a day after the user had merged the template, because nothing would clear it.
 - **`notices.json`**: one JSON object `{<key>: {"message": <text>, "last_shown": <epoch seconds or null>}}`. `_notify` stores the message with `last_shown: null` unless the same key already holds the same message (then nothing changes, and nothing is appended to `audit.log`). A notice is shown when `last_shown` is null or at least 86,400 seconds old; showing it sets `last_shown` to now. The interval is per key. When `last_shown` cannot be read as a number (a string, a damaged value), treat it as not yet shown (null) and write the current time after showing it. Raising an exception would stop the search and the saving of that message.
 - **Template text**: `_BEHAVIOR_MD_CONTENT` is exactly the text below, with a line feed after the last line. Write it as it is; do not rephrase it. The section list above is a summary of it. When this text changes, the marker version goes up and the hash of this text joins `_KNOWN_BEHAVIOR_MD_HASHES` (rule above), so the text itself has to be reproducible.
 
 ````markdown
-<!-- n3mc-free-antigravity-behavior v4 -->
+<!-- n3mc-free-antigravity-behavior v5 -->
 # N3MemoryCore Behavioral Guidelines
 
 These guidelines apply to every Antigravity session in this project. They are
@@ -1418,21 +1420,19 @@ it.
 
 ## Active RAG
 When prior context would help, run a search proactively. **Always invoke via
-`python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`**, NOT the bare `n3mc-free-antigravity`
-console script. Antigravity spawns a subprocess whose `PATH` does not
-reliably include the Python `Scripts/` directory where the `n3mc-free-antigravity` entry-point
-lives, so `n3mc-free-antigravity --search ...` works in interactive shells but fails in
-production with `command not found`. `python -m` resolves through the Python
-interpreter (which is on `PATH`) and is portable across venvs and platforms.
-Where `python` is not a command (common on Linux), run the same command as
-`python3 -m n3memorycore_free_antigravity.n3memory ...`, also when a line shown to
-you says `python -m`.
+`{cli} --search "<keywords>"`**: the Python that has N3MC, by its full path.
+Do NOT use the bare `n3mc-free-antigravity` console script, `python` or
+`python3`: in the subprocess Antigravity spawns, the Python `Scripts/`
+directory may be missing from `PATH`, and `python` may be missing or another
+Python (only a Microsoft Store shortcut on Windows, no `python` command on
+Linux, another venv). When a line shown to you gives a command that starts
+with `python -m` or `python3 -m`, run it with the full-path form above instead.
 
 ## Cut Exchanges
 A Q-A exchange may end with a line like
 `_(N more chunk(s) of this exchange omitted. Full text: ...)_`. If the omitted
 part is needed for your answer, run the command shown there
-(`python -m n3memorycore_free_antigravity.n3memory --show-turn <turn_id>`) and read the full
+(`{cli} --show-turn <turn_id>`) and read the full
 text before answering.
 
 ## Recall Acknowledgment
@@ -1594,7 +1594,7 @@ N3MC is marketed as **complete preservation** (完全保存). The hook write pat
 
 - **[AI Behavioral Guidelines] Fully Automatic Saving**: All conversations are automatically saved by hooks (PreInvocation / Stop). Antigravity does not need to judge what to save or manually call `--buffer`. **Every non-empty user message and every non-empty Antigravity response (the last message of the turn) is recorded in FULL, character-for-character, with no truncation, except for the replacements and turns of §5.1, 3.** There is no length filter (no `len(text) >= 10` / `>= 3` threshold) and no skip-pattern filter (no `_SKIP_PATTERNS` "ok / yes / thanks" routine-response filter). Short acknowledgements such as `ok` or `yes` are recorded like any other input.
 - **[AI Behavioral Guidelines] Silence on successful save**: When a save succeeds, make no report or acknowledgment — maintain silence.
-- **[AI Behavioral Guidelines] Active RAG**: When knowledge is insufficient, proactively execute `--search` (`python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`) to retrieve relevant memories.
+- **[AI Behavioral Guidelines] Active RAG**: When knowledge is insufficient, proactively execute `--search` (`<python> -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`, the full-path form the rules file gives) to retrieve relevant memories.
 - **[AI Behavioral Guidelines] Recall acknowledgment**: When `--search` results **actually shape your reply** (you are recalling information saved in an earlier turn), open the reply with a short acknowledgment **in the user's language**, e.g. Japanese 「前回の回答がメモリに保存されています。」 or English "Pulling this from earlier memory in this session." **If no relevant memory was found, or if retrieved snippets did not influence your answer, do not announce anything.** Never announce the mere act of searching — only the act of recalling. This lets the user see the memory layer is alive each turn.
 - **[AI Behavioral Guidelines] Reading the memory context**: Per-turn memory arrives as the output of the PreInvocation hook (`# Recalled Memory Context`). Read `## Top matches` first and use the Q-A exchanges as supplementary context. If several versions of the same content appear, the one with the newer `saved` is the current one. When an exchange is cut and the full text is needed, run the `--show-turn` command given in the omission line. If there is a `> ⚠️ N3MC notice:` line, relay it to the user.
 - **[AI Behavioral Guidelines] Weak matches**: records under `## Possibly related (weak matches — may be unrelated)` did not pass the relevance floors and are added only so that a search is never empty. Use one only when it is actually relevant to the question; if it is not, ignore it and do not mention it (do not say that unrelated memories were found).
@@ -1796,7 +1796,7 @@ After implementation is complete, autonomously resolve the following tests and r
       ```
       Pass criterion: prints `OK` (the check looks for this package's entry point or module, so another edition's `n3mc_hook.py` does not satisfy it). If this assertion fails, **the implementation is not complete** — run `n3mc-free-antigravity --init` (Method B) or re-run the idempotent installer (Method A) in §4 ① before continuing. Without this gate, the next two sub-tests will appear to pass when run from inside the project directory (where local hooks may exist or developers run hooks manually) yet fail silently for any session the user opens elsewhere — exactly the cross-session RAG failure this gate exists to prevent.
    2. **PreInvocation**: From an Antigravity session running **outside the n3mc-free-Antigravity project directory** (e.g. `~`), send a user message and confirm that `# Recalled Memory Context` is included in that turn's context (via the hook's `injectSteps`). Confirm that both the preceding Antigravity response (read from the transcript when Stop did not save it, §4 ②) and the user message are saved to the DB (check `n3mc-free-antigravity --list` for records with `[assistant]` and `[user]` prefixes). The "outside the project directory" stipulation is essential — running the test from inside the project would mask a missing global registration.
-   3. **Stop**: After session termination of that same outside-the-project session, confirm that Antigravity's final response is saved to the DB. Confirm that the first line of the project's `.agents/rules/n3mc-behavior.md` is `<!-- n3mc-free-antigravity-behavior v4 -->`. Confirm that the project's `.claude/CLAUDE.md` contains **no** `@import` line for `memory_context.md`.
+   3. **Stop**: After session termination of that same outside-the-project session, confirm that Antigravity's final response is saved to the DB. Confirm that the first line of the project's `.agents/rules/n3mc-behavior.md` is `<!-- n3mc-free-antigravity-behavior v5 -->`. Confirm that the project's `.claude/CLAUDE.md` contains **no** `@import` line for `memory_context.md`.
 
 8. **stdout output test (no memory_context.md)**: Run `--search` and confirm that results are **printed to stdout** and that `~/.n3mc-free-antigravity/.memory/memory_context.md` is **not created**.
 
@@ -1947,7 +1947,7 @@ Embeddings are replaced with deterministic fake vectors built from `zlib.crc32` 
 | `test_short_answer.py` | Answered exchanges of the same question (§5 "Search Result Filtering and Ordering" step 5): reply tiers ("45" → 1; "120名です。ほかに確認しますか？" → 2; "どの件ですか？", "本館ですか？\n別館ですか？", "1.5倍ですか？" and no reply → 3); after "45", a later counter-question to the same question leaves the exchange with "45" as the representative, and the counter-question's exchange is neither a normal row nor a Q-A exchange; a newer answer ("46") wins; a question whose exchanges are all counter-questions or have no reply gives no normal row; a search for the question history still finds the question; identical rows that are not questions still collapse to the newest record; a reply split into chunks is judged by the end of the joined text; the replies are read inside the search's period |
 | `TestRender` | `saved=` is local time; the versions sentence; the omission line contains `--show-turn`; notices appear at the top; weak rows appear under `## Possibly related (weak matches — may be unrelated)` after Top matches and before the Q-A exchanges, numbered on from Top matches; with no top matches, `_No relevant memories found._` is followed by the weak-matches heading (rows from `[1]`); no weak heading when there are no weak rows |
 | `TestNoContextFile` | `--search` does not create `memory_context.md`; `--stop` removes the `@import` of this installation's `CONTEXT_FILE` from CLAUDE.md (with backup, keeping CRLF, paths containing spaces, forward or back slashes); does not touch the file when no line matches; deletes the old file and creates the marker; keeps a relative `@../.memory/memory_context.md`, an `@` line pointing at another folder's `memory_context.md`, and `@docs/notes_about_memory_context.md`; removes an `@import` on the first line of a CLAUDE.md with a BOM and writes it back with the BOM; a cp932 CLAUDE.md stays byte-for-byte unchanged and `--stop` raises no exception |
-| `TestBehaviorMd` | Leaves the file alone when the marker matches; `_KNOWN_BEHAVIOR_MD_HASHES` contains the five hashes `ade0a59b94f59f9a`, `34ed39efe5a3833d`, `5af3c015c06c62c1`, `ed71d5f581ff7d49` and `46fb0b4810bf85a7` (this specification gives only the hashes, not the old bodies, so the test checks that they are in the constant); backs up and replaces a file whose hash is in that constant (the test uses a stand-in old template and adds its hash to the constant; the new file starts with `<!-- n3mc-free-antigravity-behavior v4 -->` and contains the Weak Matches and What Is Not Saved sections and `python3 -m`, and not `character-for-character` or `skip-pattern`); does not replace a hand-edited file and emits a notice; the notice key contains a hash of the path and the message contains the path; two hand-edited files give two notices; the notice is cleared when the file's first line becomes the current marker |
+| `TestBehaviorMd` | Leaves the file alone when the marker matches; `_KNOWN_BEHAVIOR_MD_HASHES` contains the six hashes `ade0a59b94f59f9a`, `34ed39efe5a3833d`, `5af3c015c06c62c1`, `ed71d5f581ff7d49`, `46fb0b4810bf85a7` and `70ad83a599fd29c4` (this specification gives only the hashes, not the old bodies, so the test checks that they are in the constant); backs up and replaces a file whose hash is in that constant (the test uses a stand-in old template and adds its hash to the constant; the new file starts with `<!-- n3mc-free-antigravity-behavior v5 -->` and contains the Weak Matches and What Is Not Saved sections, the command form of `cli_form()` where the template has `{cli}`, and the sentence on commands that start with `python -m` or `python3 -m`, and not `character-for-character` or `skip-pattern`; the template itself has `` `{cli} --search "<keywords>"` `` and not `n3memorycore_free_antigravity.n3memory`); with `sys.executable` set to `C:/Py 3/python.exe` the written file has `` `"C:/Py 3/python.exe" -m n3memorycore_free_antigravity.n3memory --search "<keywords>"` `` and, taken out, equals the template; a second `--stop` leaves it; with another `sys.executable` it is backed up and rewritten with the new path; a file that only starts like an earlier template is reported as edited; a file with the current marker and a line of the user's is kept; does not replace a hand-edited file and emits a notice; the notice key contains a hash of the path and the message contains the path; two hand-edited files give two notices; the notice is cleared when the file's first line becomes the current marker |
 | `TestAuditLogIsPrivate` | the two hooks and `_append_audit_stage` write through `append_audit_line`; (POSIX) even with umask `002` a new `audit.log` is `0600` and `~/.n3mc-free-antigravity` and `~/.n3mc-free-antigravity/.memory` are `0700`; folders at `0775` and `audit.log` / `audit.log.1` at `0664` from an earlier version are `0600` / `0700` after a write; a failing `chmod` does not fail the write |
 | `TestServerDecision` | Healthy / different `code_version` / another folder / no `root` and unverifiable; uses `/shutdown` first; 403 when `root` differs; does not wait on a dead PID file; when the PID-file server listens on another port whose `/health` reports this folder, `/shutdown` goes to that port and a new server starts without the 60-second wait; a port reporting another `root` gets no `/shutdown`; the `Host` check uses the port the server listens on, not the current `config.json` |
 | `TestNotices` | When `last_shown` in `notices.json` is a string or a damaged value, `_take_notices` raises no exception, shows the notice and sets `last_shown` to now |

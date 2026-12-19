@@ -129,7 +129,7 @@ class TestStopIdempotency:
         assert n3memory.cmd_stop(hook_input=False) == 0
         rules = proj / ".agents" / "rules" / "n3mc-behavior.md"
         assert rules.is_file()
-        assert rules.read_text(encoding="utf-8").startswith("<!-- n3mc-free-antigravity-behavior v4 -->")
+        assert rules.read_text(encoding="utf-8").startswith("<!-- n3mc-free-antigravity-behavior v5 -->")
 
     def test_home_folder_untouched(self, monkeypatch):
         home = Path.home()
