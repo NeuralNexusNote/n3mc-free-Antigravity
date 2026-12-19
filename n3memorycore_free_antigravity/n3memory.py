@@ -151,7 +151,7 @@ _SYSTEM_PROMPT_PREFIXES = (
     "<system-reminder>",
 )
 
-_BEHAVIOR_MD_MARKER = "<!-- n3mc-free-antigravity-behavior v4 -->"
+_BEHAVIOR_MD_MARKER = "<!-- n3mc-free-antigravity-behavior v5 -->"
 _KNOWN_BEHAVIOR_MD_HASHES = frozenset(
     {
         "ade0a59b94f59f9a",
@@ -159,10 +159,11 @@ _KNOWN_BEHAVIOR_MD_HASHES = frozenset(
         "5af3c015c06c62c1",
         "ed71d5f581ff7d49",
         "46fb0b4810bf85a7",
+        "70ad83a599fd29c4",  # v4
     }
 )
 _BEHAVIOR_MD_CONTENT = (
-    "<!-- n3mc-free-antigravity-behavior v4 -->\n"
+    "<!-- n3mc-free-antigravity-behavior v5 -->\n"
     "# N3MemoryCore Behavioral Guidelines\n"
     "\n"
     "These guidelines apply to every Antigravity session in this project. They are\n"
@@ -198,21 +199,19 @@ _BEHAVIOR_MD_CONTENT = (
     "\n"
     "## Active RAG\n"
     "When prior context would help, run a search proactively. **Always invoke via\n"
-    '`python -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`**, NOT the bare `n3mc-free-antigravity`\n'
-    "console script. Antigravity spawns a subprocess whose `PATH` does not\n"
-    "reliably include the Python `Scripts/` directory where the `n3mc-free-antigravity` entry-point\n"
-    "lives, so `n3mc-free-antigravity --search ...` works in interactive shells but fails in\n"
-    "production with `command not found`. `python -m` resolves through the Python\n"
-    "interpreter (which is on `PATH`) and is portable across venvs and platforms.\n"
-    "Where `python` is not a command (common on Linux), run the same command as\n"
-    "`python3 -m n3memorycore_free_antigravity.n3memory ...`, also when a line shown to\n"
-    "you says `python -m`.\n"
+    '`{cli} --search "<keywords>"`**: the Python that has N3MC, by its full path.\n'
+    "Do NOT use the bare `n3mc-free-antigravity` console script, `python` or\n"
+    "`python3`: in the subprocess Antigravity spawns, the Python `Scripts/`\n"
+    "directory may be missing from `PATH`, and `python` may be missing or another\n"
+    "Python (only a Microsoft Store shortcut on Windows, no `python` command on\n"
+    "Linux, another venv). When a line shown to you gives a command that starts\n"
+    "with `python -m` or `python3 -m`, run it with the full-path form above instead.\n"
     "\n"
     "## Cut Exchanges\n"
     "A Q-A exchange may end with a line like\n"
     "`_(N more chunk(s) of this exchange omitted. Full text: ...)_`. If the omitted\n"
     "part is needed for your answer, run the command shown there\n"
-    "(`python -m n3memorycore_free_antigravity.n3memory --show-turn <turn_id>`) and read the full\n"
+    "(`{cli} --show-turn <turn_id>`) and read the full\n"
     "text before answering.\n"
     "\n"
     "## Recall Acknowledgment\n"
@@ -2786,41 +2785,68 @@ def _is_home_folder(folder: str) -> bool:
     )
 
 
-def _ensure_behavior_md(project_dir: str) -> None:
+CLI_MODULE = "n3memorycore_free_antigravity.n3memory"
+# The command form written into the rules file (cli_form() of any Python path).
+_CLI_FORM_RE = re.compile(r'(?:"[^"\n]*"|[^\s`"]+) -m n3memorycore_free_antigravity\.n3memory')
+
+
+def cli_form() -> str:
+    """The command form the rules file gives the agent: this Python, by its full path."""
+    return f"{shell_path(sys.executable)} -m {CLI_MODULE}"
+
+
+def _render_behavior_md() -> str:
+    """The template with {cli} replaced by this installation's command form."""
+    return _BEHAVIOR_MD_CONTENT.replace("{cli}", cli_form())
+
+
+def _strip_cli_form(text: str) -> str:
+    """The text with every command form taken out (put back as {cli})."""
+    return _CLI_FORM_RE.sub("{cli}", text.replace("\r\n", "\n"))
+
+
+def _ensure_behavior_md(project_dir: str) -> str:
     _clear_notice("behavior_md_edited")
     paths_map = claude_paths(project_dir)
     behavior_md = paths_map["behavior_md"]
     path_hash = hashlib.sha256(os.path.abspath(behavior_md).encode("utf-8", errors="replace")).hexdigest()[:12]
     notice_key = f"behavior_md_edited:{path_hash}"
+    rendered = _render_behavior_md()
 
     if not os.path.exists(behavior_md):
         os.makedirs(os.path.dirname(behavior_md), exist_ok=True)
-        _atomic_write_text(behavior_md, _BEHAVIOR_MD_CONTENT)
+        _atomic_write_text(behavior_md, rendered)
         _clear_notice(notice_key)
-        return
+        return "written"
 
     with open(behavior_md, "r", encoding="utf-8", errors="replace") as f:
         existing = f.read()
 
     no_bom = existing[1:] if existing.startswith("\ufeff") else existing
-    first_line = no_bom.split("\n", 1)[0].rstrip("\r")
-    if first_line == _BEHAVIOR_MD_MARKER:
-        _clear_notice(notice_key)
-        return
-
     norm = no_bom.replace("\r\n", "\n")
-    content_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
-    if content_hash in _KNOWN_BEHAVIOR_MD_HASHES:
+    if norm == rendered:
+        _clear_notice(notice_key)
+        return "current"
+
+    stripped = _strip_cli_form(norm)
+    hashes = {hashlib.sha256(t.encode("utf-8")).hexdigest()[:16] for t in (norm, stripped)}
+    if stripped == _BEHAVIOR_MD_CONTENT or hashes & _KNOWN_BEHAVIOR_MD_HASHES:
         stamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
         shutil.copy2(behavior_md, f"{behavior_md}.bak-n3mc-{stamp}")
-        _atomic_write_text(behavior_md, _BEHAVIOR_MD_CONTENT)
+        _atomic_write_text(behavior_md, rendered)
         _clear_notice(notice_key)
-    else:
-        _notify(
-            notice_key,
-            f"The rules file {os.path.abspath(behavior_md)} has been edited by hand, so it was not updated. "
-            "Merge the new template manually if needed.",
-        )
+        return "replaced"
+
+    if norm.split("\n", 1)[0] == _BEHAVIOR_MD_MARKER:
+        _clear_notice(notice_key)
+        return "current"
+
+    _notify(
+        notice_key,
+        f"The rules file {os.path.abspath(behavior_md)} has been edited by hand, so it was not updated. "
+        "Merge the new template manually if needed.",
+    )
+    return "edited"
 
 
 _IMPORT_LINE_RE = re.compile(r"^[ \t]*@([^\n]*memory_context\.md)[ \t]*$")

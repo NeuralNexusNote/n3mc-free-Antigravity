@@ -15,14 +15,39 @@ PKG = "n3memorycore_free_antigravity"
 class TestBehaviorTemplate:
     def test_v4_text(self):
         t = nm._BEHAVIOR_MD_CONTENT
-        assert t.splitlines()[0] == "<!-- n3mc-free-antigravity-behavior v4 -->" == nm._BEHAVIOR_MD_MARKER
+        assert t.splitlines()[0] == "<!-- n3mc-free-antigravity-behavior v5 -->" == nm._BEHAVIOR_MD_MARKER
         assert "## What Is Not Saved" in t and "[code omitted]" in t
-        assert f"python3 -m {PKG}.n3memory" in t
+        assert "`{cli} --search \"<keywords>\"`" in t and "starts\nwith `python -m` or `python3 -m`" in t
+        assert f"{PKG}.n3memory" not in t
         assert "character-for-character" not in t and "skip-pattern" not in t
 
     def test_known_hashes(self):
         assert {"ed71d5f581ff7d49", "46fb0b4810bf85a7"} <= nm._KNOWN_BEHAVIOR_MD_HASHES  # v3 of 1.9.1 - 1.9.2, 1.9.5
+        assert "70ad83a599fd29c4" in nm._KNOWN_BEHAVIOR_MD_HASHES  # v4
         assert hashlib.sha256(nm._BEHAVIOR_MD_CONTENT.encode()).hexdigest()[:16] not in nm._KNOWN_BEHAVIOR_MD_HASHES
+
+
+    def test_rendered_with_full_path(self, tmp_path, monkeypatch):
+        """Behavior Guidelines File Versioning: {cli} is this Python by its full path."""
+        monkeypatch.setattr(nm.sys, "executable", "C:/Py 3/python.exe")
+        r = nm._render_behavior_md()
+        assert '`"C:/Py 3/python.exe" -m n3memorycore_free_antigravity.n3memory --search "<keywords>"`' in r and "{cli}" not in r
+        assert nm._strip_cli_form(r) == nm._BEHAVIOR_MD_CONTENT
+        p = tmp_path / ".agents" / "rules" / "n3mc-behavior.md"
+        assert nm._ensure_behavior_md(str(tmp_path)) == "written" and p.read_text(encoding="utf-8") == r
+        assert nm._ensure_behavior_md(str(tmp_path)) == "current"
+        # Another Python (a moved venv): rewritten with this one, the old file kept as a backup.
+        monkeypatch.setattr(nm.sys, "executable", "/home/u/venv/bin/python3")
+        assert nm._ensure_behavior_md(str(tmp_path)) == "replaced"
+        assert "`/home/u/venv/bin/python3 -m n3memorycore_free_antigravity.n3memory --search" in p.read_text(encoding="utf-8")
+        assert [b.read_text(encoding="utf-8") for b in p.parent.glob(p.name + ".bak-n3mc-*")] == [r]
+        # A file that only starts like an earlier template is the user's: not replaced.
+        p.write_text("<!-- n3mc-free-antigravity-behavior v4 -->\n# N3MemoryCore Behavioral Guidelines\nrest\n", encoding="utf-8")
+        assert nm._ensure_behavior_md(str(tmp_path)) == "edited"
+        # A user edit at the current version is kept.
+        p.write_text(nm._render_behavior_md() + "my line\n", encoding="utf-8")
+        assert nm._ensure_behavior_md(str(tmp_path)) == "current"
+        assert p.read_text(encoding="utf-8").endswith("my line\n")
 
 
 class TestAuditLogIsPrivate:
